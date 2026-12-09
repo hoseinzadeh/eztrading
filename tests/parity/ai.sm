@@ -1,0 +1,21 @@
+// Parity example: AI calls with fallbacks. The test answers from a script (no network).
+use std::*;
+
+machine AiCalls {
+    param sym: Symbol = "TEST" as "Symbol";
+    param brain: AI = "" as "AI connection";
+
+    init { launch (p, A); }
+
+    process p {
+        state A: goto A {
+            let d = brain.choose("Mood for " + sym + "?", {"buy", "hold"}, "hold");
+            let s = brain.score("confidence", 0, 1, 0.5);
+            let y = brain.yes("is it up?", false);
+            let j = brain.json("levels", {"stop", "target"});
+            printf("%s %s %s %s %s", d, s, y, j.get("stop", -1), brain.ok());
+            let a = brain.ask(format("say something about %s at %.2f", sym, Tickers[sym].close), "none");
+            printf("%s|%s", a, brain.error());
+        }
+    }
+}

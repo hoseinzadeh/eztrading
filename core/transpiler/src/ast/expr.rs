@@ -236,6 +236,9 @@ impl Compile for Expr {
             Indexed(v, i, _) => v.header() << "[" << i.join(", ") << "]",
             Specialized(t, s) => t.header() << "<" << s.join(", ") << ">",
             FnCall(f, a, d) => {
+                if let Some(call) = stdlib_call(f, a, d.as_deref()) {
+                    return call;
+                }
                 let mut args = a.clone();
                 if let Some(def) = d {
                     if let Definition::Fn(func) = def.as_ref() {
@@ -250,10 +253,18 @@ impl Compile for Expr {
             Prefix(t, e) => lines << t << e.header(),
             Infix(lhs, op, rhs) => {
                 if let Expr::Opr(op) = op.as_ref() {
-                    if op.as_str() == "." || op.as_str() == "::" || op.as_str() == "->" {
-                        lines << lhs.header() << op << rhs.header()
+                    if op.as_str() == "." || op.as_str() == "->" {
+                        // "abc".upper(): text methods live on sml::Text
+                        lines << text_operand(lhs) << op << rhs.header()
                     } else if op.as_str() == "::" {
                         lines << lhs.header() << op << rhs.header()
+                    } else if op.as_str() == "/" || op.as_str() == "%" {
+                        // real division and an error on zero, as in Studio
+                        let f = if op.as_str() == "/" { "sml::div" } else { "sml::rem" };
+                        lines << f << "(" << lhs.header() << ", " << rhs.header() << ")"
+                    } else if lhs.is_str_literal() || rhs.is_str_literal() {
+                        // "a" + x joins text and "b" > "a" compares text (C++ would use the pointers)
+                        lines << text_operand(lhs) << " " << op << " " << text_operand(rhs)
                     } else {
                         lines << lhs.header() << " " << op << " " << rhs.header()
                     }
@@ -262,7 +273,8 @@ impl Compile for Expr {
                 }
             }
             Expr::Vec(vec) => {
-                lines = lines << "{";
+                // a list literal is an sml::List wherever it appears (argument, loop, value)
+                lines = lines << "sml::List{";
                 for expr in vec {
                     lines = lines << expr.header() << ",";
                 }
@@ -484,6 +496,95 @@ impl Expr {
                 None
             }
             _ => None,
+        }
+    }
+}
+
+/// Names from Studio's standard library. A call to one of them that the strategy does not define
+/// itself goes to the runtime's `sml::` version, which behaves like Studio's.
+pub const STDLIB: &[&str] = &[
+    "printf", "abs", "min", "max", "sqrt", "pow", "ln", "log", "log10", "exp", "floor", "ceil", "round", "clamp", "sign",
+    "len", "str", "num", "format", "sum", "mean", "bar_index", "crosses_above", "crosses_below", "is_nan",
+];
+
+/// Indicators a ticker offers (`Tickers[sym].sma(20)`).
+pub const INDICATORS: &[&str] = &["sma", "ema", "rsi", "stddev", "highest", "lowest", "atr", "change", "pct_change"];
+
+fn user_defined(d: Option<&Definition>) -> bool {
+    match d {
+        Some(Definition::Fn(Func::Fn(f))) | Some(Definition::Fn(Func::Static(f))) => !f.is_directive,
+        Some(Definition::Fn(_)) => true,
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn stdlib_call(f: &Expr, args: &[Expr], d: Option<&Definition>) -> Option<Lines> {
+    let joined = |items: &[Expr]| -> Lines {
+        let mut lines = Lines::new();
+        for (i, a) in items.iter().enumerate() {
+            if i > 0 {
+                lines = lines << ", ";
+            }
+            lines = lines << a.header();
+        }
+        lines
+    };
+    match f {
+        Expr::Ident(name, _) if !user_defined(d) => {
+            let name = name.as_str();
+            if name == "Map" && args.is_empty() {
+                return Some(Lines::new() << "sml::Map<sml::Value>()");
+            }
+            if !STDLIB.contains(&name) {
+                return None;
+            }
+            if name == "crosses_above" || name == "crosses_below" {
+                // pass tickers themselves (not their current value) so the previous bar can be read
+                let unwrapped: Vec<Expr> = args
+                    .iter()
+                    .map(|a| match a {
+                        Expr::Signal(inner) => inner.as_ref().clone(),
+                        other => other.clone(),
+                    })
+                    .collect();
+                return Some(Lines::new() << "sml::" << name << "(" << joined(&unwrapped) << ")");
+            }
+            Some(Lines::new() << "sml::" << name << "(" << joined(args) << ")")
+        }
+        Expr::Infix(lhs, op, rhs) => {
+            let (Expr::Opr(op), Expr::Ident(m, _)) = (op.as_ref(), rhs.as_ref()) else { return None };
+            if op.as_str() != "->" || !INDICATORS.contains(&m.as_str()) || d.is_some() {
+                return None;
+            }
+            let mut lines = Lines::new() << "sml::indicator(" << lhs.header() << ", \"" << m.as_str() << "\"";
+            if !args.is_empty() {
+                lines = lines << ", " << joined(args);
+            }
+            Some(lines << ")")
+        }
+        _ => None,
+    }
+}
+
+fn text_operand(e: &Expr) -> Lines {
+    if e.is_str_literal() {
+        Lines::new() << "sml::Text(" << e.header() << ")"
+    } else {
+        e.header()
+    }
+}
+
+impl Expr {
+    /// A quoted string literal ("a" or 'a').
+    pub fn is_str_literal(&self) -> bool {
+        match self {
+            Expr::Ident(t, None) | Expr::Str(t) => {
+                let s = t.as_str();
+                s.len() >= 2 && (s.starts_with('"') || s.starts_with('\''))
+            }
+            Expr::Paren(e) => e.is_str_literal(),
+            _ => false,
         }
     }
 }

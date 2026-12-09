@@ -5,7 +5,7 @@ const char *format(const char *fmt, ...) {
     static thread_local char buf[1024];
     va_list args;
     va_start(args, fmt);
-    snprintf(buf, 1024, fmt, args);
+    vsnprintf(buf, 1024, fmt, args);
     va_end(args);
     return buf;
 }
@@ -19,6 +19,9 @@ extern "C" void ezt_set_ticker(const char *symbol, int64_t timestamp, float open
     Signal<Ticker> &sig = Tickers[symbol];
     Ticker &t = sig.mut();
     t.timestamp = timestamp; t.open = open; t.high = high; t.low = low; t.close = close; t.volume = volume;
+    // indicators read the bars recorded here (one bar per timestamp)
+    sml::record_bar(symbol, timestamp, sml::from_float(open), sml::from_float(high), sml::from_float(low),
+                    sml::from_float(close), volume);
 }
 
 extern "C" void ezt_emit_ticker(const char *symbol, Scheduler *scheduler) {

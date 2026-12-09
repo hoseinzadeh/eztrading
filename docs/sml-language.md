@@ -136,10 +136,25 @@ the wrong number of arguments.
 
 ## Studio's standard library
 
-Everything in this section runs in [Strategy Studio](studio.md): backtests,
-tests and live deployments. **The C++ runtime does not have it yet**: the
-compiler accepts the syntax, but a strategy that uses these functions only runs
-in Studio.
+Everything in this section runs in [Strategy Studio](studio.md) (backtests,
+tests and live deployments) and in the compiled C++ engine. The engine's
+library is `package/inc/sml.h` and `package/common/sml.cpp`; the compiler maps
+these calls onto it. The parity tests (`core/transpiler/tests/parity.rs`, with
+the strategies in `tests/parity/`) run the same strategies in both on the same
+prices and check that they print exactly the same lines.
+
+Differences that remain in the compiled engine:
+
+* An error (division by zero, a missing map key, runaway recursion) stops the
+  process it happens in and is logged as an error. Studio stops the whole run.
+* `m.key` as a short form of `m["key"]` is not supported on maps; use `m["key"]`.
+* A map declared with a value type, such as `Map<float>`, returns 0 for a
+  missing key instead of an error. An untyped `Map()` behaves as in Studio.
+* Text uses double quotes. A single-quoted `'x'` is a C++ character.
+* `AI.ask(...)` on the default connection is not available; call it on an `AI`
+  parameter (`param brain: AI = "" as "AI connection";`).
+* The account is still the simple in-memory one (see `SandBox` below), so
+  `cash()` and positions are not kept up to date.
 
 **Math:** `abs`, `sign`, `sqrt`, `pow(x, y)`, `exp`, `ln` (also `log`),
 `log10`, `floor`, `ceil`, `round(x)` or `round(x, digits)`, `clamp(x, lo, hi)`,

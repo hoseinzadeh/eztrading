@@ -14,6 +14,7 @@
 //! a restarted deployment replays them instead of asking again.
 
 pub mod client;
+pub mod engine;
 pub mod gate;
 pub mod registry;
 pub mod runtime;

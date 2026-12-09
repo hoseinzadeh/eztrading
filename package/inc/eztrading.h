@@ -9,6 +9,7 @@
 #include <scheduler.h>
 #include <account.h>
 #include <contents.h>
+#include <sml.h>
 #include <sstream>
 
 extern const char *format(const char *fmt, ...);

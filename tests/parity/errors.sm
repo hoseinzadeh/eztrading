@@ -1,0 +1,17 @@
+// Parity example: runaway recursion stops the strategy with the same message.
+use std::*;
+
+fn f(n: int) -> int {
+    return f(n + 1);
+}
+
+machine Errors {
+    param sym: Symbol = "TEST" as "Symbol";
+
+    init { launch (p, A); }
+
+    process p {
+        state A: goto B { printf("before"); }
+        state B: goto B { f(0); }
+    }
+}

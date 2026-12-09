@@ -27,8 +27,11 @@ public:
 class Account {
 private:
     std::unordered_map<std::string, Position> positions;
+    float cash_ = 0; // the broker layer sets it; the sandbox account starts empty
 public:
-    float cash;
+    /// Cash available, as `account.cash()` in SML.
+    float cash() const { return cash_; }
+    void set_cash(float c) { cash_ = c; }
     // TODO: Change there to place order
     //  signal order;
     //  listen order;

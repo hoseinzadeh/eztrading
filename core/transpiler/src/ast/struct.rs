@@ -62,7 +62,13 @@ impl Struct {
                                 ),
                                 None,
                             )),
-                            Box::new(val),
+                            // the default as the parameter's type, so both branches agree
+                            Box::new(Expr::Ident(
+                                Token::from(
+                                    format!("{}({})", v.ty.header().print("").trim(), val.header().print("").trim()).as_str(),
+                                ),
+                                None,
+                            )),
                         )),
                     )))
                 } else if let Some(val) = &v.value {
@@ -422,7 +428,7 @@ impl Compile for Struct {
                     Token::from(format!("\"{}\"", v.ident.as_str()).as_str())
                 };
                 lines = lines << "param = __contents::param(\"" << v.ident.as_str() << "\", " << &name << ");" << NewLine
-                    << "param.type = \"" << v.ty.header() << "\";" << NewLine
+                    << "param.type = \"" << v.ty.header().print("").trim().replace("sml::Text", "string") << "\";" << NewLine
                     << "param.value = __contents::mk_any<" << v.ty.header() << ">(" << if let Some(expr) = v.value.as_ref() {
                         expr.source("")
                     } else {

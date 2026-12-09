@@ -21,3 +21,9 @@ features = [
     "fast-rng",          # Use a faster (but still sufficiently random) RNG
     "macro-diagnostics", # Enable better diagnostics for compile-time UUIDs
 ]
+
+[dev-dependencies]
+# parity tests: run the same strategies in Studio and in the compiled engine
+studio = { path = "../studio" }
+ezt_inference = { package = "inference", path = "../inference" }
+dlopen = { workspace = true }
