@@ -51,6 +51,12 @@ impl Checker {
         Self { compiler, stdlib, timeout: Duration::from_secs(30) }
     }
 
+    /// How long one compiler run may take (default 30 seconds).
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
     /// Finds the compiler: explicit path, then next to this executable, then `PATH`.
     pub fn locate_compiler(explicit: Option<&Path>) -> PathBuf {
         if let Some(p) = explicit {

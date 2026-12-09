@@ -35,12 +35,47 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+// Defaults of [`LiveLimits`]; each one can be changed in Settings (section `limits`).
 pub const MAX_DEPLOYMENTS: usize = 50;
 pub const MAX_RUNNING: usize = 10;
 pub const MAX_LIVE_BARS: usize = 100_000;
-const MAX_EVENTS_IN_MEMORY: usize = 20_000;
+pub const MAX_EVENTS_IN_MEMORY: usize = 20_000;
 /// Consecutive feed failures after which a deployment pauses itself.
-const MAX_FEED_FAILURES: u32 = 10;
+pub const MAX_FEED_FAILURES: u32 = 10;
+pub const MAX_SOURCE_BYTES: usize = 256 * 1024;
+
+/// Limits on deployments. Shared by the manager and every deployment, so a change
+/// in Settings applies at once (to new checks; nothing already running is stopped).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LiveLimits {
+    pub max_deployments: usize,
+    pub max_running: usize,
+    /// Bars one deployment processes before it finishes.
+    pub max_bars: usize,
+    /// Activity events kept in memory per deployment (all are kept on disk).
+    pub max_events: usize,
+    pub max_feed_failures: u32,
+    pub max_source_bytes: usize,
+}
+
+impl Default for LiveLimits {
+    fn default() -> Self {
+        Self {
+            max_deployments: MAX_DEPLOYMENTS,
+            max_running: MAX_RUNNING,
+            max_bars: MAX_LIVE_BARS,
+            max_events: MAX_EVENTS_IN_MEMORY,
+            max_feed_failures: MAX_FEED_FAILURES,
+            max_source_bytes: MAX_SOURCE_BYTES,
+        }
+    }
+}
+
+type SharedLimits = Arc<std::sync::RwLock<LiveLimits>>;
+
+fn read_limits(l: &SharedLimits) -> LiveLimits {
+    *l.read().unwrap_or_else(|p| p.into_inner())
+}
 const DEFAULT_TAIL: usize = 3000;
 #[cfg(not(test))]
 const INITIAL_EVENTS: usize = 300;
@@ -228,6 +263,7 @@ struct Inner {
     dir: PathBuf,
     /// Why the brokerage could not be reached after a restart (the deployment is paused).
     connect_error: Option<String>,
+    limits: SharedLimits,
 }
 
 pub struct Deployment {
@@ -354,6 +390,7 @@ pub struct Manager {
     shutdown: Arc<AtomicBool>,
     counter: AtomicU64,
     brokers: Arc<Brokers>,
+    limits: SharedLimits,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -385,6 +422,11 @@ impl Manager {
     }
 
     pub fn open_with(root: &Path, brokers: Arc<Brokers>) -> Result<Arc<Manager>, String> {
+        Self::open_with_limits(root, brokers, LiveLimits::default())
+    }
+
+    /// Like [`Manager::open_with`], with the limits (from Settings) in force while restoring.
+    pub fn open_with_limits(root: &Path, brokers: Arc<Brokers>, limits: LiveLimits) -> Result<Arc<Manager>, String> {
         let root = root.join(".live");
         std::fs::create_dir_all(&root).map_err(|e| format!("cannot create {}: {e}", root.display()))?;
         let lock_file = OpenOptions::new().create(true).write(true).truncate(false).open(root.join("lock")).map_err(|e| format!("cannot open the lock file: {e}"))?;
@@ -403,6 +445,7 @@ impl Manager {
             shutdown: Arc::new(AtomicBool::new(false)),
             counter: AtomicU64::new(0),
             brokers,
+            limits: Arc::new(std::sync::RwLock::new(limits)),
         });
         let entries = std::fs::read_dir(&m.root).map_err(|e| e.to_string())?;
         for entry in entries.flatten() {
@@ -432,6 +475,15 @@ impl Manager {
 
     pub fn brokers(&self) -> &Arc<Brokers> {
         &self.brokers
+    }
+
+    pub fn limits(&self) -> LiveLimits {
+        read_limits(&self.limits)
+    }
+
+    /// Applies new limits to the manager and every deployment.
+    pub fn set_limits(&self, limits: LiveLimits) {
+        *self.limits.write().unwrap_or_else(|p| p.into_inner()) = limits;
     }
 
     /// Stops all new orders everywhere, pauses every deployment that trades through a
@@ -475,14 +527,15 @@ impl Manager {
         if name.is_empty() || name.chars().count() > 60 {
             return Err(LiveError::Invalid("the deployment needs a name of 1 to 60 characters".into()));
         }
-        if req.source.len() > 256 * 1024 {
+        let limits = self.limits();
+        if req.source.len() > limits.max_source_bytes {
             return Err(LiveError::Invalid("the strategy is too large".into()));
         }
-        if lock(&self.deployments).len() >= MAX_DEPLOYMENTS {
-            return Err(LiveError::Conflict(format!("at most {MAX_DEPLOYMENTS} deployments; delete some first")));
+        if lock(&self.deployments).len() >= limits.max_deployments {
+            return Err(LiveError::Conflict(format!("at most {} deployments; delete some first", limits.max_deployments)));
         }
-        if req.start && self.running_count() >= MAX_RUNNING {
-            return Err(LiveError::Conflict(format!("at most {MAX_RUNNING} deployments can run at once")));
+        if req.start && self.running_count() >= limits.max_running {
+            return Err(LiveError::Conflict(format!("at most {} deployments can run at once", limits.max_running)));
         }
         if let Some(dd) = req.max_drawdown_pct {
             if !(dd.is_finite() && dd > 0.0 && dd <= 100.0) {
@@ -603,6 +656,7 @@ impl Manager {
             last_bar_ms: None,
             dir: dir.to_path_buf(),
             connect_error: None,
+            limits: self.limits.clone(),
         };
         Ok(Arc::new(Deployment { id: stored.id, inner: Mutex::new(inner), kill: self.brokers.kill_switch(), shutdown: self.shutdown.clone() }))
     }
@@ -688,7 +742,7 @@ impl Manager {
                 if let Ok(ev) = serde_json::from_str::<Event>(&line) {
                     next_seq = next_seq.max(ev.seq + 1);
                     events.push_back(ev);
-                    if events.len() > MAX_EVENTS_IN_MEMORY {
+                    if events.len() > self.limits().max_events {
                         events.pop_front();
                     }
                 }
@@ -758,8 +812,9 @@ impl Manager {
 
     pub fn resume(&self, id: &str) -> Result<Summary, LiveError> {
         let dep = self.get(id)?;
-        if dep.status() != Status::Running && self.running_count() >= MAX_RUNNING {
-            return Err(LiveError::Conflict(format!("at most {MAX_RUNNING} deployments can run at once")));
+        let max_running = self.limits().max_running;
+        if dep.status() != Status::Running && self.running_count() >= max_running {
+            return Err(LiveError::Conflict(format!("at most {max_running} deployments can run at once")));
         }
         dep.resume()?;
         Ok(dep.summary())
@@ -776,7 +831,8 @@ impl Inner {
             let _ = writeln!(self.evlog, "{line}");
         }
         self.events.push_back(ev);
-        if self.events.len() > MAX_EVENTS_IN_MEMORY {
+        let max_events = read_limits(&self.limits).max_events;
+        while self.events.len() > max_events {
             self.events.pop_front();
         }
     }
@@ -1178,9 +1234,10 @@ impl Deployment {
         if g.stored.status.is_final() {
             return false;
         }
-        if g.engine.bar_count() >= MAX_LIVE_BARS {
+        let max_bars = read_limits(&g.limits).max_bars;
+        if g.engine.bar_count() >= max_bars {
             g.set_status(Status::Finished, "the bar limit was reached");
-            g.event("finished", format!("stopped after {MAX_LIVE_BARS} bars (the per-deployment limit)"), None);
+            g.event("finished", format!("stopped after {max_bars} bars (the per-deployment limit)"), None);
             return false;
         }
         if let Err(e) = g.append(&Entry::Bar { bars: bars.clone() }) {
@@ -1208,8 +1265,9 @@ impl Deployment {
         g.last_feed_error = Some(error.clone());
         let failures = g.feed_failures;
         g.event("feed", format!("feed error ({failures} in a row): {error}"), None);
-        if g.feed_failures >= MAX_FEED_FAILURES && g.stored.status == Status::Running {
-            let reason = format!("paused after {MAX_FEED_FAILURES} feed failures in a row; last: {error}");
+        let max_failures = read_limits(&g.limits).max_feed_failures;
+        if g.feed_failures >= max_failures && g.stored.status == Status::Running {
+            let reason = format!("paused after {max_failures} feed failures in a row; last: {error}");
             g.set_status(Status::Paused, &reason);
             g.event("paused", reason, None);
         }

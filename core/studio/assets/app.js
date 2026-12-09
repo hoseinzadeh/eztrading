@@ -41,9 +41,13 @@ function el(tag, props, ...children) {
 }
 
 async function api(method, path, body) {
+  const headers = body === undefined ? {} : { 'Content-Type': 'application/json' };
+  // A Studio that listens beyond loopback can require a token to change settings.
+  const token = path.startsWith('/api/settings') && method !== 'GET' ? sessionStorage.getItem('ezt-settings-token') : null;
+  if (token) headers['X-Settings-Token'] = token;
   const res = await fetch(path, {
     method,
-    headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
+    headers,
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   let data = null;
@@ -878,10 +882,351 @@ function setView(view) {
   $('live-view').hidden = view !== 'live';
   $('cluster-view').hidden = view !== 'cluster';
   $('view-cluster').classList.toggle('active', view === 'cluster');
+  $('settings-view').hidden = view !== 'settings';
+  $('view-settings').classList.toggle('active', view === 'settings');
   clearTimeout(live.timer);
   clearTimeout(cluster.timer);
   if (view === 'live') liveLoop(true);
   if (view === 'cluster') clusterLoop(true);
+  if (view === 'settings') openSettings();
+}
+
+// ---- settings -----------------------------------------------------------------
+// The page is built from the schema that GET /api/settings returns, so sections that other
+// parts of the platform register (data providers, brokerages, databases, AI providers…) show
+// up here without changes to this file. Secrets are write-only: the server only says whether
+// one is set.
+
+const SETTINGS_TOKEN_KEY = 'ezt-settings-token';
+const settingsUi = { data: null, section: null, conn: null };
+
+function settingsSection(id) {
+  return settingsUi.data && settingsUi.data.schema.find((s) => s.id === id);
+}
+
+function sourceText(view) {
+  if (!view) return '';
+  if (view.locked) return view.source;
+  if (view.source === 'default') return 'default';
+  if (view.source === 'saved') return 'saved here';
+  return view.source;
+}
+
+// One input for a field. read() returns undefined for "unchanged", null for "reset or clear"
+// and the new value otherwise.
+function settingsInput(f, view, opts = {}) {
+  const editable = settingsUi.data.editable && !(view && view.locked);
+  const id = 'sf-' + Math.random().toString(36).slice(2);
+  const wrap = el('div', { className: 'fi' });
+  const current = view && 'value' in view ? view.value : f.default;
+  let input;
+  let cleared = false;
+  if (f.kind === 'bool') {
+    input = el('input', { type: 'checkbox', id, checked: !!current });
+  } else if (f.kind === 'select') {
+    input = el('select', { id });
+    for (const o of f.options) input.append(el('option', { value: o, textContent: o === '' ? '(not set)' : o }));
+    input.value = current == null ? '' : String(current);
+  } else if (f.kind === 'secret') {
+    input = el('input', { type: 'password', id, autocomplete: 'new-password', spellcheck: false });
+    input.placeholder = view && view.set ? 'saved: leave empty to keep' : (f.placeholder || 'not set');
+  } else {
+    const numeric = f.kind === 'integer' || f.kind === 'number';
+    input = el('input', { type: numeric ? 'number' : 'text', id, spellcheck: false });
+    if (numeric) {
+      input.step = f.kind === 'integer' ? '1' : 'any';
+      if (f.min != null) input.min = f.min;
+      if (f.max != null) input.max = f.max;
+    }
+    if (f.kind === 'list') input.value = Array.isArray(current) ? current.join(', ') : '';
+    else input.value = current == null ? '' : String(current);
+    input.placeholder = f.placeholder || (f.kind === 'list' ? 'comma separated' : (f.default != null && f.default !== '' ? String(f.default) : ''));
+  }
+  input.disabled = !editable;
+  wrap.append(input);
+  if (f.kind === 'secret' && view) {
+    if (view.set) wrap.append(el('span', { className: 'badge set', textContent: view.env ? 'from ${' + view.env + '}' : 'set' }));
+    if (view.set && editable && view.source !== 'default' && !String(view.source).startsWith('environment')) {
+      const clear = el('button', { type: 'button', className: 'linkish', textContent: 'Clear' });
+      clear.addEventListener('click', () => { cleared = !cleared; clear.textContent = cleared ? 'Will be cleared (undo)' : 'Clear'; input.disabled = cleared; });
+      wrap.append(clear);
+    }
+  }
+  if (view && view.locked) wrap.append(el('span', { className: 'badge locked', textContent: 'set by ' + view.source, title: 'Change or remove the command-line flag to edit this here' }));
+  else if (view && opts.showSource && f.kind !== 'secret') wrap.append(el('span', { className: 'badge', textContent: sourceText(view) }));
+  if (f.restart) wrap.append(el('span', { className: 'badge restart', textContent: 'restart', title: 'Takes effect when Studio restarts' }));
+  let reset = false;
+  if (opts.showSource && editable && view && view.source === 'saved' && f.kind !== 'secret') {
+    const b = el('button', { type: 'button', className: 'linkish', textContent: 'Reset', title: 'Go back to the environment variable or the default' });
+    b.addEventListener('click', () => { reset = !reset; b.textContent = reset ? 'Will reset (undo)' : 'Reset'; input.disabled = reset; });
+    wrap.append(b);
+  }
+  const read = () => {
+    if (!editable) return undefined;
+    if (reset) return null;
+    if (f.kind === 'secret') {
+      if (cleared) return null;
+      return input.value === '' ? undefined : input.value;
+    }
+    let v;
+    if (f.kind === 'bool') v = input.checked;
+    else if (f.kind === 'integer' || f.kind === 'number') v = input.value.trim() === '' ? null : Number(input.value);
+    else if (f.kind === 'list') v = input.value.split(/[,\n]/).map((s) => s.trim()).filter(Boolean);
+    else v = input.value.trim() === '' ? null : input.value.trim();
+    if (opts.always) return v;
+    const before = current == null ? null : current;
+    return JSON.stringify(v) === JSON.stringify(f.kind === 'list' && before == null ? [] : before) ? undefined : v;
+  };
+  const row = el('div', { className: 'set-field' });
+  const label = el('label', { className: 'fl', htmlFor: id, textContent: f.label });
+  if (f.required) label.append(el('span', { className: 'req', textContent: ' *' }));
+  row.append(label, wrap);
+  const help = [f.help, f.env ? `Environment variable: ${f.env}` : '', f.kind === 'secret' ? 'You can also type ${NAME} to read it from an environment variable.' : ''].filter(Boolean).join(' ');
+  if (help) row.append(el('div', { className: 'fh', textContent: help }));
+  return { row, read, key: f.key };
+}
+
+function collect(inputs) {
+  const values = {};
+  for (const i of inputs) {
+    const v = i.read();
+    if (v !== undefined) values[i.key] = v;
+  }
+  return values;
+}
+
+function renderSteps(ul, r) {
+  ul.textContent = '';
+  for (const st of r.steps) {
+    const li = el('li');
+    li.append(el('b', { className: st.ok ? 'ok' : 'no', textContent: st.ok ? '✓' : '✖' }), el('span', { textContent: `${st.name}: ${st.detail}` }));
+    ul.append(li);
+  }
+  if (!r.steps.length) ul.append(el('li', { className: 'muted', textContent: 'The test returned nothing.' }));
+}
+
+function afterSave(r, what) {
+  const parts = [`${what} saved.`];
+  if (r && r.cleared_secrets && r.cleared_secrets.length) parts.push(`Re-enter ${r.cleared_secrets.join(', ')}: the address changed, so the saved secret was not kept.`);
+  if (r && r.restart) parts.push('Restart Studio for it to take effect.');
+  say(parts.join(' '), 'ok');
+}
+
+async function loadSettings() {
+  settingsUi.data = await api('GET', '/api/settings');
+  const pending = settingsUi.data.restart_pending;
+  $('settings-pill').hidden = !pending.length;
+  $('settings-pill').textContent = pending.length ? 'restart' : '';
+  return settingsUi.data;
+}
+
+async function openSettings(sectionId) {
+  try { await loadSettings(); } catch (e) { say('Cannot load the settings: ' + e.message, 'err'); return; }
+  const sections = settingsUi.data.schema;
+  if (!sections.length) return;
+  if (sectionId || !settingsSection(settingsUi.section)) settingsUi.section = sectionId || sections[0].id;
+  renderSettings();
+}
+
+function renderSettingsBanner() {
+  const d = settingsUi.data;
+  const box = $('set-banner');
+  box.textContent = '';
+  if (d.restart_pending.length) box.append(el('div', { className: 'warn-box', textContent: `Restart Studio to apply the changes to: ${d.restart_pending.join(', ')}.` }));
+  if (!d.editable) {
+    box.append(el('div', { className: 'warn-box', textContent: 'Settings are read-only here because Studio listens beyond this computer. Start it with the environment variable EZT_SETTINGS_TOKEN set to allow changes with that token, or change settings on the server itself.' }));
+  } else if (d.needs_token) {
+    const has = !!sessionStorage.getItem(SETTINGS_TOKEN_KEY);
+    const input = el('input', { type: 'password', placeholder: has ? 'token entered for this tab' : 'settings token', autocomplete: 'off' });
+    const save = el('button', { type: 'button', className: 'btn', textContent: 'Use token' });
+    save.addEventListener('click', () => {
+      if (input.value) sessionStorage.setItem(SETTINGS_TOKEN_KEY, input.value);
+      else sessionStorage.removeItem(SETTINGS_TOKEN_KEY);
+      input.value = '';
+      say(sessionStorage.getItem(SETTINGS_TOKEN_KEY) ? 'Token kept for this browser tab.' : 'Token removed.', 'ok');
+      renderSettingsBanner();
+    });
+    const row = el('div', { className: 'row' }, el('span', { className: 'muted', textContent: 'Changes need the settings token (EZT_SETTINGS_TOKEN). It is kept only for this tab.' }), input, save);
+    box.append(row);
+  }
+}
+
+function renderSettings() {
+  const d = settingsUi.data;
+  const nav = $('set-sections');
+  nav.textContent = '';
+  for (const s of d.schema) {
+    const b = el('button', { type: 'button', className: s.id === settingsUi.section ? 'active' : '', textContent: s.title });
+    if (s.kind === 'connections') b.append(el('span', { className: 'count', textContent: String((d.sections[s.id].connections || []).length) }));
+    b.addEventListener('click', () => { settingsUi.section = s.id; renderSettings(); });
+    nav.append(el('li', {}, b));
+  }
+  renderSettingsBanner();
+  const s = settingsSection(settingsUi.section);
+  const body = $('set-body');
+  body.textContent = '';
+  body.append(el('h2', { textContent: s.title }));
+  if (s.description) body.append(el('p', { className: 'hint', textContent: s.description }));
+  if (s.kind === 'single') renderSingleSection(s, body);
+  else renderConnectionSection(s, body);
+}
+
+function renderSingleSection(s, body) {
+  const values = settingsUi.data.sections[s.id].values;
+  const inputs = s.fields.map((f) => settingsInput(f, values[f.key], { showSource: true }));
+  const box = el('div', { className: 'set-fields' });
+  inputs.forEach((i) => box.append(i.row));
+  body.append(box);
+  const steps = el('ul', { className: 'bt-steps' });
+  const row = el('div', { className: 'row' });
+  if (settingsUi.data.editable) {
+    const save = el('button', { type: 'button', className: 'btn primary', textContent: 'Save' });
+    save.addEventListener('click', async () => {
+      const changes = collect(inputs);
+      if (!Object.keys(changes).length) { say('Nothing changed.'); return; }
+      save.disabled = true;
+      try {
+        const r = await api('PUT', `/api/settings/${encodeURIComponent(s.id)}`, { values: changes });
+        afterSave(r, s.title);
+        if (s.id === 'cluster') initCluster().catch(() => {});
+        await openSettings(s.id);
+      } catch (e) { say(e.message, 'err'); } finally { save.disabled = false; }
+    });
+    row.append(save);
+  }
+  if (s.testable && settingsUi.data.editable) {
+    const test = el('button', { type: 'button', className: 'btn', textContent: 'Test' });
+    test.addEventListener('click', async () => {
+      steps.textContent = '';
+      steps.append(el('li', { className: 'muted', textContent: 'Testing…' }));
+      try { renderSteps(steps, await api('POST', `/api/settings/${encodeURIComponent(s.id)}/test`, { values: collect(inputs) })); } catch (e) { steps.textContent = ''; steps.append(el('li', { className: 'no', textContent: e.message })); }
+    });
+    row.append(test);
+  }
+  body.append(row, steps);
+}
+
+function typeOf(s, id) { return s.types.find((t) => t.id === id); }
+
+function renderConnectionSection(s, body) {
+  const list = settingsUi.data.sections[s.id].connections || [];
+  if (!s.types.length) {
+    body.append(el('p', { className: 'muted', textContent: 'No connection types are available yet.' }));
+    return;
+  }
+  const ul = el('ul', { className: 'conn-list' });
+  if (!list.length) ul.append(el('li', { className: 'muted', textContent: 'No connections yet.' }));
+  for (const c of list) {
+    const t = typeOf(s, c.type);
+    const li = el('li');
+    const head = el('div', { className: 'cn' }, el('span', { textContent: c.name }), el('span', { className: 'badge', textContent: t ? t.label : c.type }), el('span', { className: 'grow' }));
+    const steps = el('ul', { className: 'bt-steps' });
+    if (settingsUi.data.editable) {
+      if (t && t.testable) {
+        const test = el('button', { type: 'button', className: 'btn', textContent: 'Test' });
+        test.addEventListener('click', async () => {
+          steps.textContent = '';
+          steps.append(el('li', { className: 'muted', textContent: 'Testing…' }));
+          try { renderSteps(steps, await api('POST', `/api/settings/${encodeURIComponent(s.id)}/connections/${encodeURIComponent(c.name)}/test`, {})); } catch (e) { steps.textContent = ''; steps.append(el('li', { className: 'no', textContent: e.message })); }
+        });
+        head.append(test);
+      }
+      const edit = el('button', { type: 'button', className: 'btn', textContent: 'Edit' });
+      edit.addEventListener('click', () => openConnection(s, c));
+      const remove = el('button', { type: 'button', className: 'btn danger', textContent: 'Remove' });
+      remove.addEventListener('click', () => removeConnection(s, c));
+      head.append(edit, remove);
+    }
+    const summary = [];
+    for (const f of (t ? t.fields : [])) {
+      const v = c.values[f.key];
+      if (!v) continue;
+      if (f.kind === 'secret') summary.push(`${f.label}: ${v.set ? (v.env ? 'from ${' + v.env + '}' : 'set') : 'not set'}`);
+      else if (['url', 'address', 'text', 'select', 'path'].includes(f.kind) && v.value != null && v.value !== '') summary.push(`${f.label}: ${v.value}`);
+    }
+    li.append(head);
+    if (summary.length) li.append(el('div', { className: 'cd', textContent: summary.slice(0, 4).join(' · ') }));
+    li.append(steps);
+    ul.append(li);
+  }
+  body.append(ul);
+  if (settingsUi.data.editable) {
+    const add = el('button', { type: 'button', className: 'btn primary', textContent: 'Add connection' });
+    add.addEventListener('click', () => openConnection(s, null));
+    body.append(el('div', { className: 'row' }, add));
+  }
+}
+
+function renderConnectionFields() {
+  const { section: s, existing } = settingsUi.conn;
+  const t = typeOf(s, $('cn-type').value);
+  $('cn-desc').textContent = t.description || '';
+  const box = $('cn-fields');
+  box.textContent = '';
+  const same = existing && existing.type === t.id;
+  settingsUi.conn.inputs = t.fields.map((f) => settingsInput(f, same ? existing.values[f.key] : undefined, { always: !same }));
+  settingsUi.conn.inputs.forEach((i) => box.append(i.row));
+  $('cn-test').hidden = !t.testable;
+  $('cn-steps').textContent = '';
+}
+
+function openConnection(s, existing) {
+  settingsUi.conn = { section: s, existing, inputs: [] };
+  $('cn-title').textContent = existing ? `Edit ${existing.name}` : `Add to ${s.title}`;
+  const sel = $('cn-type');
+  sel.textContent = '';
+  for (const t of s.types) sel.append(el('option', { value: t.id, textContent: t.label }));
+  sel.value = existing ? existing.type : s.types[0].id;
+  $('cn-name').value = existing ? existing.name : '';
+  $('cn-error').hidden = true;
+  renderConnectionFields();
+  $('conn-modal').hidden = false;
+  $('cn-name').focus();
+}
+
+async function saveConnection(ev) {
+  ev.preventDefault();
+  const { section: s, existing, inputs } = settingsUi.conn;
+  const name = $('cn-name').value.trim();
+  const type = $('cn-type').value;
+  const values = collect(inputs);
+  $('cn-error').hidden = true;
+  $('cn-save').disabled = true;
+  try {
+    let r;
+    if (existing) {
+      r = await api('PUT', `/api/settings/${encodeURIComponent(s.id)}/connections/${encodeURIComponent(existing.name)}`, { type, rename: name !== existing.name ? name : undefined, values });
+    } else {
+      r = await api('POST', `/api/settings/${encodeURIComponent(s.id)}/connections`, { name, type, values });
+    }
+    $('conn-modal').hidden = true;
+    afterSave(r, `Connection ${name}`);
+    await openSettings(s.id);
+  } catch (e) {
+    $('cn-error').textContent = e.message;
+    $('cn-error').hidden = false;
+  } finally { $('cn-save').disabled = false; }
+}
+
+async function testConnection() {
+  const { section: s, existing, inputs } = settingsUi.conn;
+  const ul = $('cn-steps');
+  ul.textContent = '';
+  ul.append(el('li', { className: 'muted', textContent: 'Testing…' }));
+  try {
+    const r = await api('POST', `/api/settings/${encodeURIComponent(s.id)}/test`, { name: existing ? existing.name : undefined, type: $('cn-type').value, values: collect(inputs) });
+    renderSteps(ul, r);
+  } catch (e) { ul.textContent = ''; ul.append(el('li', { className: 'no', textContent: e.message })); }
+}
+
+async function removeConnection(s, c) {
+  const ok = await choose({ title: `Remove ${c.name}?`, text: 'Its saved values and secrets are deleted from this workspace. Anything that uses this connection stops working until you add it again.', options: [{ id: 'remove', label: 'Remove', cls: 'danger' }] });
+  if (!ok) return;
+  try {
+    await api('DELETE', `/api/settings/${encodeURIComponent(s.id)}/connections/${encodeURIComponent(c.name)}`);
+    say(`Removed ${c.name}.`, 'ok');
+    await openSettings(s.id);
+  } catch (e) { say(e.message, 'err'); }
 }
 
 // ---- server cluster (srvman) ------------------------------------------------------------
@@ -1722,6 +2067,11 @@ function wire() {
   $('btn-deploy').addEventListener('click', openDeploy);
   $('view-cluster').addEventListener('click', () => setView('cluster'));
   $('btn-cluster-deploy').addEventListener('click', openClusterDeploy);
+  $('view-settings').addEventListener('click', () => setView('settings'));
+  $('conn-form').addEventListener('submit', saveConnection);
+  $('cn-type').addEventListener('change', renderConnectionFields);
+  $('cn-test').addEventListener('click', testConnection);
+  $('cn-cancel').addEventListener('click', () => { $('conn-modal').hidden = true; });
   $('cluster-form').addEventListener('submit', submitClusterDeploy);
   $('cl-cancel').addEventListener('click', () => { $('cluster-modal').hidden = true; if (live.view === 'cluster') refreshCluster().catch(() => {}); });
   $('live-new').addEventListener('click', () => { setView('editor'); openDeploy(); });
@@ -1770,6 +2120,7 @@ function wire() {
       if (!$('limits-modal').hidden) $('lm-cancel').click();
       if (!$('bt-modal').hidden) $('bt-close').click();
       if (!$('cluster-modal').hidden) $('cl-cancel').click();
+      if (!$('conn-modal').hidden) $('cn-cancel').click();
       if (!$('choice-modal').hidden && live.cancelChoice) live.cancelChoice();
     }
   });
@@ -1802,6 +2153,7 @@ async function main() {
   await bootEditor();
   await loadFiles();
   loadAiStatus();
+  loadSettings().catch(() => {});
   refreshList().catch(() => {});
   initCluster().then(() => { if (cluster.configured) refreshCluster().catch(() => {}); });
   setInterval(() => { if (live.view !== 'live' && !document.hidden) refreshList().catch(() => {}); }, 5000);

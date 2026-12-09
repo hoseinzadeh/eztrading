@@ -13,6 +13,7 @@
     <button id="view-editor" class="view active" role="tab">Editor</button>
     <button id="view-live" class="view" role="tab">Live <span id="live-pill" class="pill" hidden></span></button>
     <button id="view-cluster" class="view" role="tab" hidden>Cluster <span id="cluster-pill" class="pill" hidden></span></button>
+    <button id="view-settings" class="view" role="tab" title="Connections, servers, limits and the AI assistant">Settings <span id="settings-pill" class="pill" hidden></span></button>
   </nav>
   <div class="file-actions">
     <span id="file-name" class="file-name">no file</span><span id="dirty" class="dirty" hidden>●</span>
@@ -251,6 +252,33 @@
     </div>
   </section>
 </main>
+
+<main id="settings-view" class="settings" hidden>
+  <aside class="set-nav">
+    <h3 class="side-h">Settings</h3>
+    <ul id="set-sections" class="set-list"></ul>
+    <p class="hint">Secrets you enter are kept in the workspace's <code>.studio/secrets.toml</code> (owner-only) and are never sent back to this page.</p>
+  </aside>
+  <section class="set-main">
+    <div id="set-banner"></div>
+    <div id="set-body"></div>
+  </section>
+</main>
+
+<div id="conn-modal" class="modal" hidden>
+  <form id="conn-form" class="modal-box wide" autocomplete="off">
+    <h2 id="cn-title">Add a connection</h2>
+    <div class="grid">
+      <label>Name <input id="cn-name" maxlength="40" required pattern="[A-Za-z0-9_\-]+" title="Letters, digits, - and _"></label>
+      <label>Type <select id="cn-type"></select></label>
+    </div>
+    <p id="cn-desc" class="hint"></p>
+    <div id="cn-fields" class="set-fields"></div>
+    <ul id="cn-steps" class="bt-steps"></ul>
+    <div id="cn-error" class="error-box" hidden></div>
+    <div class="row"><button type="submit" id="cn-save" class="btn primary">Save</button><button type="button" id="cn-test" class="btn">Test</button><button type="button" id="cn-cancel" class="btn">Cancel</button></div>
+  </form>
+</div>
 
 <div id="cluster-modal" class="modal" hidden>
   <form id="cluster-form" class="modal-box wide">

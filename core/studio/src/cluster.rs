@@ -15,10 +15,25 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
-/// Compiling a plugin takes a while (a C++ build).
-const BUILD_TIMEOUT: Duration = Duration::from_secs(300);
-const MAX_TASKS: usize = 50;
+/// How Studio talks to srvman. Defaults below; each can be changed in Settings (section `cluster`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClusterOptions {
+    /// `host:port` of srvman; `None` turns the cluster features off.
+    pub addr: Option<String>,
+    pub request_timeout: Duration,
+    /// Compiling a plugin takes a while (a C++ build).
+    pub build_timeout: Duration,
+    /// Finished deploy tasks kept for the UI.
+    pub max_tasks: usize,
+    /// How long a strategy deployed from Studio is subscribed for.
+    pub subscription_days: i64,
+}
+
+impl Default for ClusterOptions {
+    fn default() -> Self {
+        Self { addr: None, request_timeout: Duration::from_secs(20), build_timeout: Duration::from_secs(300), max_tasks: 50, subscription_days: 365 }
+    }
+}
 
 type Jobs = Arc<(Mutex<HashMap<u64, SrvManRep>>, Condvar)>;
 
@@ -40,7 +55,7 @@ impl Drop for Link {
 }
 
 pub struct Cluster {
-    addr: Option<String>,
+    opts: Mutex<ClusterOptions>,
     link: Mutex<Option<Link>>,
     jobs: Jobs,
     tasks: Mutex<BTreeMap<u64, Arc<Mutex<Task>>>>,
@@ -79,19 +94,40 @@ pub struct DeployRequest {
 
 impl Cluster {
     pub fn new(addr: Option<String>) -> Arc<Cluster> {
-        Arc::new(Cluster { addr, link: Mutex::new(None), jobs: Default::default(), tasks: Mutex::new(BTreeMap::new()), next_task: AtomicU64::new(1) })
+        Self::with_options(ClusterOptions { addr, ..Default::default() })
+    }
+
+    pub fn with_options(opts: ClusterOptions) -> Arc<Cluster> {
+        Arc::new(Cluster { opts: Mutex::new(opts), link: Mutex::new(None), jobs: Default::default(), tasks: Mutex::new(BTreeMap::new()), next_task: AtomicU64::new(1) })
+    }
+
+    pub fn options(&self) -> ClusterOptions {
+        lock(&self.opts).clone()
+    }
+
+    /// Applies new options; a new address drops the current link (the next request reconnects).
+    pub fn set_options(&self, opts: ClusterOptions) {
+        let moved = {
+            let mut cur = lock(&self.opts);
+            let moved = cur.addr != opts.addr;
+            *cur = opts;
+            moved
+        };
+        if moved {
+            lock(&self.link).take();
+        }
     }
 
     pub fn configured(&self) -> bool {
-        self.addr.is_some()
+        lock(&self.opts).addr.is_some()
     }
 
-    pub fn addr(&self) -> Option<&str> {
-        self.addr.as_deref()
+    pub fn addr(&self) -> Option<String> {
+        lock(&self.opts).addr.clone()
     }
 
     fn connect(&self) -> Result<Link, String> {
-        let addr = self.addr.clone().ok_or("no srvman address is configured (start Studio with --srvman HOST:PORT)")?;
+        let addr = self.addr().ok_or("no srvman address is configured (set it in Settings, or start Studio with --srvman HOST:PORT)")?;
         let alive = Arc::new(AtomicBool::new(true));
         let (mut threads, conn) = ConnectionInternal::connect(&addr, None, alive.clone(), None).map_err(|e| format!("cannot reach srvman at {addr}: {e}"))?;
         // The server introduces itself first; answer as a client (the same handshake the CLI does).
@@ -129,6 +165,7 @@ impl Cluster {
             SrvManReq::Subscribe(..) | SrvManReq::Unsubscribe(..) => |r| matches!(r, SrvManRep::Successful),
             _ => |_| true,
         };
+        let request_timeout = self.options().request_timeout;
         let mut guard = lock(&self.link);
         for attempt in 0..2 {
             if guard.as_ref().map_or(true, |l| !l.conn.connected()) {
@@ -141,7 +178,7 @@ impl Cluster {
             std::thread::spawn(move || {
                 let start = Instant::now();
                 while !d2.load(Ordering::Relaxed) {
-                    if start.elapsed() > REQUEST_TIMEOUT {
+                    if start.elapsed() > request_timeout {
                         alive.store(false, Ordering::Relaxed);
                         return;
                     }
@@ -198,7 +235,7 @@ impl Cluster {
         let servers = match self.request(SrvManReq::List(SrvManListReq::Clients)) {
             Ok(SrvManRep::Clients(c)) => c,
             Ok(_) => vec![],
-            Err(e) => return json!({ "configured": true, "connected": false, "addr": self.addr, "error": e }),
+            Err(e) => return json!({ "configured": true, "connected": false, "addr": self.addr(), "error": e }),
         };
         let mut problems: Vec<String> = vec![];
         let users = match self.request(SrvManReq::List(SrvManListReq::Users)) {
@@ -238,7 +275,7 @@ impl Cluster {
                 vec![]
             }
         };
-        json!({ "configured": true, "connected": true, "addr": self.addr, "servers": servers, "users": users, "plugins": plugins, "bots": bots, "problems": problems })
+        json!({ "configured": true, "connected": true, "addr": self.addr(), "servers": servers, "users": users, "plugins": plugins, "bots": bots, "problems": problems })
     }
 
     pub fn stop_bot(&self, id: u32) -> Result<(), String> {
@@ -280,7 +317,7 @@ impl Cluster {
         {
             let mut tasks = lock(&self.tasks);
             tasks.insert(id, task.clone());
-            while tasks.len() > MAX_TASKS {
+            while tasks.len() > self.options().max_tasks {
                 let first = *tasks.keys().next().unwrap();
                 tasks.remove(&first);
             }
@@ -333,7 +370,7 @@ impl Cluster {
 
         step("Uploading the source");
         let ids = self.submit(SrvManReq::Upload(Upload { id: existing, user: Some(req.user), name: Some(req.name.clone()), source: Some(req.source.clone()), version: Some("1.0.0".into()), price: None }))?;
-        let plugin_id = match self.wait_job(ids[0], REQUEST_TIMEOUT)? {
+        let plugin_id = match self.wait_job(ids[0], self.options().request_timeout)? {
             SrvManRep::CodeSrv(_, CodeSrvRep::Successful(id, _, _)) => id,
             SrvManRep::CodeSrv(_, CodeSrvRep::Error(e)) => return Err(e.to_string()),
             other => return Err(format!("unexpected answer: {other:?}")),
@@ -342,7 +379,7 @@ impl Cluster {
 
         step("Compiling on a code server (this takes a minute)");
         let ids = self.submit(SrvManReq::Build(plugin_id, false, None))?;
-        let machines = match self.wait_job(ids[0], BUILD_TIMEOUT)? {
+        let machines = match self.wait_job(ids[0], self.options().build_timeout)? {
             SrvManRep::CodeSrv(_, CodeSrvRep::Successful(_, _, m)) => m,
             SrvManRep::CodeSrv(_, CodeSrvRep::Error(e)) => return Err(e.to_string()),
             other => return Err(format!("unexpected answer: {other:?}")),
@@ -369,7 +406,7 @@ impl Cluster {
         }
 
         step("Allowing the user to run it");
-        let expire = com::chrono::Utc::now().naive_utc().date() + com::chrono::Duration::days(365);
+        let expire = com::chrono::Utc::now().naive_utc().date() + com::chrono::Duration::days(self.options().subscription_days);
         // a subscription that already exists is fine
         let _ = self.request(SrvManReq::Subscribe(req.user, plugin_id, false, expire));
         ok("subscribed".into());
@@ -378,7 +415,7 @@ impl Cluster {
         let ids = self.submit(SrvManReq::LoadPlugin(plugin_id, true))?;
         let mut loaded = 0;
         for id in &ids {
-            match self.wait_job(*id, BUILD_TIMEOUT)? {
+            match self.wait_job(*id, self.options().build_timeout)? {
                 SrvManRep::JobSrv(_, JobSrvRep::Plugin(..)) => loaded += 1,
                 SrvManRep::JobSrv(_, JobSrvRep::Error(e)) => return Err(e.to_string()),
                 other => return Err(format!("unexpected answer: {other:?}")),
@@ -388,7 +425,7 @@ impl Cluster {
 
         step("Starting the bot");
         let ids = self.submit(SrvManReq::Launch(req.user, machine))?;
-        match self.wait_job(ids[0], REQUEST_TIMEOUT)? {
+        match self.wait_job(ids[0], self.options().request_timeout)? {
             SrvManRep::JobSrv(_, JobSrvRep::Successful) => {}
             SrvManRep::JobSrv(_, JobSrvRep::Error(e)) => return Err(e.to_string()),
             other => return Err(format!("unexpected answer: {other:?}")),

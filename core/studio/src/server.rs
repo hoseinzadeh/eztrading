@@ -13,6 +13,8 @@ use crate::live::{self, Cursor, DeployRequest, LiveError};
 use crate::market::{self, Generator, Market};
 use crate::model::{self, Diagnostic, Severity};
 use crate::sim::{self, Config};
+use crate::config;
+use crate::settings::{Settings, SettingsError};
 use crate::testing;
 use actix_web::http::header;
 use actix_web::{guard, web, HttpResponse, ResponseError};
@@ -30,8 +32,6 @@ pub const APP_JS: &str = include_str!("../assets/app.js");
 pub const APP_CSS: &str = include_str!("../assets/app.css");
 pub const SML_JS: &str = include_str!("../assets/sml-language.js");
 
-const MAX_FILE_BYTES: usize = 256 * 1024;
-const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 pub type SharedLlm = Arc<dyn Llm + Send + Sync>;
 
@@ -45,6 +45,14 @@ pub struct AppState {
     pub allowed_hosts: Vec<String>,
     pub live: Arc<live::Manager>,
     pub cluster: Arc<crate::cluster::Cluster>,
+    /// Everything adjustable in the Settings page (see `crate::settings`).
+    pub settings: Arc<Settings>,
+}
+
+impl AppState {
+    fn max_file_bytes(&self) -> usize {
+        config::max_file_bytes(&self.settings)
+    }
 }
 
 #[derive(Debug)]
@@ -59,6 +67,9 @@ impl ApiError {
     }
     fn not_found(message: impl Into<String>) -> Self {
         Self { status: actix_web::http::StatusCode::NOT_FOUND, message: message.into() }
+    }
+    fn forbidden(message: impl Into<String>) -> Self {
+        Self { status: actix_web::http::StatusCode::FORBIDDEN, message: message.into() }
     }
     fn conflict(message: impl Into<String>) -> Self {
         Self { status: actix_web::http::StatusCode::CONFLICT, message: message.into() }
@@ -111,8 +122,9 @@ pub fn origin_allowed(origin: Option<&str>, allowed: &[String]) -> bool {
 
 pub fn configure(cfg: &mut web::ServiceConfig, state: web::Data<AppState>) {
     let allowed = state.allowed_hosts.clone();
+    let max_body = state.settings.usize(config::SERVER, "max_body_kib").max(64) * 1024;
     cfg.app_data(state)
-        .app_data(web::JsonConfig::default().limit(MAX_BODY_BYTES).error_handler(|err, _| ApiError::bad(err.to_string()).into()))
+        .app_data(web::JsonConfig::default().limit(max_body).error_handler(|err, _| ApiError::bad(err.to_string()).into()))
         .service(
             web::scope("")
                 .guard(guard::fn_guard(move |ctx| {
@@ -149,6 +161,13 @@ pub fn configure(cfg: &mut web::ServiceConfig, state: web::Data<AppState>) {
                 .route("/api/live/{id}/source", web::get().to(live_source))
                 .route("/api/live/{id}/limits", web::put().to(live_limits))
                 .route("/api/live/{id}/{action}", web::post().to(live_action))
+                .route("/api/settings", web::get().to(settings_get))
+                .route("/api/settings/{section}", web::put().to(settings_put))
+                .route("/api/settings/{section}/test", web::post().to(settings_test))
+                .route("/api/settings/{section}/connections", web::post().to(settings_add))
+                .route("/api/settings/{section}/connections/{name}", web::put().to(settings_edit))
+                .route("/api/settings/{section}/connections/{name}", web::delete().to(settings_remove))
+                .route("/api/settings/{section}/connections/{name}/test", web::post().to(settings_test_saved))
                 .route("/api/ai/status", web::get().to(ai_status))
                 .route("/api/ai/{task}", web::post().to(ai_task)),
         );
@@ -215,8 +234,8 @@ struct WriteReq {
 
 async fn write_file(state: web::Data<AppState>, name: web::Path<String>, body: web::Json<WriteReq>) -> ApiResult {
     let path = file_path(&state, &name)?;
-    if body.content.len() > MAX_FILE_BYTES {
-        return Err(ApiError::bad(format!("files are limited to {} KiB", MAX_FILE_BYTES / 1024)));
+    if body.content.len() > state.max_file_bytes() {
+        return Err(ApiError::bad(format!("files are limited to {} KiB", state.max_file_bytes() / 1024)));
     }
     let tmp = state.dir.join(format!(".{name}.tmp"));
     std::fs::write(&tmp, &body.content).and_then(|_| std::fs::rename(&tmp, &path)).map_err(|e| ApiError::internal(format!("cannot write file: {e}")))?;
@@ -254,9 +273,9 @@ fn params_json(strategy: &model::Strategy, machine: Option<&str>) -> Value {
     Value::Array(items)
 }
 
-async fn analyze_source(body: web::Json<SourceReq>) -> ApiResult {
+async fn analyze_source(state: web::Data<AppState>, body: web::Json<SourceReq>) -> ApiResult {
     let SourceReq { source, machine } = body.into_inner();
-    if source.len() > MAX_FILE_BYTES {
+    if source.len() > state.max_file_bytes() {
         return Err(ApiError::bad("source is too large"));
     }
     let resp = web::block(move || match model::parse(&source) {
@@ -303,7 +322,7 @@ fn compiler_diagnostics(lines: &[String]) -> Vec<Diagnostic> {
 
 async fn compile_source(state: web::Data<AppState>, body: web::Json<SourceReq>) -> ApiResult {
     let source = body.into_inner().source;
-    if source.len() > MAX_FILE_BYTES {
+    if source.len() > state.max_file_bytes() {
         return Err(ApiError::bad("source is too large"));
     }
     let checker = state.checker.clone();
@@ -372,9 +391,9 @@ fn fail(message: impl Into<String>) -> Value {
     json!({ "ok": false, "error": { "message": message.into() } })
 }
 
-async fn run_backtest(body: web::Json<BacktestReq>) -> ApiResult {
+async fn run_backtest(state: web::Data<AppState>, body: web::Json<BacktestReq>) -> ApiResult {
     let req = body.into_inner();
-    if req.source.len() > MAX_FILE_BYTES {
+    if req.source.len() > state.max_file_bytes() {
         return Err(ApiError::bad("source is too large"));
     }
     let resp = web::block(move || -> Value {
@@ -415,14 +434,15 @@ struct TestReq {
     tests: String,
 }
 
-async fn run_tests(body: web::Json<TestReq>) -> ApiResult {
+async fn run_tests(state: web::Data<AppState>, body: web::Json<TestReq>) -> ApiResult {
     let req = body.into_inner();
+    let max_tests = state.settings.usize(config::LIMITS, "max_tests").max(1);
     let resp = web::block(move || -> Value {
         let strategy = match model::parse(&req.source) {
             Ok(s) => s,
             Err(d) => return json!({ "ok": false, "error": format!("the strategy has a syntax error on line {}: {}", d.line, d.message) }),
         };
-        let file = match testing::parse_tests(&req.tests) {
+        let file = match testing::parse_tests_limited(&req.tests, max_tests) {
             Ok(f) => f,
             Err(e) => return json!({ "ok": false, "error": e }),
         };
@@ -455,7 +475,8 @@ async fn ai_task(state: web::Data<AppState>, task: web::Path<String>, body: web:
     };
     let task = task.into_inner();
     let req = body.into_inner();
-    if req.prompt.len() > 8_000 || req.source.len() > MAX_FILE_BYTES {
+    let max_prompt = state.settings.usize(config::LIMITS, "max_prompt_chars").max(100);
+    if req.prompt.chars().count() > max_prompt || req.source.len() > state.max_file_bytes() {
         return Err(ApiError::bad("the request is too large"));
     }
     let checker = state.checker.clone();
@@ -493,6 +514,93 @@ async fn ai_task(state: web::Data<AppState>, task: web::Path<String>, body: web:
     Ok(HttpResponse::Ok().json(resp))
 }
 
+// ---- settings ----------------------------------------------------------------
+
+fn settings_err(e: SettingsError) -> ApiError {
+    match e {
+        SettingsError::Invalid(m) => ApiError::bad(m),
+        SettingsError::NotFound(m) => ApiError::not_found(m),
+        SettingsError::Conflict(m) => ApiError::conflict(m),
+        SettingsError::Forbidden(m) => ApiError::forbidden(m),
+        SettingsError::Internal(m) => ApiError::internal(m),
+    }
+}
+
+/// Settings writes need loopback, or the settings token when one is configured.
+fn may_write(state: &AppState, req: &actix_web::HttpRequest) -> Result<(), ApiError> {
+    let token = req.headers().get("X-Settings-Token").and_then(|v| v.to_str().ok());
+    state.settings.check_write(token).map_err(settings_err)
+}
+
+#[derive(Deserialize, Default)]
+struct SettingsBody {
+    #[serde(default)]
+    values: serde_json::Map<String, Value>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
+    /// For an edit: the new name of the connection.
+    #[serde(default)]
+    rename: Option<String>,
+}
+
+async fn settings_get(state: web::Data<AppState>) -> HttpResponse {
+    HttpResponse::Ok().insert_header((header::CACHE_CONTROL, "no-store")).json(state.settings.view())
+}
+
+async fn settings_put(state: web::Data<AppState>, req: actix_web::HttpRequest, section: web::Path<String>, body: web::Json<SettingsBody>) -> ApiResult {
+    may_write(&state, &req)?;
+    let r = state.settings.update(&section, &body.values).map_err(settings_err)?;
+    Ok(HttpResponse::Ok().json(r))
+}
+
+async fn settings_add(state: web::Data<AppState>, req: actix_web::HttpRequest, section: web::Path<String>, body: web::Json<SettingsBody>) -> ApiResult {
+    may_write(&state, &req)?;
+    let b = body.into_inner();
+    let name = b.name.ok_or_else(|| ApiError::bad("the connection needs a name"))?;
+    let kind = b.kind.ok_or_else(|| ApiError::bad("the connection needs a type"))?;
+    let r = state.settings.add_connection(&section, name.trim(), &kind, &b.values).map_err(settings_err)?;
+    Ok(HttpResponse::Ok().json(r))
+}
+
+async fn settings_edit(state: web::Data<AppState>, req: actix_web::HttpRequest, path: web::Path<(String, String)>, body: web::Json<SettingsBody>) -> ApiResult {
+    may_write(&state, &req)?;
+    let (section, name) = path.into_inner();
+    let b = body.into_inner();
+    let r = state.settings.update_connection(&section, &name, b.kind.as_deref(), b.rename.as_deref().map(str::trim), &b.values).map_err(settings_err)?;
+    Ok(HttpResponse::Ok().json(r))
+}
+
+async fn settings_remove(state: web::Data<AppState>, req: actix_web::HttpRequest, path: web::Path<(String, String)>) -> ApiResult {
+    may_write(&state, &req)?;
+    let (section, name) = path.into_inner();
+    let r = state.settings.remove_connection(&section, &name).map_err(settings_err)?;
+    Ok(HttpResponse::Ok().json(r))
+}
+
+/// Tests values from the form before they are saved (a saved connection's secrets are used for
+/// fields left empty, as long as its address did not change).
+async fn settings_test(state: web::Data<AppState>, req: actix_web::HttpRequest, section: web::Path<String>, body: web::Json<SettingsBody>) -> ApiResult {
+    // A test makes outbound requests with the stored secrets, so it is guarded like a write.
+    may_write(&state, &req)?;
+    let st = state.settings.clone();
+    let b = body.into_inner();
+    let r = web::block(move || st.test_candidate(&section, b.name.as_deref(), b.kind.as_deref().unwrap_or(""), &b.values))
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .map_err(settings_err)?;
+    Ok(HttpResponse::Ok().json(r))
+}
+
+async fn settings_test_saved(state: web::Data<AppState>, req: actix_web::HttpRequest, path: web::Path<(String, String)>) -> ApiResult {
+    may_write(&state, &req)?;
+    let st = state.settings.clone();
+    let (section, name) = path.into_inner();
+    let r = web::block(move || st.test(&section, Some(&name))).await.map_err(|e| ApiError::internal(e.to_string()))?.map_err(settings_err)?;
+    Ok(HttpResponse::Ok().json(r))
+}
+
 // ---- live deployments -------------------------------------------------------
 
 fn live_err(e: LiveError) -> ApiError {
@@ -507,9 +615,9 @@ fn live_err(e: LiveError) -> ApiError {
 async fn live_list(state: web::Data<AppState>) -> ApiResult {
     Ok(HttpResponse::Ok().json(json!({
         "deployments": state.live.list(),
-        "max_running": live::MAX_RUNNING,
-        "max_deployments": live::MAX_DEPLOYMENTS,
-        "max_bars": live::MAX_LIVE_BARS,
+        "max_running": state.live.limits().max_running,
+        "max_deployments": state.live.limits().max_deployments,
+        "max_bars": state.live.limits().max_bars,
         "twelvedata": std::env::var("TWELVEDATA_API_KEY").map_or(false, |k| !k.trim().is_empty()),
         "kill_switch": state.live.brokers().kill_switch().is_tripped(),
     })))
@@ -727,11 +835,17 @@ mod tests {
         }
     }
 
+    fn test_settings() -> Arc<Settings> {
+        let s = Settings::in_memory(Arc::new(|_| None));
+        config::register(&s, "test-model");
+        s
+    }
+
     fn state(dir: &std::path::Path, llm: Option<SharedLlm>) -> web::Data<AppState> {
         prepare_workspace(dir).unwrap();
         // The compiler binary is not needed by these tests (compile is exercised in the CLI tests).
         let checker = Arc::new(Checker::new(PathBuf::from("/nonexistent/compile"), PathBuf::from("/nonexistent/libs")));
-        web::Data::new(AppState {
+        let st = web::Data::new(AppState {
             dir: dir.to_path_buf(),
             checker,
             llm,
@@ -741,7 +855,10 @@ mod tests {
             allowed_hosts: vec!["studio.example".into()],
             live: live::Manager::open(dir).unwrap(),
             cluster: crate::cluster::Cluster::new(None),
-        })
+            settings: test_settings(),
+        });
+        config::wire(&st.settings, st.live.clone(), st.cluster.clone());
+        st
     }
 
     macro_rules! app {
@@ -791,6 +908,66 @@ mod tests {
         assert_eq!(r.status(), StatusCode::NOT_FOUND);
         let r = atest::call_service(&app, atest::TestRequest::get().uri("/api/files").insert_header((header::HOST, "studio.example")).to_request()).await;
         assert_eq!(r.status(), StatusCode::OK);
+    }
+
+    fn put(uri: &str, body: Value) -> atest::TestRequest {
+        atest::TestRequest::put().uri(uri).insert_header((header::HOST, "127.0.0.1:8787")).set_json(body)
+    }
+
+    #[actix_web::test]
+    async fn settings_change_limits_and_never_return_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), None);
+        st.settings.set_write_policy(true, None);
+        let app = app!(st);
+        let v: Value = atest::call_and_read_body_json(&app, get("/api/settings").to_request()).await;
+        assert_eq!(v["editable"], true);
+        assert!(v["schema"].as_array().unwrap().iter().any(|s| s["id"] == "limits"));
+
+        let r = atest::call_service(&app, put("/api/settings/limits", json!({"values": {"max_running": 3, "max_file_kib": 1}})).to_request()).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let l: Value = atest::call_and_read_body_json(&app, get("/api/live").to_request()).await;
+        assert_eq!(l["max_running"], 3);
+        // The file limit applies at once.
+        let big = "x".repeat(2000);
+        let r = atest::call_service(&app, put("/api/files/big.sm", json!({"content": big})).to_request()).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+
+        let r = atest::call_service(&app, put("/api/settings/limits", json!({"values": {"max_running": 0}})).to_request()).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "out of range");
+        let r = atest::call_service(&app, put("/api/settings/nope", json!({"values": {}})).to_request()).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+        let r = atest::call_service(&app, put("/api/settings/assistant", json!({"values": {"api_key": "sk-very-secret"}})).to_request()).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let body = atest::read_body(atest::call_service(&app, get("/api/settings").to_request()).await).await;
+        let text = String::from_utf8_lossy(&body);
+        assert!(!text.contains("sk-very-secret"));
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["sections"]["assistant"]["values"]["api_key"]["set"], true);
+    }
+
+    #[actix_web::test]
+    async fn settings_writes_need_loopback_or_the_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), None);
+        st.settings.set_write_policy(false, None);
+        let app = app!(st);
+        let change = || put("/api/settings/limits", json!({"values": {"max_running": 2}}));
+        assert_eq!(atest::call_service(&app, change().to_request()).await.status(), StatusCode::FORBIDDEN);
+        let v: Value = atest::call_and_read_body_json(&app, get("/api/settings").to_request()).await;
+        assert_eq!(v["editable"], false);
+
+        st.settings.set_write_policy(false, Some("s3cret-token".into()));
+        assert_eq!(atest::call_service(&app, change().to_request()).await.status(), StatusCode::FORBIDDEN);
+        let wrong = change().insert_header(("X-Settings-Token", "nope")).to_request();
+        assert_eq!(atest::call_service(&app, wrong).await.status(), StatusCode::FORBIDDEN);
+        let right = change().insert_header(("X-Settings-Token", "s3cret-token")).to_request();
+        assert_eq!(atest::call_service(&app, right).await.status(), StatusCode::OK);
+        // Tests send the stored secrets out, so they are guarded too.
+        st.settings.set_write_policy(false, None);
+        let t = atest::call_service(&app, post("/api/settings/cluster/test", json!({"values": {}})).to_request()).await;
+        assert_eq!(t.status(), StatusCode::FORBIDDEN);
     }
 
     #[actix_web::test]
@@ -968,6 +1145,7 @@ mod tests {
             allowed_hosts: vec![],
             live: live::Manager::open_with(dir.path(), Arc::new(brokers)).unwrap(),
             cluster: crate::cluster::Cluster::new(None),
+            settings: test_settings(),
         });
         let app = app!(st);
         let l: Value = atest::call_and_read_body_json(&app, get("/api/brokers").to_request()).await;
@@ -1027,7 +1205,7 @@ mod tests {
         let app = app!(st);
         let l: Value = atest::call_and_read_body_json(&app, get("/api/live").to_request()).await;
         assert_eq!(l["deployments"], json!([]));
-        assert_eq!(l["max_running"], live::MAX_RUNNING);
+        assert_eq!(l["max_running"], live::LiveLimits::default().max_running);
 
         let feed = json!({"kind": "simulated", "generator": {"kind": "sine", "seed": 3, "vol": 0.004, "period": 40, "amplitude": 0.2}, "tick_ms": 20});
         let s: Value = atest::call_and_read_body_json(&app, post("/api/live", deploy_body(feed)).to_request()).await;
