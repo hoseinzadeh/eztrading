@@ -21,7 +21,8 @@ pub type EnvFn = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 /// Reads a saved secret by its id (see [`CredentialRef::Store`]).
 pub type SecretFn = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
-const MAX_SPEC_BYTES: u64 = 64 * 1024;
+/// The default largest connection or mapping file read (see [`Brokers::with_max_file_bytes`]).
+pub const DEFAULT_MAX_FILE_BYTES: u64 = 64 * 1024;
 
 pub struct Brokers {
     dir: PathBuf,
@@ -29,6 +30,7 @@ pub struct Brokers {
     secrets: Option<SecretFn>,
     kill: KillSwitch,
     allow_live: bool,
+    max_file_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -67,7 +69,13 @@ pub fn valid_name(n: &str) -> bool {
 
 impl Brokers {
     pub fn new(workspace: &Path, allow_live: bool, env: EnvFn) -> Self {
-        Self { dir: workspace.join("brokers"), env, secrets: None, kill: KillSwitch::default(), allow_live }
+        Self { dir: workspace.join("brokers"), env, secrets: None, kill: KillSwitch::default(), allow_live, max_file_bytes: DEFAULT_MAX_FILE_BYTES }
+    }
+
+    /// The largest connection or mapping file that will be read (a setting, not a constant).
+    pub fn with_max_file_bytes(mut self, n: u64) -> Self {
+        self.max_file_bytes = n.max(1024);
+        self
     }
 
     /// Lets connections read credentials saved by the server (`{"store": "id"}`).
@@ -86,10 +94,10 @@ impl Brokers {
         }
     }
 
-    fn read_file(path: &Path, what: &str) -> Result<Value, String> {
+    fn read_file(&self, path: &Path, what: &str) -> Result<Value, String> {
         let meta = std::fs::metadata(path).map_err(|_| format!("there is no {what} (expected {})", path.display()))?;
-        if meta.len() > MAX_SPEC_BYTES {
-            return Err(format!("{} is too large", path.display()));
+        if meta.len() > self.max_file_bytes {
+            return Err(format!("{} is larger than the {} bytes allowed (see the brokers file size setting)", path.display(), self.max_file_bytes));
         }
         let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         serde_json::from_str(&text).map_err(|e| format!("{} is not valid JSON: {e}", path.display()))
@@ -102,7 +110,7 @@ impl Brokers {
         }
         let path = self.dir.join("mappings").join(format!("{api}.json"));
         if path.exists() {
-            return Self::read_file(&path, &format!("mapping named `{api}`"));
+            return self.read_file(&path, &format!("mapping named `{api}`"));
         }
         ezt_broker::mapping::builtin(api).ok_or_else(|| format!("there is no mapping named `{api}` (expected {})", path.display()))
     }
@@ -160,7 +168,7 @@ impl Brokers {
         if !valid_name(name) {
             return Err(format!("`{name}` is not a valid connection name"));
         }
-        Self::read_file(&self.dir.join(format!("{name}.json")), &format!("connection named `{name}`"))
+        self.read_file(&self.dir.join(format!("{name}.json")), &format!("connection named `{name}`"))
     }
 
     pub fn spec(&self, name: &str) -> Result<ConnectionSpec, String> {

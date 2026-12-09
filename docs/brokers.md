@@ -375,7 +375,9 @@ one page can draw both:
 ```
 
 Field kinds are the database's (`text`, `number`, `secret`, `path`, `bool`, `select`,
-`map`); a field's `key` is its place in the connection file (`limits.max_orders`).
+`map`) plus `list` (`limits.symbols`) and `url` (`base_url`); a field's `key` is its
+place in the connection file (`limits.max_orders`). The largest connection or mapping
+file Studio reads is a setting too (`Brokers::with_max_file_bytes`, 64 KiB by default).
 A `secret` field is never shown back. Its `sources` list where the value may live,
 and a page saves the source, never the value: a variable name, a file path, or a
 secret it has handed to the server's secret store (`Brokers::with_secret_store`),

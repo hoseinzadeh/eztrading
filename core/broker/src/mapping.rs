@@ -736,8 +736,8 @@ pub fn common_fields() -> Value {
         {"key": "limits.max_order_value", "label": "Largest single order (account currency)", "kind": "number", "required": false, "required_for_live": true, "help": "Required for live"},
         {"key": "limits.max_position_value", "label": "Largest position after a fill", "kind": "number", "required": false, "required_for_live": true, "help": "Required for live"},
         {"key": "limits.max_orders", "label": "Most orders per deployment", "kind": "number", "required": false, "help": ""},
-        {"key": "limits.symbols", "label": "Only these symbols", "kind": "text", "required": false, "help": "Comma-separated; saved as a list. Empty allows every symbol"},
-        {"key": "base_url", "label": "Test server", "kind": "text", "required": false, "help": "Paper only: send every request to a local stand-in (http://127.0.0.1:...) instead of the brokerage"}
+        {"key": "limits.symbols", "label": "Only these symbols", "kind": "list", "required": false, "help": "Empty allows every symbol"},
+        {"key": "base_url", "label": "Test server", "kind": "url", "required": false, "help": "Paper only: send every request to a local stand-in (http://127.0.0.1:...) instead of the brokerage"}
     ])
 }
 
