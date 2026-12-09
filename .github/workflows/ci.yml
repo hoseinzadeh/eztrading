@@ -24,6 +24,12 @@ jobs:
           cargo run -q -p agent -- check tests/example.sm
       - name: Generated C++ and the C++ runtime compile
         run: scripts/check-cpp.sh
+      - name: Scheduler wake-up latency
+        # shared runners are noisy, so allow more than the 20 ms default
+        env:
+          EZT_MAX_TIMED_LATE_MS: "50"
+          EZT_MAX_EVENT_LATE_MS: "50"
+        run: scripts/test-scheduler.sh
       - name: Syntax-check the Studio front end
         run: |
           node --check core/studio/assets/app.js

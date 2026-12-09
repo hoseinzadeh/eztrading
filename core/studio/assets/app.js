@@ -1898,7 +1898,9 @@ function renderDetail(d, change) {
   bd.replaceWith(Object.assign(badge(s.status), { id: 'dep-badge' }));
   $('dep-reason').textContent = s.reason || '';
   const uptime = s.started_ms ? fmtDuration((s.ended_ms || Date.now()) - s.started_ms) : '–';
-  $('dep-meta').textContent = `${s.feed} · ${s.strategy_file || 'editor buffer'} · ${s.machine} · up ${uptime} · last bar ${s.last_label || '–'} (${ago(s.last_bar_ms)})`;
+  const lat = d.feed_health.latency;
+  const reacts = lat ? ` · reacts in ${lat.p50_wake_ms.toFixed(2)} ms (p99 ${lat.p99_wake_ms.toFixed(2)} ms)` : '';
+  $('dep-meta').textContent = `${s.feed} · ${s.strategy_file || 'editor buffer'} · ${s.machine} · up ${uptime} · last bar ${s.last_label || '–'} (${ago(s.last_bar_ms)})${reacts}`;
 
   const status = s.status;
   const isFinal = status === 'stopped' || status === 'finished' || status === 'error';
@@ -2192,6 +2194,8 @@ function updateDeployFields() {
   const note = $('dp-feed-note');
   $('dp-provider-wrap').hidden = kind !== 'data';
   $('dp-datasize-wrap').hidden = kind !== 'data';
+  $('dp-minstep-wrap').hidden = true;
+  $('dp-reconnect-wrap').hidden = true;
   $('dp-interval').min = kind === 'broker' ? '0.25' : '5';
   $('dp-interval').step = kind === 'broker' ? 'any' : '1';
   if (kind === 'broker') {
@@ -2202,6 +2206,9 @@ function updateDeployFields() {
   else if (kind === 'replay') note.textContent = 'Plays a price history back one bar per interval and finishes when it ends. A quick way to watch a strategy run through a past market.';
   else updateDataFields();
 }
+
+/** The value of the bar-size picker that chooses the provider's stream. */
+const STREAM = 'stream';
 
 /** The provider and bar-size pickers of the market-data feed. */
 function updateDataFields() {
@@ -2217,10 +2224,16 @@ function updateDataFields() {
   size.textContent = '';
   if (!p || p.quotes) size.append(el('option', { value: '', textContent: 'Latest quote at each poll' }));
   for (const b of (p && p.history ? p.bar_sizes : [])) size.append(el('option', { value: b, textContent: `Finished ${b} bars` }));
+  if (p && p.streaming) size.append(el('option', { value: STREAM, textContent: 'Each price as it arrives (stream)' }));
   if ([...size.options].some((o) => o.value === keepSize)) size.value = keepSize;
+  const streaming = size.value === STREAM;
+  $('dp-interval-wrap').hidden = streaming;
+  $('dp-minstep-wrap').hidden = !streaming;
+  $('dp-reconnect-wrap').hidden = !streaming;
   const note = $('dp-feed-note');
   if (!p) note.textContent = 'No market-data provider is set up. Add one under Market data in the Live view.';
   else if (!p.ready) note.textContent = `${p.name} is not ready: ${p.error || 'enter its key under Market data'}. The deployment will be refused.`;
+  else if (streaming) note.textContent = `Keeps a connection open to ${p.name} and runs the strategy on each price as it arrives. Processes that listen wake on every price; \`every 50 ms\` means 50 ms of real time.`;
   else if (size.value) note.textContent = `Asks ${p.name} once per interval and applies each ${size.value} bar once it has finished. Other sizes can be typed into the mapping or built from smaller ones.`;
   else note.textContent = `Polls the latest price from ${p.name} once per interval. Bars are the polled prices.`;
 }
@@ -2263,6 +2276,9 @@ function deployFeed() {
   if (kind === 'broker') {
     const c = selectedConnection() || live.brokers.list.find((x) => x.ready);
     return { kind, broker: c ? c.name : '', symbols, tick_ms: Math.round(Number($('dp-interval').value) * 1000) };
+  }
+  if ($('dp-datasize').value === STREAM) {
+    return { kind: 'stream', provider: $('dp-provider').value, symbols, min_step_ms: Number($('dp-minstep').value), reconnect_ms: Number($('dp-reconnect').value) };
   }
   const feed = { kind, provider: $('dp-provider').value, symbols, interval_secs: Number($('dp-interval').value) };
   if ($('dp-datasize').value) feed.bar_size = $('dp-datasize').value;

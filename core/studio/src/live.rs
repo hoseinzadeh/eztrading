@@ -20,10 +20,10 @@
 
 use crate::analyze::analyze;
 use crate::brokers::{Brokers, Disconnected};
-use crate::feed::{self, Feed, FeedSpec, Poll};
+use crate::feed::{self, Feed, FeedSpec, Opened, Poll};
 use crate::market::Bar;
 use crate::model::{self, Severity};
-use crate::sim::{Config, Engine, PositionInfo, ProcessInfo, Risk, SimError, Stats, StepReport, Timeline, Trade};
+use crate::sim::{Clock, Config, Engine, PositionInfo, ProcessInfo, Risk, SimError, Stats, StepReport, Timeline, Trade};
 use ezt_broker as bk;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
@@ -34,6 +34,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
+
+#[path = "live_push.rs"]
+mod push;
+pub use push::LatencyView;
 
 // Defaults of [`LiveLimits`]; each one can be changed in Settings (section `limits`).
 pub const MAX_DEPLOYMENTS: usize = 50;
@@ -231,6 +235,14 @@ struct Stored {
 #[serde(tag = "t", rename_all = "snake_case")]
 enum Entry {
     Bar { bars: BTreeMap<String, Bar> },
+    /// A step on the wall clock (a stream): its time in Unix ms, and whether a new price arrived
+    /// (otherwise a timed process was due). Replayed with the same time after a restart.
+    Tick {
+        bars: BTreeMap<String, Bar>,
+        at_ms: i64,
+        #[serde(default = "yes")]
+        fresh: bool,
+    },
     Flatten,
     Limits { max_position_value: Option<f64> },
     /// Cancel every working order.
@@ -264,6 +276,8 @@ struct Inner {
     /// Why the brokerage could not be reached after a restart (the deployment is paused).
     connect_error: Option<String>,
     limits: SharedLimits,
+    /// Streams: how long each price took from arrival to waking the strategy.
+    latency: push::Latency,
 }
 
 pub struct Deployment {
@@ -336,6 +350,9 @@ pub struct BrokerView {
 pub struct FeedHealth {
     pub consecutive_failures: u32,
     pub last_error: Option<String>,
+    /// Streams: time from a price arriving to the strategy waking on it, and to the step's end.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latency: Option<LatencyView>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -565,7 +582,7 @@ impl Manager {
         }
         req.feed.validate().map_err(LiveError::Invalid)?;
         let bar_seconds = req.bar_seconds.unwrap_or_else(|| req.feed.default_bar_seconds());
-        let feed = feed::open_with(&req.feed, bar_seconds, Some(&self.brokers), Some(&self.data)).map_err(LiveError::Invalid)?;
+        let feed = feed::open_any(&req.feed, bar_seconds, Some(&self.brokers), Some(&self.data)).map_err(LiveError::Invalid)?;
         let risk = Risk { max_position_value: req.max_position_value };
         let id = self.new_id();
         let dir = self.root.join(&id);
@@ -602,13 +619,16 @@ impl Manager {
             Some(b) => Engine::with_broker(strategy, &req.feed.symbols(), bar_seconds, &cfg, b),
             None => Engine::new(strategy, &req.feed.symbols(), bar_seconds, &cfg),
         };
-        let engine = match engine {
+        let mut engine = match engine {
             Ok(e) => e,
             Err(e) => {
                 let _ = std::fs::remove_dir_all(&dir);
                 return Err(e.into());
             }
         };
+        if req.feed.is_pushed() {
+            engine.set_clock(Clock::Wall);
+        }
         std::fs::create_dir_all(&dir).map_err(|e| LiveError::Internal(format!("cannot create the deployment folder: {e}")))?;
         let execution = match &req.execution {
             Execution::Broker { broker, limits, .. } => Execution::Broker { broker: broker.clone(), limits: limits.clone(), confirm: None },
@@ -669,15 +689,20 @@ impl Manager {
             dir: dir.to_path_buf(),
             connect_error: None,
             limits: self.limits.clone(),
+            latency: push::Latency::default(),
         };
         Ok(Arc::new(Deployment { id: stored.id, inner: Mutex::new(inner), kill: self.brokers.kill_switch(), shutdown: self.shutdown.clone() }))
     }
 
-    fn spawn(&self, dep: &Arc<Deployment>, feed: Box<dyn Feed>) {
+    fn spawn(&self, dep: &Arc<Deployment>, feed: Opened) {
         let tick = dep.lock().stored.feed.tick();
         let dep = dep.clone();
-        let handle = std::thread::Builder::new().name(format!("deployment-{}", dep.id)).spawn(move || dep.run(feed, tick)).expect("spawn");
-        lock(&self.threads).push(handle);
+        let name = format!("deployment-{}", dep.id);
+        let handle = match feed {
+            Opened::Polled(feed) => std::thread::Builder::new().name(name).spawn(move || dep.run(feed, tick)),
+            Opened::Pushed(feed) => std::thread::Builder::new().name(name).spawn(move || dep.run_pushed(feed)),
+        };
+        lock(&self.threads).push(handle.expect("spawn"));
     }
 
     fn restore(&self, dir: &Path) -> Result<Arc<Deployment>, String> {
@@ -730,6 +755,9 @@ impl Manager {
             }
         }
         .map_err(|e| e.to_string())?;
+        if stored.feed.is_pushed() {
+            engine.set_clock(Clock::Wall);
+        }
 
         // Replay the log: this restores positions, cash and every process state.
         // Brokerage calls are answered from the recorded ones, nothing is sent again.
@@ -737,6 +765,7 @@ impl Manager {
         for entry in entries {
             let r = match entry {
                 Entry::Bar { bars } => engine.step(&bars).map(|_| ()),
+                Entry::Tick { bars, at_ms, fresh } => engine.step_at(&bars, at_ms, fresh).map(|_| ()),
                 Entry::Flatten => engine.flatten().map(|_| ()),
                 Entry::Limits { max_position_value } => engine.set_max_position_value(max_position_value),
                 Entry::CancelAll => engine.cancel_all_orders().map(|_| ()),
@@ -781,7 +810,7 @@ impl Manager {
         let feed = if stored.status.is_final() {
             None
         } else {
-            match feed::open_with(&stored.feed, stored.bar_seconds, Some(&self.brokers), Some(&self.data)) {
+            match feed::open_any(&stored.feed, stored.bar_seconds, Some(&self.brokers), Some(&self.data)) {
                 Ok(mut f) => {
                     f.skip(engine.bar_count());
                     Some(f)
@@ -1052,7 +1081,7 @@ impl Deployment {
                 }),
             },
             orders: g.engine.recent_orders(50),
-            feed_health: FeedHealth { consecutive_failures: g.feed_failures, last_error: g.last_feed_error.clone() },
+            feed_health: FeedHealth { consecutive_failures: g.feed_failures, last_error: g.last_feed_error.clone(), latency: g.latency.view() },
             first_close: bars.first().map(|b| b.close),
             series: Series {
                 from,

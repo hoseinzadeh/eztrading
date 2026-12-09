@@ -294,6 +294,13 @@ pub fn iso_timestamp(unix_secs: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, (rem % 3600) / 60, rem % 60)
 }
 
+/// Like `iso_timestamp`, with milliseconds (`2026-12-09T07:00:04.123Z`): labels for steps that
+/// run on each price as it arrives.
+pub fn iso_timestamp_ms(unix_ms: i64) -> String {
+    let secs = iso_timestamp(unix_ms.div_euclid(1000));
+    format!("{}.{:03}Z", &secs[..secs.len() - 1], unix_ms.rem_euclid(1000))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

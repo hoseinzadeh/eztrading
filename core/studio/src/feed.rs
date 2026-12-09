@@ -1,10 +1,12 @@
-//! Market-data feeds for live (paper) deployments. A feed delivers one bar per
-//! symbol each time it is asked; the deployment's thread paces the asking.
+//! Market-data feeds for live (paper) deployments. A polled feed delivers one bar per
+//! symbol each time it is asked, and the deployment's thread paces the asking. A pushed feed
+//! (`stream`) calls back with each price as it arrives, and the strategy runs on each one.
 
 use crate::market::{self, Bar, GenStream, Generator, MAX_BARS, MAX_SYMBOLS};
 use ezt_data::{BarSize, Registry, Source};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 pub const MIN_TICK_MS: u64 = 20;
@@ -21,6 +23,15 @@ fn default_tick() -> u64 {
 fn default_interval() -> u64 {
     60
 }
+
+fn default_reconnect_ms() -> u64 {
+    1_000
+}
+
+/// Bounds for a stream's settings.
+pub const MAX_MIN_STEP_MS: u64 = 3_600_000;
+pub const MIN_RECONNECT_MS: u64 = 10;
+pub const MAX_RECONNECT_MS: u64 = 600_000;
 
 /// Where a deployment's prices come from. Stored with the deployment.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -62,6 +73,21 @@ pub enum FeedSpec {
         #[serde(default = "default_interval")]
         interval_secs: u64,
     },
+    /// Prices pushed by a market-data provider whose mapping has a `stream` section (a WebSocket),
+    /// applied as they arrive: processes that `listen` wake on each new price, and `every 50 ms`
+    /// means 50 ms of wall-clock time. Each step is recorded with its time, so a restart replays
+    /// exactly what happened.
+    Stream {
+        provider: String,
+        symbols: Vec<String>,
+        /// At most one step per this many milliseconds; prices that arrive in between are merged
+        /// into the next step (the newest price of each symbol wins). 0: every price is a step.
+        #[serde(default)]
+        min_step_ms: u64,
+        /// How long to wait before reconnecting after the stream drops.
+        #[serde(default = "default_reconnect_ms")]
+        reconnect_ms: u64,
+    },
     /// Quotes from a brokerage connection (`brokers/<name>.json`), polled every `tick_ms`.
     /// The bar is the sampled last price. Uses its own read-only connection.
     Broker {
@@ -89,13 +115,14 @@ impl FeedSpec {
     pub fn symbols(&self) -> Vec<String> {
         match self {
             FeedSpec::Replay { symbol, .. } | FeedSpec::Simulated { symbol, .. } => vec![symbol.clone()],
-            FeedSpec::Data { symbols, .. } | FeedSpec::TwelveData { symbols, .. } | FeedSpec::Broker { symbols, .. } => symbols.clone(),
+            FeedSpec::Data { symbols, .. } | FeedSpec::TwelveData { symbols, .. } | FeedSpec::Broker { symbols, .. } | FeedSpec::Stream { symbols, .. } => symbols.clone(),
         }
     }
 
-    /// Wall-clock time between bars.
+    /// Wall-clock time between bars (for a stream: the wait before reconnecting).
     pub fn tick(&self) -> Duration {
         match self {
+            FeedSpec::Stream { reconnect_ms, .. } => Duration::from_millis(*reconnect_ms),
             FeedSpec::Replay { tick_ms, .. } | FeedSpec::Simulated { tick_ms, .. } => Duration::from_millis(*tick_ms),
             FeedSpec::Data { interval_secs, .. } | FeedSpec::TwelveData { interval_secs, .. } => Duration::from_secs(*interval_secs),
             FeedSpec::Broker { tick_ms, .. } => Duration::from_millis(*tick_ms),
@@ -108,6 +135,8 @@ impl FeedSpec {
             FeedSpec::Data { bar_size: Some(b), .. } => b.secs() as f64,
             FeedSpec::Data { interval_secs, .. } | FeedSpec::TwelveData { interval_secs, .. } => *interval_secs as f64,
             FeedSpec::Broker { tick_ms, .. } => (*tick_ms as f64 / 1000.0).max(1.0),
+            // Steps are not bars; this only labels the history for charts and statistics.
+            FeedSpec::Stream { .. } => 1.0,
             FeedSpec::Replay { .. } | FeedSpec::Simulated { .. } => 86_400.0,
         }
     }
@@ -115,6 +144,11 @@ impl FeedSpec {
     /// True for feeds of real market prices (not synthetic or replayed data).
     pub fn is_real(&self) -> bool {
         !matches!(self, FeedSpec::Replay { .. } | FeedSpec::Simulated { .. })
+    }
+
+    /// True for feeds that push each price as it arrives (the strategy runs on the wall clock).
+    pub fn is_pushed(&self) -> bool {
+        matches!(self, FeedSpec::Stream { .. })
     }
 
     /// A one-line description for lists.
@@ -132,6 +166,8 @@ impl FeedSpec {
             FeedSpec::Data { provider, symbols, bar_size: None, interval_secs } => format!("{}: quotes from {provider} every {interval_secs}s", symbols.join(", ")),
             FeedSpec::TwelveData { symbols, interval_secs, .. } => format!("{}: Twelve Data every {interval_secs}s", symbols.join(", ")),
             FeedSpec::Broker { broker, symbols, tick_ms } => format!("{}: quotes from {broker} every {}", symbols.join(", "), fmt_ms(*tick_ms)),
+            FeedSpec::Stream { provider, symbols, min_step_ms: 0, .. } => format!("{}: each price from {provider} as it arrives", symbols.join(", ")),
+            FeedSpec::Stream { provider, symbols, min_step_ms, .. } => format!("{}: prices from {provider} as they arrive, at most one step per {}", symbols.join(", "), fmt_ms(*min_step_ms)),
         }
     }
 
@@ -162,6 +198,17 @@ impl FeedSpec {
             FeedSpec::TwelveData { interval_secs, .. } => {
                 if !(5..=86_400).contains(interval_secs) {
                     return Err("interval_secs must be between 5 and 86400".into());
+                }
+            }
+            FeedSpec::Stream { provider, min_step_ms, reconnect_ms, .. } => {
+                if !ezt_data::spec::valid_name(provider) {
+                    return Err("the stream needs the name of a market-data provider".into());
+                }
+                if *min_step_ms > MAX_MIN_STEP_MS {
+                    return Err(format!("min_step_ms must be between 0 and {MAX_MIN_STEP_MS}"));
+                }
+                if !(MIN_RECONNECT_MS..=MAX_RECONNECT_MS).contains(reconnect_ms) {
+                    return Err(format!("reconnect_ms must be between {MIN_RECONNECT_MS} and {MAX_RECONNECT_MS}"));
                 }
             }
             FeedSpec::Broker { broker, tick_ms, .. } => {
@@ -201,6 +248,71 @@ pub trait Feed: Send {
     fn skip(&mut self, n: usize);
 }
 
+/// One price pushed by a stream.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pushed {
+    pub symbol: String,
+    pub price: f64,
+}
+
+/// A feed that calls back with each price as it arrives.
+pub trait Push: Send {
+    /// Connects and calls `on_price` for every price until `stop` is set (returns `Ok`), or
+    /// until the connection fails or closes (returns `Err`; the caller reconnects).
+    fn run(&mut self, stop: &AtomicBool, on_price: &mut dyn FnMut(Pushed)) -> Result<(), String>;
+}
+
+/// A feed as a deployment runs it.
+pub enum Opened {
+    /// Asked for a bar on a timer.
+    Polled(Box<dyn Feed>),
+    /// Pushes each price as it arrives.
+    Pushed(Box<dyn Push>),
+}
+
+impl Opened {
+    pub fn skip(&mut self, n: usize) {
+        if let Opened::Polled(f) = self {
+            f.skip(n);
+        }
+    }
+}
+
+/// Opens any feed: polled feeds as `open_with` does, streams as `Opened::Pushed`.
+pub fn open_any(spec: &FeedSpec, bar_secs: f64, brokers: Option<&crate::brokers::Brokers>, data: Option<&Registry>) -> Result<Opened, String> {
+    match spec {
+        FeedSpec::Stream { provider, symbols, .. } => {
+            spec.validate()?;
+            let reg = data.ok_or("market-data streams are not available here")?;
+            Ok(Opened::Pushed(Box::new(StreamFeed::open(reg, provider, symbols.clone())?)))
+        }
+        _ => open_with(spec, bar_secs, brokers, data).map(Opened::Polled),
+    }
+}
+
+/// Prices from a provider's WebSocket stream, as its mapping describes.
+pub struct StreamFeed {
+    source: Source,
+    symbols: Vec<String>,
+}
+
+impl StreamFeed {
+    pub fn open(reg: &Registry, provider: &str, symbols: Vec<String>) -> Result<Self, String> {
+        // Say what is missing in the mapping before asking for its keys.
+        if reg.spec(provider)?.stream.is_none() {
+            return Err(format!("{provider} has no stream in its mapping; use a polled market-data feed, or add a `stream` section"));
+        }
+        let source = reg.open(provider).map_err(|e| e.message)?;
+        Ok(Self { source, symbols })
+    }
+}
+
+impl Push for StreamFeed {
+    fn run(&mut self, stop: &AtomicBool, on_price: &mut dyn FnMut(Pushed)) -> Result<(), String> {
+        self.source.stream(&self.symbols, stop, &mut |t| on_price(Pushed { symbol: t.symbol, price: t.price })).map_err(|e| e.message)
+    }
+}
+
 /// Builds the feed for a spec. `bar_secs` labels synthetic bars.
 pub fn open(spec: &FeedSpec, bar_secs: f64) -> Result<Box<dyn Feed>, String> {
     open_with(spec, bar_secs, None, None)
@@ -230,6 +342,7 @@ pub fn open_with(spec: &FeedSpec, bar_secs: f64, brokers: Option<&crate::brokers
             let reg = data.ok_or("market-data feeds are not available here")?;
             Box::new(DataFeed::open(reg, "twelvedata", symbols.clone(), None)?)
         }
+        FeedSpec::Stream { .. } => return Err("a stream pushes its prices; open it with `open_any`".into()),
         FeedSpec::Broker { broker, symbols, .. } => {
             let reg = brokers.ok_or("broker quote feeds are not available here")?;
             Box::new(BrokerFeed { broker: reg.connect(broker)?, symbols: symbols.clone() })

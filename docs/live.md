@@ -24,7 +24,7 @@ Open a strategy in the editor and press **⬆ Deploy**. The dialog asks for:
 | --- | --- |
 | Name, start | A label, and whether it starts running or waits paused |
 | Price feed | Simulated stream, replay of a history, or live quotes (below) |
-| Market time per bar | What one bar means to the strategy, so `every 5 min` / `every 1 day` map to a number of bars exactly as in a backtest (live quotes use the poll interval) |
+| Market time per bar | What one bar means to the strategy, so `every 5 min` / `every 1 day` map to a number of bars exactly as in a backtest (live quotes use the poll interval; streams use real time) |
 | Account and risk | Starting cash, fee, **max drawdown %**, **max position value** |
 | Parameters | The strategy's `param`s |
 
@@ -41,6 +41,42 @@ that does not exist).
 | **Simulated** | An endless synthetic stream (random walk, oscillating, trends, crash), one bar per interval. Deterministic for a seed, so it can be resumed exactly after a restart. |
 | **Replay** | Plays a generated or pasted CSV history one bar per interval, then the deployment is *finished*. The quickest way to watch a strategy live through a past market. |
 | **Market-data provider** | Prices from a provider set up under **Market data** (none are built in; add any API with a mapping, or import one, see [data-providers.md](data-providers.md)). Every `interval_secs` (5 s to 24 h) it either polls the latest quote of each symbol (one bar per poll, open = high = low = close) or, with a bar size (`1min`, `5min`, `1h`, `1day`…), applies each newly finished bar once. Keys are never stored with the deployment or sent to the browser, and are stripped from error messages. Deployments saved with the older `twelve_data` feed load as quotes from a provider you added under the name `twelvedata`. |
+
+| **Stream (each price as it arrives)** | Offered for a provider whose mapping has a `stream` section. Prices are pushed over the provider's WebSocket and each one wakes the strategy straight away (one step per price, open = high = low = close, labelled to the millisecond). See *Reacting to each price* below. |
+
+### Reacting to each price
+
+With a stream feed the deployment runs on the wall clock instead of a bar
+count:
+
+* A process that `listen`s to a symbol wakes on every new price of it.
+* A timed process (`every 50 ms`, `every 2 s`, `every 5 min`…) wakes when that
+  much real time has passed, between prices too. Wake-ups missed while the
+  server was busy are not repeated; the next one is scheduled from the
+  original start, so the cadence does not drift.
+* **Minimum time between steps** (`min_step_ms`, default 0): when prices
+  arrive faster than this, the ones in between are merged and the strategy
+  sees the latest. Use it to cap how often a fast symbol wakes a strategy.
+* **Reconnect delay** (`reconnect_ms`, default 1000, 10 ms to 10 min): a
+  dropped stream is logged in the activity feed and reopened after this wait.
+* Both are set per deployment in the Deploy dialog. The provider's stream
+  address, subscription message and field mapping live in its market-data
+  mapping ([data-providers.md](data-providers.md)).
+
+Each step's arrival time is recorded, so a restart replays the same steps at
+the same times and the state comes back exactly, as for other feeds.
+
+The deployment's detail shows how fast it reacts: the time from a price
+arriving to the strategy waking (median and 99th percentile over the last
+4,096 steps), and to the end of the step. The tests use a local WebSocket
+stand-in, with no keys or network: on a developer machine 300 prices sent 2 ms
+apart woke the strategy within 0.06 ms at the median and 0.5 ms at the 99th
+percentile (`cargo test -p studio live::push -- --nocapture` prints the
+figures). Backtests and replays are unchanged and stay deterministic bar by
+bar.
+
+Every step counts toward the 100,000-step limit below, so a stream on a busy
+symbol can reach it within hours; a minimum time between steps slows that.
 
 Providers are covered by tests against local stand-ins for their APIs; **they
 have not been exercised against the real services**. Market hours,
@@ -105,7 +141,7 @@ Each deployment lives in `<workspace>/.live/<id>/`:
 | File | Content |
 | --- | --- |
 | `deployment.json` | Configuration, the strategy snapshot and the current status |
-| `log.jsonl` | Append-only: every bar delivered and every manual command that affects the engine (flatten, position-limit change), in order |
+| `log.jsonl` | Append-only: every bar or streamed price delivered (with its arrival time) and every manual command that affects the engine (flatten, position-limit change), in order |
 | `events.jsonl` | The activity log |
 
 The engine is deterministic, so after a restart each deployment is **rebuilt by
