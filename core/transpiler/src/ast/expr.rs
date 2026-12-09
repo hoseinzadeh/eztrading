@@ -33,6 +33,14 @@ impl Compile for Expr {
 
     fn compile(token: Pair<Rule>, ns: &NameSpace) -> Result<Self> {
         use Expr::*;
+        // A list literal `{a, b}` (its items may be lists too).
+        if token.as_rule() == Rule::vec {
+            let mut items = vec![];
+            for item in token.into_inner() {
+                items.push(Expr::compile(item, ns)?);
+            }
+            return Ok(Vec(items));
+        }
         PRATT_PARSER
             .map_primary(|primary| {
                 Ok(match primary.as_rule() {
@@ -56,7 +64,7 @@ impl Compile for Expr {
                             .find_def(&token!(primary))
                             .map(|d| Box::new(d.clone())),
                     ),
-                    Rule::expr | Rule::atom => Expr::compile(primary, ns)?,
+                    Rule::expr | Rule::atom | Rule::vec => Expr::compile(primary, ns)?,
                     Rule::parn => Paren(Box::new(Expr::compile(primary, ns)?)),
                     Rule::assign
                     | Rule::math1

@@ -237,6 +237,8 @@ enum Entry {
     CancelAll,
     /// A call to the brokerage and its answer (replayed after a restart, never re-sent).
     Call(bk::Call),
+    /// An AI call and its answer (replayed after a restart, never asked again).
+    Ai(ezt_inference::AiCall),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -392,6 +394,7 @@ pub struct Manager {
     brokers: Arc<Brokers>,
     /// Market-data providers the user set up and where their keys come from (the database).
     data: Arc<ezt_data::Registry>,
+    inference: Arc<ezt_inference::Registry>,
     limits: SharedLimits,
 }
 
@@ -403,6 +406,22 @@ fn write_atomic(path: &Path, content: &str) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, content)?;
     std::fs::rename(tmp, path)
+}
+
+/// How a deployment reaches AI: answers recorded in its log come first (after a
+/// restart), then live calls, each written to the log. Nothing is asked while
+/// the log is being replayed (`gate` closed) or while the kill switch is on.
+fn deployment_ai(dir: &Path, registry: &Arc<ezt_inference::Registry>, kill: bk::KillSwitch, gate: bk::ReplayGate, recorded: Vec<ezt_inference::AiCall>) -> Result<Box<dyn ezt_inference::Inference>, String> {
+    use ezt_inference::runtime::{Live, Recording, Replay};
+    let mut file = OpenOptions::new().create(true).append(true).open(dir.join("log.jsonl")).map_err(|e| format!("cannot open log.jsonl: {e}"))?;
+    let sink = Box::new(move |c: ezt_inference::AiCall| {
+        if let Ok(mut line) = serde_json::to_string(&Entry::Ai(c)) {
+            line.push('\n');
+            let _ = file.write_all(line.as_bytes());
+        }
+    });
+    let live = Live { registry: registry.clone(), stopped: Arc::new(move || kill.is_tripped() || !gate.is_open()) };
+    Ok(Box::new(Replay { recorded: recorded.into(), then: Recording { inner: live, sink } }))
 }
 
 /// Appends every brokerage call to the deployment's log, one line each.
@@ -434,12 +453,13 @@ impl Manager {
     /// [`crate::data_store::workspace`]).
     pub fn open_with_limits(root: &Path, brokers: Arc<Brokers>, limits: LiveLimits) -> Result<Arc<Manager>, String> {
         let data = Arc::new(crate::data_store::workspace(root)?);
-        Self::open_full(root, brokers, limits, data)
+        Self::open_full(root, brokers, Arc::new(ezt_inference::Registry::from_process_env(root)), limits, data)
     }
 
-    /// Like [`Manager::open_with_limits`], with the market-data registry (the providers the user
-    /// set up, kept in the database; none are built in).
-    pub fn open_full(root: &Path, brokers: Arc<Brokers>, limits: LiveLimits, data: Arc<ezt_data::Registry>) -> Result<Arc<Manager>, String> {
+    /// Everything given: `inference` is shared with the server, so usage limits count every caller;
+    /// `data` is the market-data registry (the providers the user set up, kept in the database; none
+    /// are built in).
+    pub fn open_full(root: &Path, brokers: Arc<Brokers>, inference: Arc<ezt_inference::Registry>, limits: LiveLimits, data: Arc<ezt_data::Registry>) -> Result<Arc<Manager>, String> {
         let root = root.join(".live");
         std::fs::create_dir_all(&root).map_err(|e| format!("cannot create {}: {e}", root.display()))?;
         let lock_file = OpenOptions::new().create(true).write(true).truncate(false).open(root.join("lock")).map_err(|e| format!("cannot open the lock file: {e}"))?;
@@ -459,6 +479,7 @@ impl Manager {
             counter: AtomicU64::new(0),
             brokers,
             data,
+            inference,
             limits: Arc::new(std::sync::RwLock::new(limits)),
         });
         let entries = std::fs::read_dir(&m.root).map_err(|e| e.to_string())?;
@@ -493,6 +514,11 @@ impl Manager {
 
     pub fn brokers(&self) -> &Arc<Brokers> {
         &self.brokers
+    }
+
+    /// The AI connections, shared with the server so limits count every caller.
+    pub fn inference(&self) -> &Arc<ezt_inference::Registry> {
+        &self.inference
     }
 
     pub fn limits(&self) -> LiveLimits {
@@ -604,7 +630,7 @@ impl Manager {
             Some(b) => Engine::with_broker(strategy, &req.feed.symbols(), bar_seconds, &cfg, b),
             None => Engine::new(strategy, &req.feed.symbols(), bar_seconds, &cfg),
         };
-        let engine = match engine {
+        let mut engine = match engine {
             Ok(e) => e,
             Err(e) => {
                 let _ = std::fs::remove_dir_all(&dir);
@@ -612,6 +638,7 @@ impl Manager {
             }
         };
         std::fs::create_dir_all(&dir).map_err(|e| LiveError::Internal(format!("cannot create the deployment folder: {e}")))?;
+        engine.set_inference(Some(deployment_ai(&dir, &self.inference, self.brokers.kill_switch(), bk::ReplayGate::opened(), vec![]).map_err(LiveError::Internal)?));
         let execution = match &req.execution {
             Execution::Broker { broker, limits, .. } => Execution::Broker { broker: broker.clone(), limits: limits.clone(), confirm: None },
             Execution::Simulated => Execution::Simulated,
@@ -732,6 +759,8 @@ impl Manager {
             }
         }
         .map_err(|e| e.to_string())?;
+        let recorded_ai: Vec<ezt_inference::AiCall> = entries.iter().filter_map(|e| if let Entry::Ai(c) = e { Some(c.clone()) } else { None }).collect();
+        engine.set_inference(Some(deployment_ai(dir, &self.inference, self.brokers.kill_switch(), gate.clone(), recorded_ai)?));
 
         // Replay the log: this restores positions, cash and every process state.
         // Brokerage calls are answered from the recorded ones, nothing is sent again.
@@ -742,7 +771,7 @@ impl Manager {
                 Entry::Flatten => engine.flatten().map(|_| ()),
                 Entry::Limits { max_position_value } => engine.set_max_position_value(max_position_value),
                 Entry::CancelAll => engine.cancel_all_orders().map(|_| ()),
-                Entry::Call(_) => continue,
+                Entry::Call(_) | Entry::Ai(_) => continue,
             };
             if let Err(e) = r {
                 replay_error = Some(e.to_string());
@@ -1340,6 +1369,69 @@ mod tests {
 
     fn bars(d: &Deployment) -> usize {
         d.summary().bars
+    }
+
+    /// A stand-in AI model that counts its calls and answers with the bar it was asked about.
+    struct Counting(Arc<std::sync::atomic::AtomicUsize>);
+    impl ezt_inference::Model for Counting {
+        fn complete(&self, p: &ezt_inference::Prompt) -> Result<ezt_inference::Answer, ezt_inference::AiError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(ezt_inference::Answer { text: format!("seen {}", p.prompt.trim_start_matches("bar ")), input_tokens: 1, output_tokens: 1 })
+        }
+    }
+
+    const ASKS_AI: &str = "machine M { param sym: Symbol; init { launch (p, A); }
+        process p { listen Tickers[sym]; state A: goto A { printf(\"answer %s\", AI.ask(\"bar \" + str(bar_index()), \"fallback\")); } } }";
+
+    fn ai_manager(dir: &Path, calls: &Arc<std::sync::atomic::AtomicUsize>) -> (Arc<Manager>, Arc<Brokers>) {
+        let reg = Arc::new(ezt_inference::Registry::in_workspace(dir, Arc::new(|_: &str| None)));
+        if reg.get("stand-in").is_none() {
+            reg.import(&serde_json::json!({
+                "providers": [{"name": "local", "base_url": "http://127.0.0.1:1", "path": "/x", "body": {"q": "{{prompt}}"}, "response": {"text": "a"}}],
+                "connections": [{"name": "stand-in", "provider": "local", "model": "m"}]
+            }))
+            .unwrap();
+        }
+        reg.fake("stand-in", Arc::new(Counting(calls.clone())));
+        let brokers = Arc::new(crate::brokers::tests::reopen(dir, false, Arc::new(|_: &str| None)));
+        let (data, _) = crate::data_store::for_tests();
+        (Manager::open_full(dir, brokers.clone(), reg, LiveLimits::default(), Arc::new(data)).unwrap(), brokers)
+    }
+
+    fn answers(d: &Deployment) -> Vec<String> {
+        d.detail(&Cursor::default()).events.into_iter().filter(|e| e.kind == "log").map(|e| e.message).collect()
+    }
+
+    #[test]
+    fn ai_answers_are_logged_replayed_after_a_restart_and_stopped_by_the_kill_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (m, _) = ai_manager(dir.path(), &calls);
+        let s = m.deploy(request(ASKS_AI, sim_feed(20))).unwrap();
+        let dep = m.get(&s.id).unwrap();
+        wait_until("a few answers", || answers(&dep).len() >= 3);
+        m.shutdown();
+        let asked = calls.load(Ordering::SeqCst);
+        let before = answers(&dep);
+        assert!(before.iter().all(|a| a.contains("answer seen ")), "{before:?}");
+        drop(dep);
+        drop(m);
+
+        // After a restart the recorded answers rebuild the state without asking again.
+        let (m, brokers) = ai_manager(dir.path(), &calls);
+        let dep = m.get(&s.id).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), asked, "restoring asked nothing again");
+        let n = answers(&dep).len();
+        wait_until("new answers after the restart", || calls.load(Ordering::SeqCst) >= asked + 2);
+
+        // With the kill switch on, nothing is asked and the fallback is used.
+        brokers.kill_switch().trip();
+        let at_trip = calls.load(Ordering::SeqCst);
+        wait_until("a fallback", || answers(&dep).iter().any(|a| a.ends_with("answer fallback")));
+        assert!(calls.load(Ordering::SeqCst) <= at_trip + 1, "at most a call already under way finished");
+        assert!(answers(&dep).len() > n);
+        m.shutdown();
+        brokers.kill_switch().reset();
     }
 
     #[test]

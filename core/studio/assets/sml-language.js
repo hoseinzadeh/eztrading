@@ -22,15 +22,15 @@ function registerSml(monaco) {
     monaco.languages.setMonarchTokensProvider('sml', {
         keywords: [
             'machine', 'process', 'state', 'goto', 'on', 'init', 'launch', 'param', 'let', 'static', 'const',
-            'event', 'fn', 'class', 'use', 'if', 'else', 'for', 'while', 'loop', 'in', 'return', 'emit',
+            'event', 'fn', 'class', 'use', 'if', 'else', 'for', 'while', 'loop', 'in', 'return', 'emit', 'break', 'continue',
             'listen', 'record', 'every', 'from', 'at', 'as', 'options', 'signal', 'ref', 'pub', 'mut',
             'builtin', 'continuously', 'enum', 'index', 'top', 'attach',
         ],
         types: [
             'int', 'int8', 'int16', 'int32', 'int64', 'uint8', 'uint16', 'uint32', 'uint64', 'float', 'bool',
-            'duration', 'Symbol', 'Ticker', 'Position', 'Account', 'Vec', 'HashMap',
+            'duration', 'Symbol', 'Ticker', 'Position', 'Account', 'Vec', 'HashMap', 'Map', 'string',
         ],
-        constants: ['true', 'false', 'SandBox', 'Tickers'],
+        constants: ['true', 'false', 'SandBox', 'Tickers', 'AI'],
         units: ['ms', 'milli', 'millis', 'sec', 'secs', 'second', 'seconds', 's', 'min', 'mins', 'minute', 'minutes',
             'hr', 'hrs', 'hour', 'hours', 'day', 'days', 'week', 'weeks', 'month', 'months', 'yr', 'year', 'years'],
         tokenizer: {
@@ -99,6 +99,18 @@ function registerSml(monaco) {
                 item('equity', 'account equity', 'account.equity()'),
                 item('is_filled', 'true once the order has completely filled', '${1:order}.is_filled()'),
                 item('is_open', 'true while the order is still working', '${1:order}.is_open()'),
+                item('fn', 'a function', 'fn ${1:name}(${2:x}: float) -> float {\n\t$0\n\treturn ${2:x};\n}'),
+                item('sma', 'simple moving average over n bars (or a duration)', 'Tickers[${1:sym}].sma(${2:20})'),
+                item('ema', 'exponential moving average', 'Tickers[${1:sym}].ema(${2:20})'),
+                item('rsi', 'relative strength index, 0 to 100', 'Tickers[${1:sym}].rsi(${2:14})'),
+                item('atr', 'average true range', 'Tickers[${1:sym}].atr(${2:14})'),
+                item('crosses_above', 'true on the bar where a rises above b', 'crosses_above(${1:Tickers[sym].sma(10)}, ${2:Tickers[sym].sma(30)})'),
+                item('Map', 'an empty map of text keys to values', 'let ${1:m} = Map();'),
+                item('AI.ask', 'ask AI a question; the fallback is used when AI cannot answer', 'AI.ask("${1:question}", "${2:fallback}")'),
+                item('AI.choose', 'ask AI to pick one of a list', 'AI.choose("${1:question}", {${2:"buy", "hold", "sell"}}, "${3:hold}")'),
+                item('AI.yes', 'ask AI a yes or no question', 'AI.yes("${1:question}", ${2:false})'),
+                item('AI.score', 'ask AI for a number in a range', 'AI.score("${1:question}", ${2:-1}, ${3:1}, ${4:0})'),
+                item('AI.json', 'ask AI for named fields; returns a Map', 'AI.json("${1:question}", {${2:"sentiment", "reason"}}, ${3:Map()})'),
             ],
         }),
     });

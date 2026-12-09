@@ -96,13 +96,13 @@ async fn main() -> std::io::Result<()> {
     server::prepare_workspace(&args.dir)?;
 
     let env: studio::settings::EnvFn = Arc::new(|name: &str| std::env::var(name).ok());
-    let db = match &args.db_url {
+    let db_cfg = match &args.db_url {
         Some(url) => Some(com::db::DbConfig::from_url(url).and_then(|c| c.normalized()).map_err(other)?),
         None => None,
     };
-    let settings = match &db {
-        Some(cfg) => studio::db_settings::open_in_database(cfg, env).map_err(other)?,
-        None => Settings::open(&args.dir, env).map_err(other)?,
+    let settings = match &db_cfg {
+        Some(cfg) => studio::db_settings::open_in_database(cfg, env.clone()).map_err(other)?,
+        None => Settings::open(&args.dir, env.clone()).map_err(other)?,
     };
     println!("Settings are kept in {}", settings.storage());
     config::register(&settings, DEFAULT_MODEL);
@@ -178,7 +178,7 @@ async fn main() -> std::io::Result<()> {
 
     // Mappings are records in the database (or files in the workspace without one); brokerage
     // connections are a section of Settings.
-    let brokers = match &db {
+    let brokers = match &db_cfg {
         Some(cfg) => studio::brokers::Brokers::in_database(cfg, settings.clone(), args.allow_live).map_err(other)?,
         None => studio::brokers::Brokers::from_process_env(&args.dir, settings.clone(), args.allow_live),
     };
@@ -207,6 +207,12 @@ async fn main() -> std::io::Result<()> {
     // Restoring may talk to a brokerage (blocking HTTP), so it must not run on the async worker.
     // The limits are set before anything is restored so that the saved ones apply from the start.
     let dir = args.dir.clone();
+    let inference = Arc::new(studio::inference_db::registry(&args.dir, db_cfg.as_ref(), env.clone()).map_err(other)?);
+    println!("AI connections are kept in {}", inference.storage());
+    let ai_connections = inference.connections();
+    if !ai_connections.is_empty() {
+        println!("AI connections: {}", ai_connections.iter().map(|c| c.name.clone()).collect::<Vec<_>>().join(", "));
+    }
     let limits = config::live_limits(&settings);
     // Market-data providers are records in the database: the platform's with --db-url, otherwise
     // a SQLite database in the workspace. Nothing is built in.
@@ -216,7 +222,7 @@ async fn main() -> std::io::Result<()> {
     };
     let data = Arc::new(studio::data_store::database(&data_db).map_err(other)?);
     println!("Market-data providers are kept in {}", data.config().describe());
-    let live_manager = web::block(move || studio::live::Manager::open_full(&dir, brokers, limits, data))
+    let live_manager = web::block(move || studio::live::Manager::open_full(&dir, brokers, inference, limits, data))
         .await
         .map_err(other)?
         .map_err(other)?;

@@ -1,0 +1,162 @@
+//! Tests of the language additions: functions, loops with break/continue,
+//! math, strings, lists, maps, indicators and AI calls.
+
+use super::*;
+use crate::model::parse;
+use ezt_inference::runtime::Scripted;
+
+fn run(src: &str, closes: &[f64]) -> Result<Backtest, SimError> {
+    backtest(&parse(src).unwrap_or_else(|e| panic!("{e:?}")), &market_from_closes("TEST", closes, 86_400.0), &Config::default())
+}
+
+fn run_ai(src: &str, closes: &[f64], rules: &[(&str, &str)]) -> Backtest {
+    let ai = Scripted { rules: rules.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(), asked: vec![] };
+    backtest_with_ai(&parse(src).unwrap(), &market_from_closes("TEST", closes, 86_400.0), &Config::default(), Some(Box::new(ai))).unwrap()
+}
+
+/// A machine whose single state runs `body` on every bar.
+fn every_bar(body: &str) -> String {
+    format!("machine M {{ param sym: Symbol; init {{ launch (p, A); }} process p {{ state A: goto A {{ {body} }} }} }}")
+}
+
+fn last_log(b: &Backtest) -> String {
+    b.logs.last().cloned().unwrap_or_default().split_once(": ").map(|(_, t)| t.to_owned()).unwrap_or_default()
+}
+
+#[test]
+fn functions_with_recursion_and_machine_level_functions() {
+    let src = "fn fib(n: int) -> int { if n < 2 { return n; } return fib(n - 1) + fib(n - 2); }\n\
+        machine M { param sym: Symbol; fn twice(x: float) -> float { return 2 * x; } init { launch (p, A); }\n\
+        process p { state A: goto A { printf(\"%d %d\", fib(10), twice(fib(5))); } } }";
+    assert_eq!(last_log(&run(src, &[1.0]).unwrap()), "55 10");
+}
+
+#[test]
+fn runaway_recursion_is_stopped() {
+    let src = "fn f(n: int) -> int { return f(n + 1); }\n".to_owned() + &every_bar("f(0);");
+    let e = run(&src, &[1.0]).unwrap_err();
+    assert!(e.message.contains("nested"), "{e}");
+}
+
+#[test]
+fn break_and_continue() {
+    let src = every_bar(
+        "let total = 0; for i in 0..10 { if i == 5 { break; } if i % 2 == 0 { continue; } total += i; }\n\
+         let n = 0; loop { n += 1; if n >= 3 { break; } }\n\
+         let w = 0; while true { w += 1; if w < 4 { continue; } break; }\n\
+         printf(\"%d %d %d\", total, n, w);",
+    );
+    assert_eq!(last_log(&run(&src, &[1.0]).unwrap()), "4 3 4");
+}
+
+#[test]
+fn math_and_strings() {
+    let src = every_bar(
+        "let s = format(\"%.2f|%d\", sqrt(2), 7.9);\n\
+         printf(\"%s %s %s %s %s %s %s\", s, \"a\" + 1, round(2.346, 2), min(3, 1, 2), max({1, 5, 2}), clamp(15, 0, 10), \"abc\".upper());",
+    );
+    assert_eq!(last_log(&run(&src, &[1.0]).unwrap()), "1.41|7 a1 2.35 1 5 10 ABC");
+    let src = every_bar("printf(\"%s %s %s\", \"x,y\".split(\",\")[1], len(\"abcd\"), \"b\" > \"a\");");
+    assert_eq!(last_log(&run(&src, &[1.0]).unwrap()), "y 4 true");
+}
+
+#[test]
+fn lists_and_maps() {
+    let src = every_bar(
+        "let xs = {3, 1, 2}; xs.push(5); xs[0] = 9; xs.sort();\n\
+         let m = Map(); m[\"a\"] = 1; m.b = 2; m[\"a\"] += 10;\n\
+         let nested: Map; nested[\"in\"] = Map(); nested[\"in\"][\"k\"] = xs;\n\
+         printf(\"%s %s %s %s %s %s\", xs, m, m.get(\"zz\", 0), xs[-1], nested[\"in\"][\"k\"][0], m.keys());",
+    );
+    assert_eq!(last_log(&run(&src, &[1.0]).unwrap()), "[1, 2, 5, 9] {a: 11, b: 2} 0 9 1 [a, b]");
+    let e = run(&every_bar("let m = Map(); printf(\"%s\", m[\"nope\"]);"), &[1.0]).unwrap_err();
+    assert!(e.message.contains("no key `nope`"), "{e}");
+}
+
+#[test]
+fn state_kept_in_a_list_across_bars() {
+    let src = "machine M { param sym: Symbol; let seen: Vec<float>; init { launch (p, A); } process p { state A: goto A { seen.push(Tickers[sym].close); if len(seen) > 3 { seen.remove(0); } printf(\"%s\", seen); } } }";
+    assert_eq!(last_log(&run(src, &[1.0, 2.0, 3.0, 4.0, 5.0]).unwrap()), "[3, 4, 5]");
+}
+
+#[test]
+fn indicators_on_a_rising_series() {
+    let closes: Vec<f64> = (1..=30).map(f64::from).collect();
+    let src = every_bar(
+        "let t = Tickers[sym];\n\
+         printf(\"%s %s %s %s %s %s %s %s\", t.sma(5), round(t.ema(5), 6), t.rsi(14), t.change(3), t.highest(5), t.lowest(5), t.atr(14), t.sma(5)[-1]);",
+    );
+    let b = run(&src, &closes).unwrap();
+    // The wake-up is skipped until every indicator has enough bars (RSI and ATR need 15).
+    assert_eq!(b.logs.len(), 30 - 14);
+    assert_eq!(last_log(&b), "28 28 100 3 30 25 1 27");
+}
+
+#[test]
+fn indicator_periods_can_be_durations() {
+    let closes: Vec<f64> = (1..=10).map(f64::from).collect();
+    let src = every_bar("printf(\"%s\", Tickers[sym].sma(5 days));");
+    assert_eq!(last_log(&run(&src, &closes).unwrap()), "8");
+}
+
+#[test]
+fn crosses_compare_this_bar_with_the_last() {
+    let src = every_bar("if crosses_above(Tickers[sym], 4.5) { printf(\"up\"); } if crosses_below(Tickers[sym], 4.5) { printf(\"down\"); }");
+    let b = run(&src, &[5.0, 5.0, 5.0, 4.0, 3.0, 4.0, 6.0, 7.0]).unwrap();
+    assert_eq!(b.logs, ["bar 3: down", "bar 6: up"]);
+}
+
+#[test]
+fn a_moving_average_crossover_trades() {
+    let src = "machine X { param sym: Symbol; param account: Account; init { launch (p, FLAT); }\n\
+        process p { state FLAT: goto LONG on crosses_above(Tickers[sym].sma(2), Tickers[sym].sma(4)) { }\n\
+        state LONG: goto FLAT on crosses_below(Tickers[sym].sma(2), Tickers[sym].sma(4)) { } } }";
+    let b = run(src, &[10.0, 9.0, 8.0, 7.0, 8.0, 10.0, 12.0, 11.0, 9.0, 7.0, 6.0]).unwrap();
+    let states = &b.timelines[0];
+    let names: Vec<&str> = states.series.iter().map(|&i| states.states[i].as_str()).collect();
+    assert!(names.contains(&"LONG"), "{names:?}");
+    assert_eq!(names.last(), Some(&"FLAT"));
+}
+
+const AI_SRC: &str = "machine M { param sym: Symbol; param brain: AI = \"\"; init { launch (p, A); } process p { state A: goto A {\n\
+    let d = brain.choose(\"Mood for \" + sym + \"?\", {\"buy\", \"hold\"}, \"hold\");\n\
+    let s = brain.score(\"confidence\", 0, 1, 0.5);\n\
+    let y = brain.yes(\"is it up?\", false);\n\
+    let j = brain.json(\"levels\", {\"stop\", \"target\"});\n\
+    printf(\"%s %s %s %s %s\", d, s, y, j.get(\"stop\", -1), brain.ok()); } } }";
+
+#[test]
+fn ai_answers_are_parsed_into_values() {
+    let b = run_ai(AI_SRC, &[1.0], &[("Mood for TEST", "BUY!"), ("confidence", "0.8"), ("is it up", "Yes"), ("levels", "Sure: {\"stop\": 95, \"target\": 110}")]);
+    assert_eq!(last_log(&b), "buy 0.8 true 95 true");
+    assert!(b.warnings.is_empty(), "{:?}", b.warnings);
+}
+
+#[test]
+fn ai_falls_back_when_off_or_when_the_answer_does_not_fit() {
+    let b = run(AI_SRC, &[1.0, 2.0]).unwrap();
+    assert_eq!(last_log(&b), "hold 0.5 false -1 false");
+    assert_eq!(b.warnings.iter().filter(|w| w.contains("AI calls are off")).count(), 1, "reported once: {:?}", b.warnings);
+
+    let b = run_ai(AI_SRC, &[1.0], &[("Mood", "maybe buy, maybe hold"), ("confidence", "1.7"), ("is it up", "perhaps"), ("levels", "no idea")]);
+    assert_eq!(last_log(&b), "hold 0.5 false -1 false");
+    for w in ["not one of the options", "out of range", "not yes or no", "not a JSON object"] {
+        assert!(b.warnings.iter().any(|x| x.contains(w)), "{w}: {:?}", b.warnings);
+    }
+}
+
+#[test]
+fn the_default_connection_is_reachable_as_ai_and_errors_are_readable() {
+    let src = every_bar("let a = AI.ask(\"hello\", \"none\"); printf(\"%s|%s\", a, AI.error());");
+    assert_eq!(last_log(&run_ai(&src, &[1.0], &[("hello", " hi there ")])), "hi there|");
+    assert_eq!(last_log(&run(&src, &[1.0]).unwrap()), "none|AI calls are off in this run");
+}
+
+#[test]
+fn for_loops_walk_lists_and_maps_index_by_key() {
+    let src = every_bar(
+        "let total = 0; for x in {1, 2, 3, 4} { if x == 3 { continue; } total = total + x; } \
+         let m = Map(); m.set(\"a\", 2); let s = \"hey\"; printf(\"%d %d %s %s\", total, m[\"a\"], s[1], {5, 6, 7}[-1]);",
+    );
+    assert_eq!(last_log(&run(&src, &[1.0]).unwrap()), "7 2 e 7");
+}

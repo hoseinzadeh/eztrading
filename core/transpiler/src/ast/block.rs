@@ -24,6 +24,8 @@ pub enum Statement {
     Emit(Expr),       // emit a;
     Listen(Expr),     // listen a;
     Record(Expr, Expr),     // record a in "filename";
+    Break,            // break;
+    Continue,         // continue;
 }
 
 impl Default for Block {
@@ -153,6 +155,8 @@ impl Compile for Statement {
                 Ok(vec![Statement::Record(expr, file)])
             },
             Rule::expr => Ok(vec![Statement::Expr(Expr::compile(token, ns)?)]),
+            Rule::brk => Ok(vec![Statement::Break]),
+            Rule::cont => Ok(vec![Statement::Continue]),
             Rule::if_clouse => Ok(vec![Statement::If(If::compile(token, ns)?)]),
             Rule::inline_loop => Ok(vec![Statement::InlineFor(InlineFor::compile(token, ns)?)]),
             Rule::for_loop => Ok(vec![Statement::For(For::compile(token, ns)?)]),
@@ -181,6 +185,8 @@ impl Compile for Statement {
             Emit(e) => e.source("") << ".emit(__scheduler);",
             Listen(e) => e.source("") << ".add_listener(__current_process__);",
             Record(e, f) => e.source("") << ".attach_history(__current_process__, " << f.header() << ");",
+            Break => Lines::new() << "break;",
+            Continue => Lines::new() << "continue;",
         }
     }
 
@@ -202,6 +208,8 @@ impl Compile for Statement {
             Emit(e) => Emit(e.specialize(generics, ns)),
             Listen(a) => Listen(a.specialize(generics, ns)),
             Record(a, f) => Record(a.specialize(generics, ns), f.specialize(generics, ns)),
+            Break => Break,
+            Continue => Continue,
         }
     }
 

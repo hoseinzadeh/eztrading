@@ -3,6 +3,7 @@ pub mod brokers;
 pub mod config;
 pub mod data_store;
 pub mod db_settings;
+pub mod inference_db;
 pub mod cluster;
 pub mod config_store;
 pub mod ast;

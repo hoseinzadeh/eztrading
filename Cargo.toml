@@ -5,6 +5,7 @@ members = [
   "core/agent/",
   "core/broker/",
   "core/data/",
+  "core/inference/",
   "core/studio/",
   "servers/datasrv/",
   "servers/jobsrv/",

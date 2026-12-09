@@ -6,7 +6,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 COMPILE="${EZT_COMPILER:-$ROOT/target/debug/compile}"
 CXX="${CXX:-g++}"
 files=("$@")
-[ ${#files[@]} -eq 0 ] && files=("$ROOT/examples/threshold.sm" "$ROOT/examples/momentum.sm" "$ROOT/examples/pricelog.sm")
+[ ${#files[@]} -eq 0 ] && files=("$ROOT/examples/threshold.sm" "$ROOT/examples/momentum.sm" "$ROOT/examples/pricelog.sm" "$ROOT/tests/loops.sm")
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
 status=0
 # the runtime itself (scheduler, signals, contents, ...)

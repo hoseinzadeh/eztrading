@@ -8,7 +8,8 @@ use serde_json::{json, Value};
 
 const LANGUAGE_REFERENCE: &str = include_str!("../../../docs/sml-language.md");
 const EXAMPLE_THRESHOLD: &str = include_str!("../../../examples/threshold.sm");
-const MAX_SOURCE_BYTES: usize = 64 * 1024;
+/// The largest strategy the agent accepts unless configured otherwise.
+pub const DEFAULT_MAX_SOURCE_BYTES: usize = 64 * 1024;
 
 pub struct Config {
     pub max_turns: usize,
@@ -16,6 +17,14 @@ pub struct Config {
     /// privileges of the job server.
     pub allow_cpp: bool,
     pub verbose: bool,
+    /// The largest strategy (in bytes) the agent may accept.
+    pub max_source_bytes: usize,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config { max_turns: 12, allow_cpp: false, verbose: false, max_source_bytes: DEFAULT_MAX_SOURCE_BYTES }
+    }
 }
 
 pub enum Task<'a> {
@@ -82,13 +91,20 @@ Your job is to produce, repair or explain SML strategies. The compiler is the ju
 loop: write the strategy, call check_strategy, read the errors, fix them, and repeat until it passes; then call \
 submit_strategy.\n\n\
 Rules:\n\
-- Use only syntax from the language reference and only names that exist in the standard library below. If the \
-request needs something the library does not provide (short selling of shares, indicators it does not list, ...), say so \
+- Use only syntax from the language reference and only names that exist in the standard library below or in \
+Studio's standard library that the reference describes (math, text, lists, maps, indicators such as `sma`, `ema`, \
+`rsi` and `atr`, `crosses_above`, functions with `fn`). If the request needs something neither provides (short \
+selling of shares, an indicator that is not listed, ...), say so \
 plainly instead of inventing functions; build the closest strategy the library supports and state the difference \
 in the summary.\n\
 - Options are available: pick contracts with `account.call_option`/`put_option`, trade them with the usual order \
 calls (quantities are contracts), and use `account.buy_spread`/`sell_spread` for spreads, as the language \
 reference describes. Never sell a single option to open; only the covered short leg of a spread may be short.\n\
+- AI calls (`AI.ask`, `choose`, `yes`, `score`, `json`, or an `AI` param) are for judgments only. Give every call a \
+fallback that keeps the strategy sensible without AI; ask in a state's actions and keep the answer in a variable, \
+never in a `goto ... on` guard; never compute an order size, price or count from an AI answer (size from params and \
+account values). Use AI only when the user asks for it, and say in the summary that backtests use the fallbacks \
+unless AI is turned on for them.\n\
 - Expose tunable numbers (amounts, thresholds, intervals) as `param`s with sensible defaults, and default the \
 brokerage account to `SandBox` (paper trading).\n\
 - Never write inline C++ (`{{% ... %}}`) unless the user message explicitly allows it; the submission is rejected otherwise.\n\
@@ -220,8 +236,8 @@ fn run_tool(ctx: &Context, cfg: &Config, name: &str, input: &Value, outcome: &mu
 
 /// Rules enforced by the harness regardless of what the model decides.
 fn policy(source: &str, cfg: &Config) -> Option<String> {
-    if source.len() > MAX_SOURCE_BYTES {
-        return Some(format!("the strategy is larger than {MAX_SOURCE_BYTES} bytes"));
+    if source.len() > cfg.max_source_bytes {
+        return Some(format!("the strategy is larger than {} bytes", cfg.max_source_bytes));
     }
     if !cfg.allow_cpp && source.contains("{%") {
         return Some(
@@ -278,7 +294,7 @@ mod tests {
     }
 
     fn cfg() -> Config {
-        Config { max_turns: 5, allow_cpp: false, verbose: false }
+        Config { max_turns: 5, ..Config::default() }
     }
 
     fn ctx<'a>(llm: &'a Script) -> Context<'a> {

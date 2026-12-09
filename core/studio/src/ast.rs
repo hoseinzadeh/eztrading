@@ -85,6 +85,9 @@ pub enum StmtKind {
     Loop(Vec<Stmt>),
     For(String, Expr, Vec<Stmt>),
     Return(Option<Expr>),
+    /// `break` / `continue` in a loop.
+    Break,
+    Continue,
     Listen,
     Unsupported(String),
 }
@@ -265,6 +268,8 @@ pub fn statement(p: Pair<Rule>) -> Vec<Stmt> {
         Rule::expr => one(StmtKind::Expr(expr(p))),
         Rule::ret => one(StmtKind::Return(p.into_inner().next().map(expr))),
         Rule::listen => one(StmtKind::Listen),
+        Rule::brk => one(StmtKind::Break),
+        Rule::cont => one(StmtKind::Continue),
         Rule::record => one(StmtKind::Unsupported("`record`".into())),
         Rule::emit => one(StmtKind::Unsupported("`emit`".into())),
         Rule::import => vec![],

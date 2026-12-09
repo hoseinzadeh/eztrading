@@ -1,0 +1,185 @@
+# AI connections (inference)
+
+Strategies can ask an AI model for a judgment with `AI.ask`, `AI.choose`,
+`AI.yes`, `AI.score` and `AI.json` (see
+[sml-language.md](sml-language.md#asking-ai-from-a-strategy)). The calls go
+through **connections** that you set up in Strategy Studio. Nothing is built
+in: each kind of API is described by a small JSON **provider mapping**, any
+HTTP inference API can be added by writing one, and both mappings and
+connections are records in Studio's config store. You add them by importing
+JSON (a file, or pasted into the settings page) or by editing them in the
+settings page. Until you do, there are no providers and no connections.
+
+## Where the records live
+
+Mappings and connections are configuration records in the platform database
+(see [database.md](database.md#configuration-in-the-database)), of kinds
+`inference_provider` and `inference_connection`, named after the mapping or
+connection. They show up in `ezt-db list`, `export` and `import` like every
+other configuration, and Studio registers both kinds so a bad record is
+refused when it is saved. A connection's key is a database secret, encrypted
+with the master key, named `inference/<connection>/api_key`; the record only
+refers to it.
+
+Studio uses the database given with `--db-url`. With no database set up, it
+keeps the same records as files in `<workspace>/.config-store/` and keys in
+`<workspace>/.secrets/`, and says so when it starts and in
+`GET /api/inference/connections` (`storage`).
+
+## Importing JSON
+
+The files are the database's configuration files:
+
+```json
+{
+  "format": "eztrading-config",
+  "version": 1,
+  "configs": [
+    { "kind": "inference_provider", "name": "ollama", "body": { "name": "ollama", "...": "..." } },
+    { "kind": "inference_connection", "name": "brain",
+      "body": { "name": "brain", "provider": "anthropic", "model": "...",
+                "api_key": { "$secret": "inference/brain/api_key" } } }
+  ],
+  "secrets": { "inference/brain/api_key": { "env": "ANTHROPIC_API_KEY" } }
+}
+```
+
+`examples/inference-providers/` has one such file per example mapping
+(Anthropic's API, any OpenAI-compatible server, Gemini, Ollama), and
+`examples/inference-connection.json` is an example connection. Nothing loads
+them by itself. Import them either way:
+
+- `ezt-db import examples/inference-connection.json` puts them in the
+  database, reading the key from the environment variable or file the file
+  names.
+- `POST /api/inference/import` (or the settings page) takes the same file,
+  a single record, a list, or `{"providers": [...], "connections": [...]}` with
+  bare bodies. Here a key can only be given as text: Studio does not read
+  environment variables or files because a request asked it to.
+
+Every record is checked before anything is saved, so a bad file changes
+nothing. A record with the same name replaces the stored one.
+`GET /api/inference/export` gives the records back in the same format, keys by
+name only.
+
+## Connections
+
+A connection names a provider mapping and says which model to use, with what
+instructions and within what limits. As JSON:
+
+```json
+{
+  "name": "brain",
+  "provider": "anthropic",
+  "model": "the-provider's-model-id",
+  "system": "You are a cautious equity analyst.",
+  "max_tokens": 256,
+  "temperature": 0,
+  "timeout_secs": 20,
+  "calls_per_minute": 10,
+  "calls_per_day": 500,
+  "max_prompt_chars": 8000,
+  "input_cost_per_mtok": 3.0,
+  "output_cost_per_mtok": 15.0,
+  "max_cost_per_day": 5.0,
+  "default": true
+}
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `provider` | required | The name of a stored provider mapping. |
+| `model` | required | The provider's id of the model. |
+| `base_url` | the mapping's | Another server for the same API: a proxy, a self-hosted model, a regional endpoint. `https://`, or `http://` to this machine or a private network. |
+| `system` | empty | Instructions sent with every call. |
+| `max_tokens`, `temperature` | 256, 0 | Passed to the provider. |
+| `timeout_secs` | 20 (at most 120) | A call that takes longer fails and the strategy gets its fallback. |
+| `calls_per_minute`, `calls_per_day` | 10, 500 | Rate limits, counted per connection across backtests, tests and deployments. |
+| `max_prompt_chars` | 8000 | Longest question (instructions included) that may be sent. |
+| `input_cost_per_mtok`, `output_cost_per_mtok`, `max_cost_per_day` | none | With both prices set, calls stop for the day once the estimated spend reaches the cap. |
+| `default` | false | The connection used when a strategy names none. With only one connection, it is the default. |
+
+Usage counts are kept in memory: they start again from zero when Studio restarts.
+
+## API keys
+
+A key is a secret. It is **write-only**: you can set or clear it, never read it
+back, and it never appears in a log, an error message or a response.
+
+* A key is a database secret (encrypted with the master key), or, with no
+  database, a file in `<workspace>/.secrets/` readable only by the owner
+  (`0600`), in a folder that git ignores. Without a master key, keys can't be
+  saved in the database; the rest still works.
+* A key entered in Studio is bound to **the host it was entered for** (the
+  record's `key_host`): if the connection's address later changes, the key is
+  dropped rather than sent to the new host, and has to be entered again. A key
+  imported without `key_host` is only sent to the mapping's own host.
+* Without a saved key, the mapping's environment variable is used (for example
+  `ANTHROPIC_API_KEY`), but only while the connection talks to the mapping's
+  own host. A key from the environment is never sent to a custom `base_url`.
+* Keys are never written into the repository, a connection record, a mapping or an import.
+
+## Provider mappings
+
+There are none until you add them. Import one of the examples in
+`examples/inference-providers/`, or write your own. A
+mapping gives the address, the headers and the request body with placeholders
+(`{{model}}`, `{{system}}`, `{{prompt}}`, `{{max_tokens}}`, `{{temperature}}`,
+and `{{key}}`, which is allowed only in headers), and the dotted paths of the
+answer, token counts and error message in the reply.
+
+## Studio's API
+
+| Endpoint | |
+| --- | --- |
+| `GET /api/inference/schema` | The settings section for AI connections, in the JSON form the Settings page registers (one connection type per provider mapping). |
+| `GET /api/inference/providers` | The stored mappings, and any records that are not valid mappings. |
+| `GET /api/inference/providers/{name}` | One mapping as it was saved, for editing. |
+| `PUT /api/inference/providers/{name}` | Add or replace a mapping (its JSON is the body). |
+| `DELETE /api/inference/providers/{name}` | Remove a mapping that no connection uses. |
+| `POST /api/inference/import` | Add mappings and connections from JSON, as above. |
+| `GET /api/inference/export` | The records as a configuration file, keys by name only. |
+| `GET /api/inference/connections` | Each connection with where its key comes from (`saved`, `environment`, `none`), whether it is ready, and today's usage. Never the key. |
+| `PUT /api/inference/connections/{name}` | Create or change a connection. `api_key` sets the key, `clear_key: true` removes it. |
+| `DELETE /api/inference/connections/{name}` | Remove the connection and its key. |
+| `POST /api/inference/connections/{name}/test` | Ask one short question (`{"prompt": "..."}`, optional). It counts toward the limits. |
+
+Like the rest of Studio's API, these answer only on this machine's own address,
+and changes are accepted only as `application/json`.
+
+## Backtests
+
+A backtest request takes `"ai": {"mode": ..., "max_calls": 200}`:
+
+| Mode | What AI calls get |
+| --- | --- |
+| `off` (default) | Their fallbacks. Repeatable, free, and free of look-ahead. |
+| `cache` | Answers kept in `<workspace>/.inference/cache.jsonl` from earlier runs; a question not seen before is asked for real, within `max_calls`. With `max_calls: 0` it only replays. |
+| `live` | Real answers every time, within `max_calls`. |
+
+`max_calls` is at most 10,000. The result reports `ai_calls` and
+`ai_fallbacks`.
+
+**Look-ahead.** A model asked about a date in the past may already know what
+happened afterwards, so a backtest that uses real answers can look better than
+the strategy would have done. Treat such results with suspicion, and compare
+them with a run with AI off.
+
+## Live deployments
+
+* Each AI answer (or failure) is written to the deployment's log. After a
+  restart, the strategy is rebuilt from the log and gets the same answers;
+  nothing is asked again. If the strategy no longer asks the same questions in
+  the same order, the deployment stops with an error rather than guess.
+* While the kill switch is on, no AI call is made; every call gets its
+  fallback.
+* An AI answer is only a value in the strategy. Orders that follow from it pass
+  the same position limits, risk checks and kill switch as any other order.
+* A call holds up the deployment's next bar until it is answered or times out,
+  so keep `timeout_secs` well below the bar interval.
+
+## Tests
+
+In a `.test.json` case, `"ai_answers": [{"match": "text in the question",
+"answer": "take"}]` answers the calls whose question contains the text. Every
+other call gets its fallback. Tests never call a real provider.

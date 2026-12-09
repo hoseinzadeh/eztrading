@@ -178,6 +178,17 @@ pub fn configure(cfg: &mut web::ServiceConfig, state: web::Data<AppState>) {
                 .route("/api/live/{id}/source", web::get().to(live_source))
                 .route("/api/live/{id}/limits", web::put().to(live_limits))
                 .route("/api/live/{id}/{action}", web::post().to(live_action))
+                .route("/api/inference/schema", web::get().to(inference_schema))
+                .route("/api/inference/providers", web::get().to(inference_providers))
+                .route("/api/inference/providers/{name}", web::get().to(inference_provider_get))
+                .route("/api/inference/providers/{name}", web::put().to(inference_provider_save))
+                .route("/api/inference/providers/{name}", web::delete().to(inference_provider_delete))
+                .route("/api/inference/import", web::post().to(inference_import))
+                .route("/api/inference/export", web::get().to(inference_export))
+                .route("/api/inference/connections", web::get().to(inference_list))
+                .route("/api/inference/connections/{name}", web::put().to(inference_save))
+                .route("/api/inference/connections/{name}", web::delete().to(inference_delete))
+                .route("/api/inference/connections/{name}/test", web::post().to(inference_test))
                 .route("/api/settings", web::get().to(settings_get))
                 // before `{section}`: these names are taken, no section may use them
                 .route("/api/settings/export", web::get().to(settings_export))
@@ -408,6 +419,27 @@ struct BacktestReq {
     /// How the simulated account lists and prices options.
     #[serde(default)]
     options: ezt_broker::options::SimulatedOptions,
+    /// How the strategy's AI calls are answered (off by default).
+    #[serde(default)]
+    ai: BacktestAi,
+}
+
+#[derive(Deserialize)]
+struct BacktestAi {
+    #[serde(default)]
+    mode: sim::AiMode,
+    #[serde(default = "default_ai_calls")]
+    max_calls: usize,
+}
+
+impl Default for BacktestAi {
+    fn default() -> Self {
+        BacktestAi { mode: sim::AiMode::Off, max_calls: default_ai_calls() }
+    }
+}
+
+fn default_ai_calls() -> usize {
+    200
 }
 
 fn fail(message: impl Into<String>) -> Value {
@@ -419,6 +451,11 @@ async fn run_backtest(state: web::Data<AppState>, body: web::Json<BacktestReq>) 
     if req.source.len() > state.max_file_bytes() {
         return Err(ApiError::bad("source is too large"));
     }
+    if req.ai.max_calls > sim::MAX_BACKTEST_CALLS {
+        return Err(ApiError::bad(format!("ai.max_calls can be at most {}", sim::MAX_BACKTEST_CALLS)));
+    }
+    let kill = state.live.brokers().kill_switch();
+    let ai = sim::for_backtest(req.ai.mode, req.ai.max_calls, state.live.inference(), &state.dir, Arc::new(move || kill.is_tripped()));
     let resp = web::block(move || -> Value {
         let strategy = match model::parse(&req.source) {
             Ok(s) => s,
@@ -437,7 +474,7 @@ async fn run_backtest(state: web::Data<AppState>, body: web::Json<BacktestReq>) 
         let prices: Vec<f64> = bars.iter().map(|b| b.close).collect();
         let market = Market::single(&symbol, bars, req.bar_seconds);
         let cfg = Config { machine: req.machine.clone(), params: req.params.clone(), initial_cash: req.initial_cash, fee_bps: req.fee_bps, options: req.options.clone(), ..Default::default() };
-        match sim::backtest(&strategy, &market, &cfg) {
+        match sim::backtest_with_ai(&strategy, &market, &cfg, ai) {
             Err(e) => json!({ "ok": false, "error": { "line": e.line, "bar": e.bar, "message": e.message } }),
             Ok(b) => {
                 let golden = testing::golden("captured from backtest", &symbol, prices, req.params.clone(), req.machine.clone(), &b);
@@ -504,8 +541,9 @@ async fn ai_task(state: web::Data<AppState>, task: web::Path<String>, body: web:
     }
     let checker = state.checker.clone();
     let stdlib = state.stdlib.clone();
+    let max_source_bytes = state.max_file_bytes();
     let resp = web::block(move || -> Result<Value, ApiError> {
-        let cfg = agent::Config { max_turns: 12, allow_cpp: false, verbose: false };
+        let cfg = agent::Config { max_source_bytes, ..Default::default() };
         let ctx = Context { llm: &*llm, validator: &*checker, stdlib: &stdlib };
         let diagnostics;
         let t = match task.as_str() {
@@ -957,6 +995,136 @@ async fn data_test(state: web::Data<AppState>, name: web::Path<String>, body: we
     Ok(HttpResponse::Ok().json(r))
 }
 
+// ---- AI connections ------------------------------------------------------------
+
+async fn inference_schema(state: web::Data<AppState>) -> ApiResult {
+    Ok(HttpResponse::Ok().json(state.live.inference().schema()))
+}
+
+async fn inference_providers(state: web::Data<AppState>) -> ApiResult {
+    let (providers, errors) = state.live.inference().providers();
+    let list: Vec<Value> = providers
+        .values()
+        .map(|p| json!({ "name": p.name, "description": p.description, "base_url": p.base_url, "key_env": p.key.env, "key_required": p.key.required }))
+        .collect();
+    Ok(HttpResponse::Ok().json(json!({ "providers": list, "errors": errors })))
+}
+
+async fn inference_provider_get(state: web::Data<AppState>, name: web::Path<String>) -> ApiResult {
+    let reg = state.live.inference().clone();
+    let name = name.into_inner();
+    let mapping = web::block(move || reg.provider_record(&name)).await.map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(HttpResponse::Ok().json(json!({ "mapping": mapping.ok_or_else(|| ApiError::not_found("no such provider mapping"))? })))
+}
+
+/// Adds or replaces a provider mapping (the mapping's JSON is the body).
+async fn inference_provider_save(state: web::Data<AppState>, name: web::Path<String>, body: web::Json<Value>) -> ApiResult {
+    let name = name.into_inner();
+    let mapping = body.into_inner();
+    if mapping.get("name").and_then(Value::as_str) != Some(name.as_str()) {
+        return Err(ApiError::bad("the mapping's name must match the address"));
+    }
+    let reg = state.live.inference().clone();
+    let spec = web::block(move || reg.save_provider(&mapping)).await.map_err(|e| ApiError::internal(e.to_string()))?.map_err(ApiError::bad)?;
+    Ok(HttpResponse::Ok().json(json!({ "provider": { "name": spec.name, "description": spec.description, "base_url": spec.base_url } })))
+}
+
+async fn inference_provider_delete(state: web::Data<AppState>, name: web::Path<String>) -> ApiResult {
+    let name = name.into_inner();
+    let reg = state.live.inference().clone();
+    if reg.provider_record(&name).is_none() {
+        return Err(ApiError::not_found("no such provider mapping"));
+    }
+    web::block(move || reg.delete_provider(&name)).await.map_err(|e| ApiError::internal(e.to_string()))?.map_err(ApiError::bad)?;
+    Ok(HttpResponse::Ok().json(json!({ "deleted": true })))
+}
+
+/// The AI records as the database's configuration file, keys by name only.
+async fn inference_export(state: web::Data<AppState>) -> ApiResult {
+    let reg = state.live.inference().clone();
+    let file = web::block(move || reg.export()).await.map_err(|e| ApiError::internal(e.to_string()))?.map_err(ApiError::internal)?;
+    Ok(HttpResponse::Ok().json(file))
+}
+
+/// Imports provider mappings and connections from JSON (see
+/// `Registry::import`): the database's configuration file or bare records.
+async fn inference_import(state: web::Data<AppState>, body: web::Json<Value>) -> ApiResult {
+    let reg = state.live.inference().clone();
+    let doc = body.into_inner();
+    let got = web::block(move || reg.import(&doc)).await.map_err(|e| ApiError::internal(e.to_string()))?.map_err(ApiError::bad)?;
+    Ok(HttpResponse::Ok().json(json!({ "imported": got })))
+}
+
+async fn inference_list(state: web::Data<AppState>) -> ApiResult {
+    let reg = state.live.inference().clone();
+    let list: Vec<Value> = reg.connections().iter().map(|c| reg.view(c)).collect();
+    Ok(HttpResponse::Ok().json(json!({ "connections": list, "storage": reg.storage() })))
+}
+
+#[derive(Deserialize)]
+struct SaveConnection {
+    #[serde(flatten)]
+    connection: ezt_inference::ConnectionConfig,
+    /// Write-only: stored in the workspace's secrets folder, never returned.
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    clear_key: bool,
+}
+
+async fn inference_save(state: web::Data<AppState>, name: web::Path<String>, body: web::Json<SaveConnection>) -> ApiResult {
+    let name = name.into_inner();
+    let body = body.into_inner();
+    if body.connection.name != name {
+        return Err(ApiError::bad("the connection's name must match the address"));
+    }
+    let key = body.api_key.filter(|k| !k.trim().is_empty());
+    if key.as_ref().is_some_and(|k| k.len() > 4096 || k.chars().any(char::is_control)) {
+        return Err(ApiError::bad("the API key is not valid"));
+    }
+    let reg = state.live.inference().clone();
+    let c = body.connection;
+    let clear = body.clear_key;
+    let view = web::block(move || reg.save(&c, key.as_deref(), clear).map(|()| reg.view(&c))).await.map_err(|e| ApiError::internal(e.to_string()))?.map_err(ApiError::bad)?;
+    Ok(HttpResponse::Ok().json(json!({ "connection": view })))
+}
+
+async fn inference_delete(state: web::Data<AppState>, name: web::Path<String>) -> ApiResult {
+    let name = name.into_inner();
+    let reg = state.live.inference().clone();
+    if reg.get(&name).filter(|c| c.name == name).is_none() {
+        return Err(ApiError::not_found("no such AI connection"));
+    }
+    web::block(move || reg.delete(&name)).await.map_err(|e| ApiError::internal(e.to_string()))?.map_err(ApiError::bad)?;
+    Ok(HttpResponse::Ok().json(json!({ "deleted": true })))
+}
+
+#[derive(Deserialize, Default)]
+struct InferenceTest {
+    #[serde(default)]
+    prompt: Option<String>,
+}
+
+/// Sends one short question through the connection (it counts toward its limits).
+async fn inference_test(state: web::Data<AppState>, name: web::Path<String>, body: web::Json<InferenceTest>) -> ApiResult {
+    let name = name.into_inner();
+    let reg = state.live.inference().clone();
+    if reg.get(&name).filter(|c| c.name == name).is_none() {
+        return Err(ApiError::not_found("no such AI connection"));
+    }
+    let prompt = body.into_inner().prompt.filter(|p| !p.trim().is_empty()).unwrap_or_else(|| "Reply with the single word OK.".into());
+    if prompt.chars().count() > 2000 {
+        return Err(ApiError::bad("the test prompt is too long"));
+    }
+    let started = std::time::Instant::now();
+    let r = web::block(move || reg.complete(&name, &ezt_inference::Prompt { system: String::new(), prompt })).await.map_err(|e| ApiError::internal(e.to_string()))?;
+    let ms = started.elapsed().as_millis() as u64;
+    Ok(HttpResponse::Ok().json(match r {
+        Ok(a) => json!({ "ok": true, "text": a.text.chars().take(500).collect::<String>(), "input_tokens": a.input_tokens, "output_tokens": a.output_tokens, "ms": ms }),
+        Err(e) => json!({ "ok": false, "error": e.to_string(), "ms": ms }),
+    }))
+}
+
 /// Kill switch on, every brokerage deployment paused, working orders cancelled.
 async fn live_emergency(state: web::Data<AppState>) -> ApiResult {
     let manager = state.live.clone();
@@ -1113,7 +1281,7 @@ mod tests {
     /// A manager whose providers are kept in an in-memory database with a test master key.
     fn test_manager(dir: &std::path::Path, brokers: crate::brokers::Brokers) -> Arc<live::Manager> {
         let (data, _) = crate::data_store::for_tests();
-        live::Manager::open_full(dir, Arc::new(brokers), Default::default(), Arc::new(data)).unwrap()
+        live::Manager::open_full(dir, Arc::new(brokers), Arc::new(ezt_inference::Registry::from_process_env(dir)), Default::default(), Arc::new(data)).unwrap()
     }
 
     macro_rules! app {
@@ -1364,6 +1532,91 @@ mod tests {
         assert!(r["error"]["message"].as_str().unwrap().contains("not simulated"), "{r}");
         assert!(r["error"]["line"].is_number());
         assert_eq!(atest::call_service(&app, post("/api/backtest", json!({"nonsense": 1})).to_request()).await.status(), StatusCode::BAD_REQUEST);
+    }
+
+    struct Echo(Arc<std::sync::atomic::AtomicUsize>);
+    impl ezt_inference::Model for Echo {
+        fn complete(&self, p: &ezt_inference::Prompt) -> Result<ezt_inference::Answer, ezt_inference::AiError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(ezt_inference::Answer { text: format!("echo {}", p.prompt), input_tokens: 3, output_tokens: 2 })
+        }
+    }
+
+    #[actix_web::test]
+    async fn ai_connections_are_set_in_settings_and_keys_never_come_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), None);
+        let app = app!(st);
+        let schema: Value = atest::call_and_read_body_json(&app, get("/api/inference/schema").to_request()).await;
+        assert_eq!((schema["section"].clone(), schema["key"].clone()), (json!("inference"), json!("provider")));
+        let p: Value = atest::call_and_read_body_json(&app, get("/api/inference/providers").to_request()).await;
+        assert_eq!(p["providers"], json!([]), "nothing is built in");
+
+        // Mappings come in as JSON: an import, or one mapping at a time.
+        let example: Value = serde_json::from_str(include_str!("../../../examples/inference-providers/anthropic.json")).unwrap();
+        let imp: Value = atest::call_and_read_body_json(&app, post("/api/inference/import", example).to_request()).await;
+        assert_eq!(imp["imported"]["providers"], json!(["anthropic"]), "{imp}");
+        let mine = json!({"name": "my-llm", "base_url": "http://127.0.0.1:9", "path": "/gen", "body": {"q": "{{prompt}}"}, "response": {"text": "out"}});
+        let put_json = |uri: String, body: Value| atest::TestRequest::put().uri(&uri).insert_header((header::HOST, "localhost")).set_json(body).to_request();
+        assert_eq!(atest::call_service(&app, put_json("/api/inference/providers/my-llm".into(), mine.clone())).await.status(), StatusCode::OK);
+        assert_eq!(atest::call_service(&app, put_json("/api/inference/providers/other".into(), mine)).await.status(), StatusCode::BAD_REQUEST);
+        let got: Value = atest::call_and_read_body_json(&app, get("/api/inference/providers/my-llm").to_request()).await;
+        assert_eq!(got["mapping"]["path"], "/gen");
+        let keyed = json!({"name": "k", "provider": "my-llm", "model": "m", "api_key": "sk-x"});
+        assert_eq!(atest::call_service(&app, post("/api/inference/import", keyed).to_request()).await.status(), StatusCode::BAD_REQUEST);
+        let ex: Value = atest::call_and_read_body_json(&app, get("/api/inference/export").to_request()).await;
+        assert_eq!(ex["format"], "eztrading-config");
+        assert_eq!(ex["configs"].as_array().unwrap().len(), 2, "{ex}");
+        let del = atest::TestRequest::delete().uri("/api/inference/providers/my-llm").insert_header((header::HOST, "localhost")).to_request();
+        assert_eq!(atest::call_service(&app, del).await.status(), StatusCode::OK);
+
+        let put = |name: &str, body: Value| atest::TestRequest::put().uri(&format!("/api/inference/connections/{name}")).insert_header((header::HOST, "localhost")).set_json(body).to_request();
+        let conn = json!({"name": "brain", "provider": "anthropic", "model": "some-model", "api_key": "sk-test-secret-123"});
+        let r = atest::call_service(&app, put("brain", conn.clone())).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let body = String::from_utf8(atest::read_body(r).await.to_vec()).unwrap();
+        assert!(!body.contains("sk-test-secret-123"), "{body}");
+        assert!(body.contains("\"key_source\":\"saved\""), "{body}");
+        let list = String::from_utf8(atest::read_body(atest::call_service(&app, get("/api/inference/connections").to_request()).await).await.to_vec()).unwrap();
+        assert!(list.contains("brain") && !list.contains("sk-test-secret-123"), "{list}");
+        assert_eq!(atest::call_service(&app, put("other", conn)).await.status(), StatusCode::BAD_REQUEST);
+        let secret = dir.path().join(".secrets").join("inference--brain--api_key.json");
+        assert!(secret.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&secret).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+
+        // A stand-in model answers the test and backtests (no network).
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        st.live.inference().fake("brain", Arc::new(Echo(calls.clone())));
+        let t: Value = atest::call_and_read_body_json(&app, post("/api/inference/connections/brain/test", json!({"prompt": "hi"})).to_request()).await;
+        assert_eq!((t["ok"].clone(), t["text"].clone()), (json!(true), json!("echo hi")), "{t}");
+
+        let src = "machine M { param sym: Symbol; init { launch (p, A); } process p { listen Tickers[sym]; state A: goto A { printf(\"%s\", AI.ask(\"bar \" + str(bar_index()), \"fallback\")); } } }";
+        let gen = json!({"kind": "generate", "symbol": "ABC", "generator": {"bars": 4}});
+        let logs = |r: &Value| r["backtest"]["logs"].as_array().unwrap().iter().map(|l| l.as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        let off: Value = atest::call_and_read_body_json(&app, post("/api/backtest", json!({"source": src, "data": gen})).to_request()).await;
+        assert!(logs(&off).iter().all(|l| l.ends_with("fallback")), "{off}");
+        assert_eq!((off["backtest"]["ai_calls"].clone(), off["backtest"]["ai_fallbacks"].clone()), (json!(4), json!(4)));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "AI is off by default in backtests");
+
+        let cached: Value = atest::call_and_read_body_json(&app, post("/api/backtest", json!({"source": src, "data": gen, "ai": {"mode": "cache"}})).to_request()).await;
+        assert!(logs(&cached).iter().all(|l| l.contains("echo bar ")), "{cached}");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 5);
+        let again: Value = atest::call_and_read_body_json(&app, post("/api/backtest", json!({"source": src, "data": gen, "ai": {"mode": "cache", "max_calls": 0}})).to_request()).await;
+        assert_eq!(logs(&again), logs(&cached), "the rerun replays the cached answers");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 5, "and asks nothing again");
+        let capped: Value = atest::call_and_read_body_json(&app, post("/api/backtest", json!({"source": src, "data": gen, "ai": {"mode": "live", "max_calls": 2}})).to_request()).await;
+        assert_eq!(capped["backtest"]["ai_fallbacks"], 2, "{capped}");
+        assert_eq!(atest::call_service(&app, post("/api/backtest", json!({"source": src, "data": gen, "ai": {"mode": "live", "max_calls": 1_000_000}})).to_request()).await.status(), StatusCode::BAD_REQUEST);
+
+        let del = atest::TestRequest::delete().uri("/api/inference/connections/brain").insert_header((header::HOST, "localhost")).to_request();
+        assert_eq!(atest::call_service(&app, del).await.status(), StatusCode::OK);
+        assert!(!secret.exists(), "deleting the connection deletes its key");
+        let del = atest::TestRequest::delete().uri("/api/inference/connections/brain").insert_header((header::HOST, "localhost")).to_request();
+        assert_eq!(atest::call_service(&app, del).await.status(), StatusCode::NOT_FOUND);
     }
 
     #[actix_web::test]
