@@ -82,8 +82,9 @@ diagram stays visible, dimmed.
 The **Backtest** tab runs the strategy on price data and shows the result.
 
 * **Data**: a synthetic series (random walk, oscillating, uptrend, downtrend,
-  crash; deterministic for a given seed) or pasted/uploaded **CSV** (`close`,
-  `date,close` or `date,open,high,low,close,volume`; header optional).
+  crash; deterministic for a given seed), pasted/uploaded **CSV** (`close`,
+  `date,close` or `date,open,high,low,close,volume`; header optional), or
+  history from a **data provider** you set up (below).
 * **Account**: starting cash and a fee in basis points per fill.
 * **Parameters**: a form generated from the machine's `param`s. Leave a field
   empty for the default; values such as `5 min` are parsed as SML expressions.
@@ -92,6 +93,43 @@ The **Backtest** tab runs the strategy on price data and shows the result.
   **state timeline** (the state each process was in on each bar, aligned with the
   price axis), equity vs buy-and-hold, and drawdown; the trade list with per-trade
   P&L; and anything the strategy printed with `printf`.
+
+### History from a data provider
+
+Choose **Data provider** as the source to backtest on a provider's real bars:
+any provider you added under Live > **Market data** (Twelve Data, Tradier or a
+mapping of your own, see [data-providers.md](data-providers.md)), with the keys
+you set for it there. Nothing is built in.
+
+* **Provider**, **Symbol** and **Bar size**: any size the provider serves or can
+  build from one it serves (`1day`, `1h`, `15min`, `3min` from `1min`...). The
+  bar size of the backtest is the provider's bar size.
+* **History**: a **date range** (From, and To or nothing for up to now) or the
+  **most recent bars** (the newest finished bars; the one still forming is left
+  out). At most 20,000 bars.
+* Times are UTC. A date means the whole day in UTC. Through the API, `start`
+  and `end` also take a date and time (`2024-01-02 09:30`, read in `time_zone`,
+  an IANA name, UTC by default), an RFC 3339 time or Unix seconds.
+* Long ranges are fetched page by page when the provider sends fewer bars per
+  reply (the mapping's `limit`); you don't need to split them.
+
+**Loaded history is saved** in the database (the platform database with
+`--db-url`, otherwise the workspace's own), one record of kind
+`data_history_cache` per provider, symbol and bar size. A later backtest takes
+what is saved and asks the provider only for what is missing, so running the
+same backtest again needs no request and gives the same bars and the same
+result. Ranges that had no bars (weekends, holidays) are remembered too. Bars
+from the last day (or the last two bars, for larger sizes) are always fetched
+again, since they may still change. Saved history stops counting when you edit
+the provider's mapping (other than its description) or point it at another
+address, and it is deleted with the provider. Tick **Fetch again** to replace
+it. Up to 200,000 bars are kept per provider, symbol and size. Saved history
+holds no keys, and history you have saved can be read again without the key.
+Keep to what your data provider's terms allow you to store.
+
+Errors name the symbol and provider and say what is wrong: a missing key, an
+unknown symbol (the provider's own message), a bar size the provider cannot
+provide, a range with no bars, or a range longer than a backtest takes.
 
 ![A backtest with charts and the state timeline](img/studio-backtest.png)
 
@@ -205,7 +243,7 @@ endpoints are in [live.md](live.md#http-api)):
 | `GET /api/files`, `GET`/`PUT /api/files/{name}` | List, read, write workspace files |
 | `POST /api/analyze` `{source, machine?}` | Diagnostics, diagram (JSON + Mermaid), parameters |
 | `POST /api/compile` `{source}` | Run the real compiler |
-| `POST /api/backtest` `{source, params, data, bar_seconds, initial_cash, fee_bps}` | Simulate; returns the backtest and a captured test |
+| `POST /api/backtest` `{source, params, data, bar_seconds, initial_cash, fee_bps}` | Simulate; returns the backtest and a captured test. `data` is `{"kind": "generate", symbol, generator}`, `{"kind": "csv", symbol, csv}` or `{"kind": "provider", provider, symbol, bar_size, start, end?, time_zone?, refresh?}` (or `bars: N` in place of `start`); provider history also returns `data` with the range loaded and how many bars were saved (`from_cache`) or fetched |
 | `POST /api/test` `{source, tests}` | Run a `.test.json` document against a strategy |
 | `GET /api/ai/status`, `POST /api/ai/{generate,fix,explain}` | AI features |
 | `GET /api/settings` and the routes in [settings.md](settings.md#http-api) | Settings |

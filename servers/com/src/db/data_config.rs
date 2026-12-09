@@ -28,7 +28,8 @@ fn text(s: Status) -> String {
     }
 }
 
-/// Registers the two record kinds and their checks. Safe to call more than once.
+/// Registers the record kinds (mappings, key settings, saved history) and their checks. Safe to
+/// call more than once.
 pub fn register_kinds() {
     let _ = register_kind(KindSpec {
         kind: PROVIDERS.into(),
@@ -41,6 +42,12 @@ pub fn register_kinds() {
         label: "Market-data provider keys".into(),
         help: "Where each key of the provider of the same name comes from: a saved secret ({\"$secret\": name}), an environment variable or a file, and the hosts it may be sent to.".into(),
         validate: Some(Arc::new(|body: &Json| ezt_data::check_keys(body))),
+    });
+    let _ = register_kind(KindSpec {
+        kind: ezt_data::HISTORY_CACHE.into(),
+        label: "Saved market-data history".into(),
+        help: "Bars a provider sent for backtests, kept so repeated backtests reuse them. Named <provider>/<symbol>/<bar size>; safe to delete (they are fetched again).".into(),
+        validate: Some(Arc::new(|body: &Json| if body.is_object() { Ok(()) } else { Err("saved history must be a JSON object".into()) })),
     });
 }
 

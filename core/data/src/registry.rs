@@ -272,6 +272,8 @@ impl Registry {
         if let Some(store) = self.keys.store() {
             store.remove(name, None)?;
         }
+        // Its saved history goes with it.
+        self.clear_history_cache(Some(name))?;
         Ok(())
     }
 

@@ -435,9 +435,61 @@ function switchTab(name) {
   document.querySelectorAll('.panel').forEach((p) => p.classList.toggle('active', p.id === 'tab-' + name));
 }
 
+function providerHistoryRequest(symbol) {
+  const data = {
+    kind: 'provider',
+    provider: $('hist-provider').value,
+    symbol,
+    bar_size: $('hist-size').value.trim() || '1day',
+    refresh: $('hist-refresh').checked,
+  };
+  if ($('hist-mode').value === 'recent') {
+    data.bars = Number($('hist-bars').value);
+  } else {
+    data.start = $('hist-start').value;
+    if ($('hist-end').value) data.end = $('hist-end').value;
+  }
+  return data;
+}
+
+// Fills the provider list of the backtest's data card from the saved market-data providers.
+async function loadHistoryProviders() {
+  const sel = $('hist-provider');
+  const keep = sel.value;
+  let providers = [];
+  try { providers = (await api('GET', '/api/data-providers')).providers || []; } catch (e) { /* shown when running */ }
+  const usable = providers.filter((p) => p.history);
+  sel.textContent = '';
+  for (const p of usable) sel.append(el('option', { value: p.name, textContent: p.ready ? p.name : `${p.name} (key missing)` }));
+  if (keep && usable.some((p) => p.name === keep)) sel.value = keep;
+  if (!usable.length) sel.append(el('option', { value: '', textContent: 'none set up yet' }));
+  const chosen = usable.find((p) => p.name === sel.value);
+  const sizes = $('hist-sizes');
+  sizes.textContent = '';
+  for (const b of (chosen ? chosen.bar_sizes : [])) sizes.append(el('option', { value: b }));
+}
+
+function showDataFields(kind) {
+  $('gen-fields').hidden = kind !== 'generate';
+  $('csv-fields').hidden = kind !== 'csv';
+  $('provider-fields').hidden = kind !== 'provider';
+  $('bar-seconds-wrap').hidden = kind === 'provider';
+  if (kind === 'provider') loadHistoryProviders();
+}
+
 function backtestRequest() {
   const kind = $('data-kind').value;
   const symbol = $('data-symbol').value.trim() || 'TEST';
+  if (kind === 'provider') {
+    return {
+      source: editor.getValue(),
+      machine: state.machine,
+      params: readParams(),
+      data: providerHistoryRequest($('data-symbol').value.trim()),
+      initial_cash: Number($('cash').value),
+      fee_bps: Number($('fee').value),
+    };
+  }
   const data = kind === 'generate'
     ? {
         kind, symbol,
@@ -480,6 +532,12 @@ async function runBacktest() {
     state.golden = r.golden;
     renderBacktest(r.backtest);
     msg.textContent = `${r.backtest.stats.bars} bars, ${r.backtest.stats.fills} fills`;
+    if (r.data) {
+      const d = r.data;
+      const where = d.fetched && d.from_cache ? `${d.from_cache} saved, ${d.fetched} fetched` : d.fetched ? 'fetched' : 'saved history';
+      msg.textContent += ` · ${d.symbol} ${d.bar_size} from ${d.provider}, ${d.first.slice(0, 10)} to ${d.last.slice(0, 10)} (${where})`;
+      if (d.cache_note) msg.textContent += ` · ${d.cache_note}`;
+    }
   } catch (e) {
     showBacktestError({ message: e.message });
   } finally {
@@ -2588,9 +2646,11 @@ function wire() {
     state.lastMermaid = '';
     analyze();
   });
-  $('data-kind').addEventListener('change', (ev) => {
-    $('gen-fields').hidden = ev.target.value !== 'generate';
-    $('csv-fields').hidden = ev.target.value !== 'csv';
+  $('data-kind').addEventListener('change', (ev) => showDataFields(ev.target.value));
+  $('hist-provider').addEventListener('change', loadHistoryProviders);
+  $('hist-mode').addEventListener('change', (ev) => {
+    document.querySelectorAll('.hist-range').forEach((n) => { n.hidden = ev.target.value !== 'range'; });
+    document.querySelectorAll('.hist-recent').forEach((n) => { n.hidden = ev.target.value !== 'recent'; });
   });
   $('csv-file').addEventListener('change', async (ev) => {
     const file = ev.target.files[0];
