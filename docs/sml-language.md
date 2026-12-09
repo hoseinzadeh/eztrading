@@ -143,10 +143,12 @@ these calls onto it. The parity tests (`core/transpiler/tests/parity.rs`, with
 the strategies in `tests/parity/`) run the same strategies in both on the same
 prices and check that they print exactly the same lines.
 
+An error (division by zero, a missing map key, runaway recursion) stops the
+whole run in both: every process finishes the state it is in and stops, the
+error is logged, and the job server can read why with `ezt_run_failure`.
+
 Differences that remain in the compiled engine:
 
-* An error (division by zero, a missing map key, runaway recursion) stops the
-  process it happens in and is logged as an error. Studio stops the whole run.
 * `m.key` as a short form of `m["key"]` is not supported on maps; use `m["key"]`.
 * A map declared with a value type, such as `Map<float>`, returns 0 for a
   missing key instead of an error. An untyped `Map()` behaves as in Studio.

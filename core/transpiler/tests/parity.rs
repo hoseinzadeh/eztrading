@@ -143,6 +143,8 @@ struct Engine {
     logs: Vec<String>,
     warnings: Vec<String>,
     errors: Vec<String>,
+    /// Why the run stopped, as the job server reads it (`ezt_run_failure`); None while it runs.
+    failure: Option<String>,
 }
 
 /// Run a plugin on the closes, one bar at a time.
@@ -174,21 +176,26 @@ fn run_engine(so: &Path, machine: &str, closes: &[f64], ai: Ai, stopped: bool) -
 
         let sym = CString::new("TEST").unwrap();
         let bars = studio::market::bars_from_closes(closes, BAR_SECS);
+        let run_failure: unsafe extern "C" fn(*mut c_void, *mut c_char, usize) -> usize = lib.symbol("ezt_run_failure").unwrap();
         let sch = step_new();
+        let mut machine_ptr = std::ptr::null_mut();
         for (i, b) in bars.iter().enumerate() {
             out.bar.store(i, Ordering::SeqCst);
             let ts = (i as f64 * BAR_SECS) as i64;
             set_ticker(sym.as_ptr(), ts, b.open as f32, b.high as f32, b.low as f32, b.close as f32, b.volume as c_int);
             if i == 0 {
                 let name = CString::new(machine).unwrap();
-                let m = launch(run as u32, sch, name.as_ptr(), std::ptr::null_mut());
-                assert!(!m.is_null(), "the plugin has no machine {machine}");
+                machine_ptr = launch(run as u32, sch, name.as_ptr(), std::ptr::null_mut());
+                assert!(!machine_ptr.is_null(), "the plugin has no machine {machine}");
             }
             step_bar(sch);
         }
+        let mut buf = vec![0 as c_char; 512];
+        let n = run_failure(machine_ptr, buf.as_mut_ptr(), buf.len());
+        let failure = (n > 0).then(|| CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned());
+        let take = |m: &Mutex<Vec<String>>| std::mem::take(&mut *m.lock().unwrap());
+        Engine { logs: take(&out.logs), warnings: take(&out.warnings), errors: take(&out.errors), failure }
     }
-    let take = |m: &Mutex<Vec<String>>| std::mem::take(&mut *m.lock().unwrap());
-    Engine { logs: take(&out.logs), warnings: take(&out.warnings), errors: take(&out.errors) }
 }
 
 fn studio_run(name: &str, closes: &[f64], ai: Option<Box<dyn Inference>>) -> Result<studio::sim::Backtest, studio::sim::SimError> {
@@ -325,12 +332,22 @@ fn recorded_answers_replay_after_a_restart() {
 }
 
 #[test]
-fn errors_stop_with_the_same_message() {
+fn errors_stop_the_whole_run_with_the_same_message() {
     let Some(so) = plugin("errors") else { return };
     let closes = [100.0, 101.0, 102.0];
     let err = studio_run("errors", &closes, None).expect_err("Studio stops the run");
+    assert_eq!(err.bar, Some(1));
     let engine = run_engine(&so, "errors::Errors", &closes, Ai::None, false);
-    assert_eq!(engine.logs, vec!["bar 0: before".to_string()]);
+    // p fails on bar 1, before q wakes, so nothing is printed from bar 1 on (Studio stops there)
+    assert_eq!(engine.logs, vec!["bar 0: before".to_string(), "bar 0: q 0".to_string()]);
     assert_eq!(engine.errors.len(), 1, "{:?}", engine.errors);
     assert!(engine.errors[0].contains(&err.message), "Studio: {}\nengine: {}", err.message, engine.errors[0]);
+    assert_eq!(engine.failure.as_deref(), Some(err.message.as_str()), "the job server sees why the run stopped");
+}
+
+#[test]
+fn a_healthy_run_has_no_failure() {
+    let Some(so) = plugin("language") else { return };
+    let engine = run_engine(&so, "language::Language", &[100.0, 101.0], Ai::None, false);
+    assert_eq!(engine.failure, None);
 }

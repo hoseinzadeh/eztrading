@@ -304,22 +304,24 @@ impl Compile for ProcFn {
             << "snprintf(__cache_filepath, 128, \"" << ns.replace("::", "_") << &self.func.ident << "_%u\", __run_id);" << NewLine
             << "__load_state(__cache_filepath);" << NewLine
             << "while (__current_process__->is_running()) {" << NewLine
-            <<    "__current_process__->acquire();" << NewLine;
+            <<    "__current_process__->acquire();" << NewLine
+            // another process stopped the run while this one waited: hand back and exit
+            <<    "if (!__current_process__->is_running()) { __current_process__->notify(); break; }" << NewLine;
 
         if let Some(int) = &self.func.interval {
             if !int.is_continual() {
                 lines = lines <<  "__current_process__->set_next_cycle(" << int.source("") << ");" << NewLine;
             }
         }
-        // An indicator without enough bars skips the wake (as in Studio); any other error stops
-        // this process and is reported.
+        // An indicator without enough bars skips the wake (as in Studio); any other error is
+        // reported and stops the whole run, as in Studio.
         lines = lines << "try {" << NewLine
             <<    "switch (__current_process__->state) {" << NewLine;
         for state in self.func.block.states() {
             lines += state.source(self.func.ident.as_str());
         }
         let catch = format!(
-            "}} catch (const sml::NoHistory &) {{\n}} catch (const std::exception &__e) {{\nsml::report(\"process {}\", __e.what());\n__current_process__->stop();\n}}\n",
+            "}} catch (const sml::NoHistory &) {{\n}} catch (const std::exception &__e) {{\nsml::report(\"process {}\", __e.what());\n__current_process__->stop();\nthis->fail(__e.what());\n}}\n",
             self.func.ident.as_str()
         );
         if resubmit {

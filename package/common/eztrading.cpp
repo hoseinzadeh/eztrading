@@ -30,3 +30,16 @@ extern "C" void ezt_emit_ticker(const char *symbol, Scheduler *scheduler) {
     auto it = Tickers.find(symbol);
     if (it != Tickers.end()) it->second.emit_to(scheduler);
 }
+
+/// For the job server: whether a run has stopped on an error, and why. Returns the number of
+/// bytes of the message (0 while the run is fine) and copies at most `size` - 1 of them to `buf`.
+extern "C" size_t ezt_run_failure(sml::machine *m, char *buf, size_t size) {
+    if (!m || !m->failed()) return 0;
+    std::string why = m->failure();
+    if (buf && size) {
+        size_t n = std::min(size - 1, why.size());
+        memcpy(buf, why.data(), n);
+        buf[n] = 0;
+    }
+    return why.size();
+}

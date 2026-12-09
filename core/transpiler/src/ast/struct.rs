@@ -362,7 +362,8 @@ impl Compile for Struct {
         if self.is_model {
             lines = lines << "uint32_t __run_id;" << NewLine
                     << "Scheduler *__scheduler;" << NewLine
-                    << "std::vector<Worker*> workers;" << NewLine;
+                    << "std::vector<Worker*> workers;" << NewLine
+                    << "std::mutex workers_m;" << NewLine;
         }
 
         for f in &self.scope.defs {
@@ -397,7 +398,9 @@ impl Compile for Struct {
                     }
                 }
                 lines = lines << ");" << NewLine
-                        << "machine->workers.push_back(__" << fname << "_process);" << NewLine
+                        << "{ std::lock_guard<std::mutex> __lock(machine->workers_m); machine->workers.push_back(__" << fname << "_process); }" << NewLine
+                        // a process launched after the run failed stops at once
+                        << "if (machine->failed()) __" << fname << "_process->stop();" << NewLine
                         << "}" << NewLine
                         << "static void work(" << &self.ident << " *process";
                 for (arg, ty) in &func.args {
@@ -448,8 +451,15 @@ impl Compile for Struct {
             lines = lines << "return machine;" << NewLine
                     << "}" << NewLine
                     << "void die() {" << NewLine
+                    << "std::lock_guard<std::mutex> __lock(workers_m);" << NewLine
                     << "for (Worker *worker: workers) {" << NewLine
                     << "worker->die();" << NewLine
+                    << "}" << NewLine
+                    << "}" << NewLine
+                    << "void stop_all() override {" << NewLine
+                    << "std::lock_guard<std::mutex> __lock(workers_m);" << NewLine
+                    << "for (Worker *worker: workers) {" << NewLine
+                    << "worker->stop();" << NewLine
                     << "}" << NewLine
                     << "}" << NewLine;
         }
