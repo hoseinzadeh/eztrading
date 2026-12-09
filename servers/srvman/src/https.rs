@@ -22,15 +22,17 @@ async fn index(req: HttpRequest) -> Result<HttpResponse, Error> {
 }
 
 #[actix_web::main]
-pub async fn start(addr: &str) -> io::Result<()> {
+pub async fn start(addr: &str, cert: &str, key: &str) -> io::Result<()> {
     // env_logger::init_from_env(env_logger::Env::new().default_filter_or("info"));
 
     // load TLS keys
     let mut builder = SslAcceptor::mozilla_intermediate(SslMethod::tls()).unwrap();
     builder
-        .set_private_key_file("secret/key.pem", SslFiletype::PEM)
-        .unwrap();
-    builder.set_certificate_chain_file("secret/cert.pem").unwrap();
+        .set_private_key_file(key, SslFiletype::PEM)
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("cannot read the TLS key {key}: {e}")))?;
+    builder
+        .set_certificate_chain_file(cert)
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("cannot read the TLS certificate {cert}: {e}")))?;
 
     println!("starting HTTPS server at https://{addr}");
 

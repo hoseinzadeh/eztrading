@@ -1,5 +1,7 @@
 pub mod analyze;
 pub mod brokers;
+pub mod config;
+pub mod db_settings;
 pub mod cluster;
 pub mod ast;
 pub mod diagram;
@@ -8,6 +10,7 @@ pub mod live;
 pub mod market;
 pub mod model;
 pub mod server;
+pub mod settings;
 pub mod sim;
 pub mod syntax;
 pub mod testing;

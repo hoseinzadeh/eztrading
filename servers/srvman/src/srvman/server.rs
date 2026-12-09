@@ -10,7 +10,7 @@ use std::{
     },
     thread::{self},
     time::{Duration, Instant},
-    {io, process::Command}, net::SocketAddr
+    {io, io::Write, process::{Command, Stdio}}, net::SocketAddr
 };
 
 use com::{
@@ -20,6 +20,67 @@ use com::{
 
 use crate::srvman::SrvMan;
 
+/// How srvman reaches and starts the servers (all from `[system]` in system.toml).
+#[derive(Debug, Clone)]
+pub struct RemoteOptions {
+    /// The ssh program (default `ssh`).
+    pub ssh: String,
+    /// Extra ssh arguments, e.g. `["-o", "BatchMode=yes", "-i", "/path/key"]`.
+    pub ssh_options: Vec<String>,
+    /// Folder on each server machine for logs and pid files (default `~/.eztrading`).
+    pub log_dir: String,
+    /// Time a newly started server gets before missing heartbeats count (default 300 s).
+    pub startup_grace: Duration,
+    /// Time a server restarted after a timeout gets before it can be restarted again (default 30 s).
+    pub restart_grace: Duration,
+}
+
+impl Default for RemoteOptions {
+    fn default() -> Self {
+        Self {
+            ssh: "ssh".into(),
+            ssh_options: vec![],
+            log_dir: "~/.eztrading".into(),
+            startup_grace: Duration::from_secs(300),
+            restart_grace: Duration::from_secs(30),
+        }
+    }
+}
+
+/// A folder name that is safe to put in the remote shell commands unquoted (so `~` still expands).
+pub fn valid_log_dir(dir: &str) -> bool {
+    !dir.is_empty()
+        && dir.chars().all(|c| c.is_ascii_alphanumeric() || "~/._-".contains(c))
+        && !dir.split('/').any(|part| part == "..")
+}
+
+/// Environment variables sent to a server over ssh's standard input, so that secrets do not
+/// appear on any command line (`ps`, shell history, ssh logs). One `NAME=value` per line,
+/// ended by an empty line.
+pub fn env_payload(env: &[(String, String)]) -> Result<String, String> {
+    let mut out = String::new();
+    for (k, v) in env {
+        let name_ok = k.chars().next().map_or(false, |c| c.is_ascii_alphabetic() || c == '_')
+            && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !name_ok {
+            return Err(format!("`{k}` is not a valid environment variable name"));
+        }
+        if v.contains('\n') || v.contains('\r') || v.contains('\0') {
+            return Err(format!("the value of {k} must be on one line"));
+        }
+        out.push_str(&format!("{k}={v}\n"));
+    }
+    out.push('\n');
+    Ok(out)
+}
+
+/// The remote shell command that starts a server in the background and prints its pid.
+pub fn launch_command(cmd: &str, hb_addr: &str, idx: usize, log_dir: &str, exec: &str, with_env: bool) -> String {
+    // Reads NAME=value lines until an empty one and exports them; "$l" is not evaluated again.
+    let env = if with_env { "while IFS= read -r l && [ -n \"$l\" ]; do export \"$l\"; done; " } else { "" };
+    format!("{env}nohup {cmd} --srvman {hb_addr} --id {idx} < /dev/null 2> {log_dir}/{exec}.err > {log_dir}/{exec}.out & echo $!")
+}
+
 #[derive(Debug)]
 /// SSHCommand structure
 pub struct RemoteServer {
@@ -27,6 +88,8 @@ pub struct RemoteServer {
     ip: String,
     exec: String,
     cmd: Vec<String>,
+    /// Environment for the server, secrets included; sent over ssh's stdin, never logged.
+    env: Vec<(String, String)>,
     conn: Arc<Mutex<Option<Connection>>>
 }
 
@@ -36,12 +99,14 @@ impl RemoteServer {
         user: String,
         ip: String,
         cmd: Vec<String>,
+        env: Vec<(String, String)>,
         conn: Arc<Mutex<Option<Connection>>>
     ) -> Self {
         Self {
             user,
             ip,
             cmd,
+            env,
             exec: exec.to_owned(),
             conn
         }
@@ -71,19 +136,30 @@ pub struct ServiceManager {
 
     /// Working flag
     working: Arc<AtomicBool>,
+
+    /// ssh program, its options, the remote log folder and the start-up grace times
+    opts: RemoteOptions,
 }
 
 impl ServiceManager {
-    pub fn new(interval: Duration, timeout: Duration) -> Self {
+    pub fn new(interval: Duration, timeout: Duration, opts: RemoteOptions) -> Self {
         Self {
             timeout,
             interval,
+            opts,
             servers: vec![],
             last_beats: vec![],
             pids: vec![],
             id_map: RwLock::new(HashMap::new()),
             working: Arc::new(AtomicBool::new(true)),
         }
+    }
+
+    /// `ssh [options] user@ip`
+    fn ssh(&self, user: &str, ip: &str) -> Command {
+        let mut c = Command::new(&self.opts.ssh);
+        c.args(&self.opts.ssh_options).arg(format!("{user}@{ip}"));
+        c
     }
 
     pub fn add(&mut self, cmd: RemoteServer) {
@@ -207,8 +283,8 @@ impl ServiceManager {
                                     // Timed-out
                                     timeout = true;
 
-                                    // Allow 30 seconds to startup to prevent double resurrecting
-                                    *last_beat = now + Duration::from_secs(30);
+                                    // Allow time to start up to prevent double resurrecting
+                                    *last_beat = now + sys.opts.restart_grace;
                                 }
                             }
 
@@ -259,8 +335,8 @@ impl ServiceManager {
         let cmd = &self.servers[idx];
         let mut pid = self.pids[idx].lock().unwrap();
         if *pid != 0 {
-            let output = Command::new("ssh")
-                .arg(format!("{}@{}", cmd.user, cmd.ip))
+            let output = self
+                .ssh(&cmd.user, &cmd.ip)
                 .arg(format!("kill {pid}"))
                 .output()
                 .expect("failed to execute process");
@@ -293,25 +369,27 @@ impl ServiceManager {
     }
 
     fn mkdir(&self, user: &str, ip: &str, exec: &str, hist_dir: &str) -> io::Result<()> {
-        // * create a folder in ~/.eztrading
+        // In the log folder (`log_dir`, default ~/.eztrading):
+        // * create it
         // * make a backup of old output files if exists
-        // * put the pid on ~/.eztrading/datasrv.pid
+        // * put the pid on <log_dir>/<exec>.pid
         // * kill the pid of the previous run
-        // * redirect the output to ~/.eztrading/datasrv.out and ~/.eztrading/datasrv.err
+        // * redirect the output to <log_dir>/<exec>.out and <log_dir>/<exec>.err
 
         let ts = format!("log-history/{hist_dir}");
+        let d = &self.opts.log_dir;
         let cmds = vec![
-            "mkdir -p ~/.eztrading".to_owned(),
-            format!("[[ -f ~/.eztrading/{exec}.out ]] && mkdir -p ~/.eztrading/{ts} || :"),
-            format!("[[ -f ~/.eztrading/{exec}.out ]] && mv ~/.eztrading/{exec}.out ~/.eztrading/{ts}/{exec}.out || :"),
-            format!("[[ -f ~/.eztrading/{exec}.err ]] && mv ~/.eztrading/{exec}.err ~/.eztrading/{ts}/{exec}.err || :"),
-            format!("[[ -f ~/.eztrading/{exec}.pid ]] && pkill -F ~/.eztrading/{exec}.pid || :"),
-            format!("rm -f ~/.eztrading/{exec}.pid"),
+            format!("mkdir -p {d}"),
+            format!("[[ -f {d}/{exec}.out ]] && mkdir -p {d}/{ts} || :"),
+            format!("[[ -f {d}/{exec}.out ]] && mv {d}/{exec}.out {d}/{ts}/{exec}.out || :"),
+            format!("[[ -f {d}/{exec}.err ]] && mv {d}/{exec}.err {d}/{ts}/{exec}.err || :"),
+            format!("[[ -f {d}/{exec}.pid ]] && pkill -F {d}/{exec}.pid || :"),
+            format!("rm -f {d}/{exec}.pid"),
         ];
 
         for cmd in cmds {
-            let output = Command::new("ssh")
-                .arg(format!("{user}@{ip}"))
+            let output = self
+                .ssh(user, ip)
                 .arg(&cmd)
                 .output()?;
 
@@ -340,16 +418,26 @@ impl ServiceManager {
         let exec = &cmd.exec;
         let user = &cmd.user;
         let ip = &cmd.ip;
+        let log_dir = &self.opts.log_dir;
         convert!(self.mkdir(user, ip, exec, hist_dir))?;
 
-        let output = convert!(Command::new("ssh")
-            .arg(format!("{user}@{ip}"))
-            .arg(format!(
-                "nohup {ssh_cmd} --srvman {hb_addr} --id {idx} 2> ~/.eztrading/{exec}.err > ~/.eztrading/{exec}.out & echo $!"
-            ))
-            .output())?;
+        let env = match env_payload(&cmd.env) {
+            Ok(e) => e,
+            Err(e) => return Err(failed!(format!("{exec}: {e}"))),
+        };
+        let mut ssh = self.ssh(user, ip);
+        ssh.arg(launch_command(&ssh_cmd, hb_addr, idx, log_dir, exec, !cmd.env.is_empty()))
+            .stdin(if cmd.env.is_empty() { Stdio::null() } else { Stdio::piped() })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = convert!(ssh.spawn())?;
+        if let Some(mut stdin) = child.stdin.take() {
+            // The secrets go over the encrypted ssh channel, not the command line.
+            convert!(stdin.write_all(env.as_bytes()))?;
+        }
+        let output = convert!(child.wait_with_output())?;
 
-        *self.last_beats[idx].lock().unwrap() = Instant::now() + Duration::from_secs(300);
+        *self.last_beats[idx].lock().unwrap() = Instant::now() + self.opts.startup_grace;
 
         if output.status.success() {
             let mut pid = self.pids[idx].lock().unwrap();
@@ -358,8 +446,8 @@ impl ServiceManager {
 
             thread::sleep(Duration::from_millis(100));
 
-            let output = convert!(Command::new("ssh")
-                .arg(format!("{user}@{ip}"))
+            let output = convert!(self
+                .ssh(user, ip)
                 .arg(format!("kill -0 {pid}"))
                 .output())?;
 
@@ -368,17 +456,18 @@ impl ServiceManager {
                     "{}",
                     format!("{user}@{ip}: Process {exec} ({pid}) has started").green()
                 );
-                convert!(Command::new("ssh")
-                    .arg(format!("{user}@{ip}"))
-                    .arg(format!("echo {pid} > ~/.eztrading/{exec}.pid"))
+                convert!(self
+                    .ssh(user, ip)
+                    .arg(format!("echo {pid} > {log_dir}/{exec}.pid"))
                     .output())?;
                 while Instant::now() < *self.last_beats[idx].lock().unwrap() {
                     thread::sleep(Duration::from_millis(300));
                 }
-                let re = com::regex::Regex::new(r"Local Address: (\d+\.\d+\.\d+.\d+:\d+)").unwrap();
-                let output = convert!(Command::new("ssh")
-                    .arg(format!("{user}@{ip}"))
-                    .arg(format!("cat ~/.eztrading/{exec}.out"))
+                // IPv4 (1.2.3.4:5) or IPv6 ([::1]:5)
+                let re = com::regex::Regex::new(r"Local Address: (\S+:\d+)").unwrap();
+                let output = convert!(self
+                    .ssh(user, ip)
+                    .arg(format!("cat {log_dir}/{exec}.out"))
                     .output())?;
                 let out = String::from_utf8(output.stdout).unwrap();
                 if let Some(caps) = re.captures(out.as_str()) {
@@ -400,9 +489,9 @@ impl ServiceManager {
                     "{}",
                     format!("{user}@{ip}: Unable to run {exec} remotely").red()
                 );
-                let output = convert!(Command::new("ssh")
-                    .arg(format!("{user}@{ip}"))
-                    .arg(format!("cat ~/.eztrading/{exec}.err"))
+                let output = convert!(self
+                    .ssh(user, ip)
+                    .arg(format!("cat {log_dir}/{exec}.err"))
                     .output())?;
                 eprint!(
                     "{}",
@@ -415,9 +504,9 @@ impl ServiceManager {
             Ok(())
         } else {
             println!("{}", format!("{user}@{ip}: Failed").red());
-            let output = convert!(Command::new("ssh")
-                .arg(format!("{user}@{ip}"))
-                .arg(format!("cat ~/.eztrading/{exec}.err"))
+            let output = convert!(self
+                .ssh(user, ip)
+                .arg(format!("cat {log_dir}/{exec}.err"))
                 .output())?;
             eprint!(
                 "{}",
@@ -434,6 +523,63 @@ impl ServiceManager {
         self.working.store(false, Release);
         for i in (0..self.pids.len()).rev() {
             self.kill(i);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secrets_go_over_stdin_not_the_command_line() {
+        let env = vec![("EZTRADING_DB_PASSWORD".to_owned(), "p@ss $(rm -rf /) word".to_owned())];
+        let payload = env_payload(&env).unwrap();
+        assert_eq!(payload, "EZTRADING_DB_PASSWORD=p@ss $(rm -rf /) word\n\n");
+        let cmd = launch_command("/opt/ezt/jobsrv --db 10.0.0.2:3306", "10.0.0.1:2023", 3, "~/.eztrading", "jobsrv-1", true);
+        assert!(!cmd.contains("p@ss"));
+        assert!(cmd.starts_with("while IFS= read -r l"));
+        assert!(cmd.contains("< /dev/null"), "the server must not keep ssh's stdin open");
+        assert!(cmd.ends_with("nohup /opt/ezt/jobsrv --db 10.0.0.2:3306 --srvman 10.0.0.1:2023 --id 3 < /dev/null 2> ~/.eztrading/jobsrv-1.err > ~/.eztrading/jobsrv-1.out & echo $!"));
+        let plain = launch_command("/opt/ezt/datasrv", "h:1", 0, "/var/log/ezt", "datasrv", false);
+        assert!(plain.starts_with("nohup /opt/ezt/datasrv"));
+    }
+
+    #[test]
+    fn the_exported_environment_reaches_the_server() {
+        // Run the generated command in a local shell, as ssh would on the server.
+        let env = vec![("EZT_T1".to_owned(), "a b $(echo nope) ;x".to_owned()), ("EZT_T2".to_owned(), "2".to_owned())];
+        let dir = std::env::temp_dir().join(format!("srvman-env-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cmd = launch_command("sh -c 'echo \"$EZT_T1|$EZT_T2\"'", "x:1", 0, dir.to_str().unwrap(), "t", true);
+        let mut child = Command::new("bash").arg("-c").arg(&cmd).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(env_payload(&env).unwrap().as_bytes()).unwrap();
+        child.wait_with_output().unwrap();
+        let mut out = String::new();
+        for _ in 0..50 {
+            out = std::fs::read_to_string(dir.join("t.out")).unwrap_or_default();
+            if !out.is_empty() { break; }
+            thread::sleep(Duration::from_millis(50));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(out.trim(), "a b $(echo nope) ;x|2");
+    }
+
+    #[test]
+    fn env_names_and_values_are_checked() {
+        assert!(env_payload(&[("1BAD".into(), "x".into())]).is_err());
+        assert!(env_payload(&[("BAD-NAME".into(), "x".into())]).is_err());
+        assert!(env_payload(&[("OK".into(), "two\nlines".into())]).is_err());
+        assert_eq!(env_payload(&[]).unwrap(), "\n");
+    }
+
+    #[test]
+    fn log_dirs_are_restricted() {
+        for ok in ["~/.eztrading", "/var/log/ezt", "logs/ezt_1"] {
+            assert!(valid_log_dir(ok), "{ok}");
+        }
+        for bad in ["", "~/x y", "/tmp/$(id)", "a;b", "../up", "/a/../b"] {
+            assert!(!valid_log_dir(bad), "{bad}");
         }
     }
 }

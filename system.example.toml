@@ -24,6 +24,27 @@ interval  = 30
 # The number of seconds to call a server dead (shoud be a multiply of interval)
 timeout = 300
 
+# Everything below in [system] is optional; the values shown are the defaults.
+# Folder on each server machine for the servers' logs and pid files
+# log_dir = "~/.eztrading"
+# Seconds a newly started server gets to send its first heartbeat
+# startup_grace = 300
+# Seconds a server restarted after a timeout gets before it can be restarted again
+# restart_grace = 30
+# The ssh program and extra arguments for it (e.g. a key or BatchMode)
+# ssh = "ssh"
+# ssh_options = ["-o", "BatchMode=yes", "-i", "/home/you/.ssh/eztrading"]
+# TLS certificate and key of the HTTPS API (relative to where srvman starts)
+# tls_cert = "secret/cert.pem"
+# tls_key = "secret/key.pem"
+
+# Environment variables for every server. They are sent over the ssh connection's input, not the
+# command line, so they do not show in `ps` on the servers. "${NAME}" copies srvman's own variable.
+# Servers also take an `env` table of their own, e.g. [servers.datasrv.env].
+[env]
+# EZT_LISTEN_BACKLOG = "128"     # connections that may wait to be accepted (default 128)
+# TWELVEDATA_API_URL = "http://127.0.0.1:8765"   # when testing with tools/fake_twelvedata.py
+
 # The database. EZTrading ships MySQL/MariaDB (the default), PostgreSQL and SQLite; see
 # docs/database.md for every option and for adding another database.
 [database]
@@ -33,7 +54,8 @@ port = 3306
 name = "eztrading"
 user = "root"
 # Keep the password out of this file: each server reads it from the EZTRADING_DB_PASSWORD
-# environment variable (rename it with `password_env`) or from `password_file`.
+# environment variable (rename it with `password_env`) or from `password_file`. If you do write
+# `password` here, srvman hands it to the servers over ssh, not as an argument.
 # password_file = "~/.config/eztrading/db-password"
 # tls = "prefer"            # disable, prefer or require
 # init_schema = false       # create missing tables on start (on by default for SQLite)
@@ -41,7 +63,8 @@ user = "root"
 #
 # Secrets (API keys, account tokens) are kept in the database encrypted with a master key, which
 # never goes in this file or the database. Each server reads it from EZTRADING_MASTER_KEY (rename
-# it with `master_key_env`), or from one of these. `ezt-db master-key new` makes a key.
+# it with `master_key_env`; srvman passes its own on over ssh), or from one of these.
+# `ezt-db master-key new` makes a key.
 # master_key_file = "~/.config/eztrading/master-key"
 # master_key_command = "security find-generic-password -s eztrading -w"   # macOS keychain
 #
@@ -62,7 +85,8 @@ port = 2021
 user = "your-user"
 exec = "/path/to/eztrading/target/debug/datasrv"
 # Your Twelve Data key (https://twelvedata.com). Omit this line to use the
-# TWELVEDATA_API_KEY environment variable instead.
+# TWELVEDATA_API_KEY environment variable of the data server's machine, or write
+# apikey = "${TWELVEDATA_API_KEY}" to pass on srvman's own.
 apikey = "YOUR_TWELVEDATA_API_KEY"
 workspace = "/tmp/eztrading/data"
 # Symbols streamed in real time (the data server subscribes to these; bots can only listen to them)
