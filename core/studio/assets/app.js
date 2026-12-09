@@ -1074,6 +1074,7 @@ function renderSettingsBanner() {
   $('set-file-row').hidden = !d.editable;
   const box = $('set-banner');
   box.textContent = '';
+  if (/^files in /.test(d.storage || '')) box.append(el('div', { className: 'hint', textContent: 'No database is set up, so these settings are kept in files in this workspace. Once a database is set up they are kept there instead.' }));
   if (d.restart_pending.length) box.append(el('div', { className: 'warn-box', textContent: `Restart Studio to apply the changes to: ${d.restart_pending.join(', ')}.` }));
   if (!d.editable) {
     box.append(el('div', { className: 'warn-box', textContent: 'Settings are read-only here because Studio listens beyond this computer. Start it with the environment variable EZT_SETTINGS_TOKEN set to allow changes with that token, or change settings on the server itself.' }));

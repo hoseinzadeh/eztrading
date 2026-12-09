@@ -627,7 +627,7 @@ pub trait SettingsStore: Send + Sync {
     fn describe(&self) -> String;
 }
 
-/// Settings in the workspace's `.studio/` folder: `settings.toml` for values and `secrets.toml`
+/// Settings in the workspace's `.studio/` folder, the fallback when no database is set up: `settings.toml` for values and `secrets.toml`
 /// (owner-only, 0600) for secrets. The folder is owner-only and has a `.gitignore` of `*`.
 pub struct FileStore {
     dir: PathBuf,
@@ -669,7 +669,7 @@ impl SettingsStore for FileStore {
     }
 
     fn describe(&self) -> String {
-        format!("files in {}", self.dir.display())
+        format!("files in {} (no database is set up, so Studio falls back to these)", self.dir.display())
     }
 }
 
