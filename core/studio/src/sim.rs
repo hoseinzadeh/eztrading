@@ -2498,6 +2498,7 @@ mod example_tests {
             (include_str!("../../../examples/threshold.sm"), include_str!("../../../examples/threshold.test.json")),
             (include_str!("../../../examples/momentum.sm"), include_str!("../../../examples/momentum.test.json")),
             (include_str!("../../../examples/bracket.sm"), include_str!("../../../examples/bracket.test.json")),
+            (include_str!("../../../examples/regime_switch.sm"), include_str!("../../../examples/regime_switch.test.json")),
         ] {
             let results = testing::run_tests(&parse(src).unwrap(), &testing::parse_tests(tests).unwrap());
             for r in &results {

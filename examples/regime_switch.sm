@@ -1,0 +1,100 @@
+// Regime switch: ride price cycles, follow strong trends, sit out strong falls.
+//
+// Each bar it measures two things on log prices:
+//   * the short-term slope: a least-squares line through the last `cycle_bars`
+//     closes. Positive means the price is turning up.
+//   * the regime: a t-statistic of the log returns over `regime_bars`
+//     (total log return divided by its noise). Above `trend_t` the market is
+//     trending up, below -`trend_t` it is trending down, in between it is
+//     going sideways or cycling.
+// It holds the symbol in an up-trend, stays in cash in a down-trend, and in
+// between holds only while the short-term slope is positive.
+//
+// Long only, one position per symbol, sized from the cash available. It decides
+// on a bar's close and trades on the next bar, so it never acts on a price it
+// could not have seen.
+//
+// On Studio's synthetic data the edge comes from the "Oscillating" pattern,
+// which is a fixed sine wave plus independent noise: a turn in the slope there
+// reliably means the next half cycle has started. Real prices do not follow a
+// fixed cycle, so do not expect these returns from them. See
+// docs/strategies/regime_switch.md for the backtests across seeds.
+
+use std::*;
+
+// Slope of the least-squares line through ln(close) over the last `n` bars.
+fn log_slope(sym: Symbol, n: int) -> float {
+    let mid = (n - 1) / 2.0;
+    let mean_y = 0.0;
+    for i in 0..n {
+        mean_y = mean_y + ln(Tickers[sym][-i].close);
+    }
+    mean_y = mean_y / n;
+    let num = 0.0;
+    let den = 0.0;
+    for i in 0..n {
+        // Bar -i sits at x = n - 1 - i on a left-to-right axis.
+        let x = (n - 1 - i) - mid;
+        num = num + x * (ln(Tickers[sym][-i].close) - mean_y);
+        den = den + x * x;
+    }
+    return num / den;
+}
+
+// Total log return over `n` bars divided by its standard error.
+fn trend_t_stat(sym: Symbol, n: int) -> float {
+    let total = 0.0;
+    let sq = 0.0;
+    for i in 0..n {
+        let r = ln(Tickers[sym][-i].close / Tickers[sym][-(i + 1)].close);
+        total = total + r;
+        sq = sq + r * r;
+    }
+    let mean = total / n;
+    let var = (sq - n * mean * mean) / (n - 1);
+    if var <= 0 {
+        return 0;
+    }
+    return total / (sqrt(var) * sqrt(n));
+}
+
+fn wants_long(sym: Symbol, cycle_bars: int, regime_bars: int, trend_t: float) -> bool {
+    // Early in the data there is less history than `regime_bars`: test what
+    // there is, and treat fewer than half of `regime_bars` as no trend.
+    let n = min(regime_bars, bar_index());
+    let t = 0.0;
+    if n >= regime_bars / 2 {
+        t = trend_t_stat(sym, n);
+    }
+    if t > trend_t {
+        return true;
+    }
+    if t < -trend_t {
+        return false;
+    }
+    return log_slope(sym, cycle_bars) > 0;
+}
+
+machine RegimeSwitch {
+    param equities: Vec<Symbol> as "Equities";
+    param account: Account = SandBox as "Brokerage Account";
+    param cycle_bars: int = 6 as "Bars in the short-term slope";
+    param regime_bars: int = 60 as "Bars in the trend test";
+    param trend_t: float = 1.0 as "Trend strength (t-statistic)";
+    param invest: float = 1.0 as "Share of cash to invest (0 to 1)";
+
+    init { launch (trade(sym), OUT) for sym in equities; }
+
+    process trade(sym: Symbol) every 1 day {
+        let pos: Position;
+
+        listen Tickers[sym];
+
+        state OUT: goto BUY on wants_long(sym, cycle_bars, regime_bars, trend_t);
+        state BUY: goto IN {
+            pos = account.buy(sym, floor(account.cash() * clamp(invest, 0, 1) / Tickers[sym].close));
+        }
+        state IN: goto SELL on !wants_long(sym, cycle_bars, regime_bars, trend_t);
+        state SELL: goto OUT { pos = account.sell(sym, pos.shares); }
+    }
+}
