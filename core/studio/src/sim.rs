@@ -25,6 +25,14 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::collections::{BTreeMap, HashMap};
 
+pub(crate) mod ai;
+pub(crate) mod indicators;
+pub(crate) mod stdlib;
+#[cfg(test)]
+mod lang_tests;
+
+pub use ai::AiMode;
+
 const MAX_STEPS: u64 = 50_000_000;
 const MAX_LOOP: usize = 10_000;
 const MAX_DEPTH: usize = 32;
@@ -74,6 +82,12 @@ enum Value {
     /// A handle to an order placed through the account (its id).
     Order(String),
     List(Vec<Value>),
+    /// String keys to values (`Map()`, `m["k"] = v`).
+    Map(BTreeMap<String, Value>),
+    /// An indicator of a ticker, `off` bars back (`Tickers[s].sma(20)`).
+    Ind { kind: indicators::IndKind, sym: String, n: usize, off: i64 },
+    /// An AI connection (`""` = the default one).
+    Ai(String),
 }
 
 impl Value {
@@ -90,6 +104,9 @@ impl Value {
             Value::Account => "an account",
             Value::Order(_) => "an order",
             Value::List(_) => "a list",
+            Value::Map(_) => "a map",
+            Value::Ind { .. } => "an indicator",
+            Value::Ai(_) => "an AI connection",
         }
     }
 
@@ -101,6 +118,10 @@ impl Value {
             Value::Dur(d) => ast::show_duration(*d),
             Value::Pos { sym, shares } => format!("{shares} {sym}"),
             Value::Order(id) => format!("order {id}"),
+            Value::List(items) => format!("[{}]", items.iter().map(Value::show).collect::<Vec<_>>().join(", ")),
+            Value::Map(m) => format!("{{{}}}", m.iter().map(|(k, v)| format!("{k}: {}", v.show())).collect::<Vec<_>>().join(", ")),
+            Value::Ai(name) if name.is_empty() => "AI".into(),
+            Value::Ai(name) => format!("AI `{name}`"),
             other => other.kind().to_owned(),
         }
     }
@@ -258,6 +279,16 @@ struct State {
     risk: Risk,
     /// Risk-guard actions of the current step (drained into the step report).
     notes: Vec<String>,
+    /// Indicator values computed so far (EMA, RSI and ATR build on their past).
+    ind: std::cell::RefCell<indicators::Memo>,
+    /// How AI calls are answered in this run (none: every call falls back).
+    ai: Option<Box<dyn ezt_inference::Inference>>,
+    /// Outcome of the latest AI call (`None` = it worked).
+    ai_last_error: Option<String>,
+    /// AI problems already reported, so each is reported once.
+    ai_reported: std::collections::HashSet<String>,
+    ai_calls: u64,
+    ai_fallbacks: u64,
 }
 
 struct Interp<'a> {
@@ -270,6 +301,8 @@ struct Interp<'a> {
 enum Flow {
     Normal,
     Return(Value),
+    Break,
+    Continue,
 }
 
 impl<'a> Interp<'a> {
@@ -293,6 +326,7 @@ impl<'a> Interp<'a> {
             "false" => Ok(Value::Bool(false)),
             "Tickers" => Ok(Value::Tickers),
             "SandBox" | "Broker" => Ok(Value::Account),
+            "AI" => Ok(Value::Ai(String::new())),
             _ => self.err(format!("unknown name `{name}` (not a parameter, variable or standard-library item)")),
         }
     }
@@ -318,6 +352,9 @@ impl<'a> Interp<'a> {
             Some("Symbol") => Value::Str(String::new()),
             Some("duration") => Value::Dur(0.0),
             Some("Account") => Value::Account,
+            Some("AI") => Value::Ai(String::new()),
+            Some(t) if t.starts_with("Map") => Value::Map(BTreeMap::new()),
+            Some("string") | Some("String") | Some("str") => Value::Str(String::new()),
             Some(t) if t.starts_with("Vec") => Value::List(vec![]),
             Some(t) if t.starts_with("int") || t.starts_with("uint") || t == "float" => Value::Num(0.0),
             _ => Value::Unit,
@@ -368,6 +405,7 @@ impl<'a> Interp<'a> {
             Value::Bool(b) => Ok(if *b { 1.0 } else { 0.0 }),
             Value::Pos { shares, .. } => Ok(*shares),
             Value::Tick { sym, off } => self.close_at(sym, *off),
+            Value::Ind { kind, sym, n, off } => self.ind_value(*kind, sym, *n, *off),
             other => self.err(format!("expected a number but found {}", other.kind())),
         }
     }
@@ -377,6 +415,7 @@ impl<'a> Interp<'a> {
             Value::Bool(b) => Ok(*b),
             Value::Num(n) => Ok(*n != 0.0),
             Value::Pos { shares, .. } => Ok(*shares != 0.0),
+            Value::Ind { .. } => Ok(self.num(v)? != 0.0),
             other => self.err(format!("expected a condition but found {}", other.kind())),
         }
     }
@@ -434,10 +473,7 @@ impl<'a> Interp<'a> {
                     let cur = self.eval(target, env)?;
                     v = self.binop(*op, &cur, &v)?;
                 }
-                match &**target {
-                    Expr::Ident(name) => self.assign(env, name, v.clone())?,
-                    other => return self.err(format!("cannot assign to `{}`", ast::show(other))),
-                }
+                self.assign_place(env, target, v.clone())?;
                 v
             }
             Expr::Cond(c, a, b) => {
@@ -487,12 +523,8 @@ impl<'a> Interp<'a> {
 
     fn binop(&self, op: BinOp, a: &Value, b: &Value) -> R<Value> {
         use BinOp::*;
-        if let (Value::Str(x), Value::Str(y)) = (a, b) {
-            return match op {
-                Eq => Ok(Value::Bool(x == y)),
-                Ne => Ok(Value::Bool(x != y)),
-                _ => self.err("strings only support `==` and `!=`"),
-            };
+        if let Some(v) = self.binop_more(op, a, b)? {
+            return Ok(v);
         }
         let (x, y) = (self.num(a)?, self.num(b)?);
         let dur = |v: f64| Value::Dur(v);
@@ -525,7 +557,7 @@ impl<'a> Interp<'a> {
         match obj {
             Value::Pos { shares, .. } if field == "shares" => Ok(Value::Num(*shares)),
             Value::Tick { sym, off } => Ok(Value::Num(self.tick_field(sym, *off, field)?)),
-            other => self.err(format!("{} has no field `{field}`", other.kind())),
+            other => self.field_more(other, field),
         }
     }
 
@@ -543,13 +575,15 @@ impl<'a> Interp<'a> {
                 Ok(Value::Tick { sym, off: off + bars })
             }
             (Value::List(items), v) => {
-                let i = self.num(&v)?;
+                let i = self.num(&v)?.floor();
+                // A negative index counts from the end: `xs[-1]` is the last item.
+                let i = if i < 0.0 { items.len() as f64 + i } else { i };
                 match items.get(i as usize) {
                     Some(x) if i >= 0.0 => Ok(x.clone()),
-                    _ => self.err("list index out of range"),
+                    _ => self.err(format!("list index out of range (the list has {} item(s))", items.len())),
                 }
             }
-            (b, i) => self.err(format!("cannot index {} with {}", b.kind(), i.kind())),
+            (b, i) => self.index_more(b, i),
         }
     }
 
@@ -569,6 +603,11 @@ impl<'a> Interp<'a> {
                 for a in args {
                     vals.push(self.eval(a, env)?);
                 }
+                if stdlib::mutates(&target, method) {
+                    let (result, changed) = self.mutate(target, method, vals)?;
+                    self.assign_place(env, obj, changed)?;
+                    return Ok(result);
+                }
                 self.call_method(target, method, vals)
             }
             other => self.err(format!("`{}` is not callable", ast::show(other))),
@@ -578,10 +617,10 @@ impl<'a> Interp<'a> {
     fn call_function(&mut self, name: &str, args: Vec<Value>) -> R<Value> {
         if let Some(ev) = self.events.get(name).copied() {
             if ev.params.len() != args.len() {
-                return self.err(format!("event `{name}` takes {} argument(s), got {}", ev.params.len(), args.len()));
+                return self.err(format!("`{name}` takes {} argument(s), got {}", ev.params.len(), args.len()));
             }
             if self.st.depth >= MAX_DEPTH {
-                return self.err("events are nested too deeply");
+                return self.err(format!("calls are nested more than {MAX_DEPTH} deep (runaway recursion?)"));
             }
             self.st.depth += 1;
             let saved_line = self.st.line;
@@ -591,7 +630,7 @@ impl<'a> Interp<'a> {
             self.st.line = saved_line;
             return match flow? {
                 Flow::Return(v) => Ok(v),
-                Flow::Normal => Ok(Value::Unit),
+                _ => Ok(Value::Unit),
             };
         }
         match name {
@@ -599,7 +638,7 @@ impl<'a> Interp<'a> {
                 let mut shown = Vec::with_capacity(args.len());
                 for a in args {
                     shown.push(match a {
-                        Value::Tick { .. } => Value::Num(self.num(&a)?),
+                        Value::Tick { .. } | Value::Ind { .. } => Value::Num(self.num(&a)?),
                         other => other,
                     });
                 }
@@ -608,7 +647,7 @@ impl<'a> Interp<'a> {
                 Ok(Value::Unit)
             }
             "sleep" => Ok(Value::Unit),
-            _ => self.err(format!("unknown function `{name}` (not an event of this strategy or a standard-library function)")),
+            _ => self.builtin(name, args),
         }
     }
 
@@ -616,21 +655,7 @@ impl<'a> Interp<'a> {
         let Some(Value::Str(fmt)) = args.first() else {
             return args.iter().map(Value::show).collect::<Vec<_>>().join(" ");
         };
-        let mut rest = args[1..].iter();
-        let mut out = String::new();
-        let mut chars = fmt.chars().peekable();
-        while let Some(c) = chars.next() {
-            if c == '%' {
-                match chars.next() {
-                    Some('%') => out.push('%'),
-                    Some(_) => out.push_str(&rest.next().map(Value::show).unwrap_or_default()),
-                    None => out.push('%'),
-                }
-            } else {
-                out.push(c);
-            }
-        }
-        out.replace("\\n", "").trim_end().to_owned()
+        stdlib::format_values(fmt, &args[1..]).replace("\\n", "").trim_end().to_owned()
     }
 
     fn call_method(&mut self, target: Value, method: &str, args: Vec<Value>) -> R<Value> {
@@ -764,7 +789,7 @@ impl<'a> Interp<'a> {
                 })
             }
             (Value::Tick { .. }, "history") => self.err("not simulated: `history()` (its exact semantics are defined by the C++ runtime)"),
-            (t, m) => self.err(format!("{} has no method `{m}`", t.kind())),
+            _ => self.method_more(target, method, args),
         }
     }
 
@@ -1330,8 +1355,9 @@ impl<'a> Interp<'a> {
                 StmtKind::If(c, then, other) => {
                     let cv = self.eval(c, env)?;
                     let branch = if self.truthy(&cv)? { then } else { other };
-                    if let Flow::Return(v) = self.exec_block(branch, env)? {
-                        return Ok(Flow::Return(v));
+                    match self.exec_block(branch, env)? {
+                        Flow::Normal => {}
+                        other => return Ok(other),
                     }
                 }
                 StmtKind::While(c, body) => {
@@ -1344,18 +1370,22 @@ impl<'a> Interp<'a> {
                         if !self.truthy(&cv)? {
                             break;
                         }
-                        if let Flow::Return(v) = self.exec_block(body, env)? {
-                            return Ok(Flow::Return(v));
+                        match self.exec_block(body, env)? {
+                            Flow::Return(v) => return Ok(Flow::Return(v)),
+                            Flow::Break => break,
+                            Flow::Normal | Flow::Continue => {}
                         }
                     }
                 }
                 StmtKind::Loop(body) => {
                     for n in 0.. {
                         if n >= MAX_LOOP {
-                            return self.err(format!("`loop` ran for more than {MAX_LOOP} iterations (there is no `break`)"));
+                            return self.err(format!("`loop` ran for more than {MAX_LOOP} iterations (is a `break` missing?)"));
                         }
-                        if let Flow::Return(v) = self.exec_block(body, env)? {
-                            return Ok(Flow::Return(v));
+                        match self.exec_block(body, env)? {
+                            Flow::Return(v) => return Ok(Flow::Return(v)),
+                            Flow::Break => break,
+                            Flow::Normal | Flow::Continue => {}
                         }
                     }
                 }
@@ -1371,8 +1401,10 @@ impl<'a> Interp<'a> {
                         env.scopes.push(HashMap::from([(var.clone(), item)]));
                         let flow = self.exec_stmts(body, env);
                         env.scopes.pop();
-                        if let Flow::Return(v) = flow? {
-                            return Ok(Flow::Return(v));
+                        match flow? {
+                            Flow::Return(v) => return Ok(Flow::Return(v)),
+                            Flow::Break => break,
+                            Flow::Normal | Flow::Continue => {}
                         }
                     }
                 }
@@ -1383,6 +1415,8 @@ impl<'a> Interp<'a> {
                     };
                     return Ok(Flow::Return(v));
                 }
+                StmtKind::Break => return Ok(Flow::Break),
+                StmtKind::Continue => return Ok(Flow::Continue),
                 StmtKind::Listen => {}
                 StmtKind::Unsupported(what) => return self.err(format!("not simulated: {what}")),
             }
@@ -1439,8 +1473,15 @@ impl<'a> Interp<'a> {
                     (None, t) if t.starts_with("Vec") => Value::List(symbols.clone()),
                     (None, "Symbol") => symbols.first().cloned().unwrap_or(Value::Unit),
                     (None, "Account") => Value::Account,
+                    (None, "AI") => Value::Ai(String::new()),
                     (None, _) => return self.err(format!("parameter `{}` has no default; give it a value", p.name)),
                 }
+            };
+            // An `AI` parameter names a connection (empty: the default one).
+            let v = match (p.ty.as_str(), v) {
+                ("AI", Value::Str(name)) => Value::Ai(name.trim().to_owned()),
+                ("AI", Value::Unit) => Value::Ai(String::new()),
+                (_, v) => v,
             };
             self.st.mvars.insert(p.name.clone(), v.clone());
             env.scopes[0].insert(p.name.clone(), v);
@@ -1663,6 +1704,20 @@ impl Engine {
 
     /// Like `new`, but orders go to `broker` (a simulated account, or a real brokerage).
     pub fn with_broker(strategy: Arc<Strategy>, symbols: &[String], bar_secs: f64, cfg: &Config, broker: Box<dyn Broker>) -> Result<Engine, SimError> {
+        Self::with_broker_and_ai(strategy, symbols, bar_secs, cfg, broker, None)
+    }
+
+    /// Like `with_broker`, and AI calls are answered by `ai` (without it, every
+    /// AI call uses its fallback). It is in place before the strategy is set
+    /// up, so calls made while starting are answered (and recorded) too.
+    pub fn with_broker_and_ai(
+        strategy: Arc<Strategy>,
+        symbols: &[String],
+        bar_secs: f64,
+        cfg: &Config,
+        broker: Box<dyn Broker>,
+        ai: Option<Box<dyn ezt_inference::Inference>>,
+    ) -> Result<Engine, SimError> {
         if symbols.is_empty() || symbols.len() > market::MAX_SYMBOLS {
             return Err(plain(format!("between 1 and {} symbols are required", market::MAX_SYMBOLS)));
         }
@@ -1689,10 +1744,10 @@ impl Engine {
         let market = Market { bar_secs, series: symbols.iter().map(|s| (s.clone(), vec![])).collect() };
         let (st, instances) = {
             let machine = &strategy.machines[machine_idx];
-            let events: HashMap<&str, &EventDef> = strategy.events.iter().chain(&machine.events).map(|e| (e.name.as_str(), e)).collect();
+            let events: HashMap<&str, &EventDef> = strategy.events.iter().chain(&machine.events).chain(&strategy.functions).chain(&machine.functions).map(|e| (e.name.as_str(), e)).collect();
             let simulated = broker.environment() == bk::Environment::Simulated;
             let prefix = cfg.client_prefix.clone().unwrap_or_else(|| "sim".into());
-            let st = State { fee: if simulated { cfg.fee_bps / 10_000.0 } else { 0.0 }, risk: cfg.risk.clone(), opts: cfg.options.clone(), broker: Some(broker), prefix, ..Default::default() };
+            let st = State { fee: if simulated { cfg.fee_bps / 10_000.0 } else { 0.0 }, risk: cfg.risk.clone(), opts: cfg.options.clone(), broker: Some(broker), prefix, ai, ..Default::default() };
             let mut it = Interp { machine, market: &market, events, st };
             it.init_machine(&cfg.params).map_err(|f| fail_to_err(f, 0))?;
             let instances = it.launch_all().map_err(|f| fail_to_err(f, 0))?;
@@ -1742,6 +1797,16 @@ impl Engine {
         &self.st.logs
     }
 
+    /// Replaces how AI calls are answered from now on.
+    pub fn set_inference(&mut self, ai: Option<Box<dyn ezt_inference::Inference>>) {
+        self.st.ai = ai;
+    }
+
+    /// AI calls made so far, and how many of them used their fallback.
+    pub fn ai_counts(&self) -> (u64, u64) {
+        (self.st.ai_calls, self.st.ai_fallbacks)
+    }
+
     pub fn warnings(&self) -> &[String] {
         &self.st.warnings
     }
@@ -1761,7 +1826,7 @@ impl Engine {
         let idx = self.market.len() - 1;
         let strategy = self.strategy.clone();
         let machine = &strategy.machines[self.machine_idx];
-        let events: HashMap<&str, &EventDef> = strategy.events.iter().chain(&machine.events).map(|e| (e.name.as_str(), e)).collect();
+        let events: HashMap<&str, &EventDef> = strategy.events.iter().chain(&machine.events).chain(&strategy.functions).chain(&machine.functions).map(|e| (e.name.as_str(), e)).collect();
         let mut st = std::mem::take(&mut self.st);
         st.bar = idx;
         st.steps = 0; // the runaway-loop guard applies per bar, not over the lifetime of a deployment
@@ -2071,8 +2136,14 @@ impl Engine {
 
 /// Runs the strategy over the market and returns the full backtest record.
 pub fn backtest(strat: &Strategy, market: &Market, cfg: &Config) -> Result<Backtest, SimError> {
+    backtest_with_ai(strat, market, cfg, None)
+}
+
+/// A backtest whose AI calls are answered by `ai` (see `AiMode`).
+pub fn backtest_with_ai(strat: &Strategy, market: &Market, cfg: &Config, ai: Option<Box<dyn ezt_inference::Inference>>) -> Result<Backtest, SimError> {
     market.validate().map_err(plain)?;
-    let mut engine = Engine::new(Arc::new(strat.clone()), &market.symbols(), market.bar_secs, cfg)?;
+    let broker = bk::PaperBroker::new(cfg.initial_cash, cfg.fee_bps).with_options(cfg.options.clone());
+    let mut engine = Engine::with_broker_and_ai(Arc::new(strat.clone()), &market.symbols(), market.bar_secs, cfg, Box::new(broker), ai)?;
     for i in 0..market.len() {
         let bars: BTreeMap<String, Bar> = market.series.iter().map(|(s, v)| (s.clone(), v[i].clone())).collect();
         engine.step(&bars)?;

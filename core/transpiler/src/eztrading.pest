@@ -23,7 +23,7 @@ keywords = ${ ("if" | "else" | "for" | "in" | "machine" | "static" | "process" |
               "param" | "init" | "signal" | "let" | "state" | "goto" | "on" |
               "event" | "return" | "ref" | "top" | "fn" | "const" | "launch" |
               "emit" | "attach"  | "listen"| "every" | "class" | "pub" | "use" |
-              "mut" | primary_types) ~ !char }
+              "mut" | "break" | "continue" | primary_types) ~ !char }
 primary_types = { "int8" | "int16" | "int32" | "int64" |
                  "uint8" |"uint16" |"uint32" |"uint64" |
                  "int"   | "float" | "bool" }
@@ -177,9 +177,12 @@ statement = { (common_statements) ~ ";" }
 event_statement = { (common_statements | mutable | listen | record) ~ ";" }
 statement_block = { if_clouse | loop_block }
 common_statements = _{ import | cnst | statc | var | static_signal |
-                       inline_loop | ret | emit | expr }
+                       inline_loop | ret | emit | brk | cont | expr }
 launch = { "launch" ~ "(" ~ ident ~ pack? ~ "," ~ ident ~ ")" ~ for_stmt? ~ ";" }
 ret = { "return" ~ expr }
+// Leave the innermost loop, or go on with its next iteration.
+brk = { "break" ~ !char }
+cont = { "continue" ~ !char }
 emit = { "emit" ~ expr }
 listen = { "listen" ~ (expr ~ ",")* ~ expr }
 record = { "record" ~ expr ~ "in" ~ expr }
@@ -237,7 +240,7 @@ year = @{ "year" ~ "s"? | "yr" }
 
 // Process body
 proc_statement = { (import | cnst | statc | var | static_signal | signal |
-                    inline_loop | mutable | emit | listen | record | expr) ~ ";" }
+                    inline_loop | mutable | emit | listen | record | brk | cont | expr) ~ ";" }
 proc_statement_block = { if_clouse | loop_block | state }
 state = { "state" ~ ident ~ (":" ~ (goto ~ ",")* ~ goto)? ~ (state_block | ";") }
 goto = { "goto" ~ ident ~ ("on" ~ expr)? }

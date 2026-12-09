@@ -24,6 +24,7 @@ actix-web = { workspace = true }
 tokio = { workspace = true }
 ezt_agent = { package = "agent", path = "../agent" }
 ezt_broker = { package = "broker", path = "../broker" }
+ezt_inference = { package = "inference", path = "../inference" }
 com = { path = "../../servers/com" }
 
 [dev-dependencies]

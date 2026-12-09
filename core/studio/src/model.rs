@@ -103,6 +103,8 @@ pub struct Machine {
     pub processes: Vec<Process>,
     pub launches: Vec<Launch>,
     pub events: Vec<EventDef>,
+    /// Functions (`fn`) of this machine.
+    pub functions: Vec<EventDef>,
     pub line: usize,
 }
 
@@ -111,6 +113,8 @@ pub struct Strategy {
     pub machines: Vec<Machine>,
     /// Top-level `event`s, shared by every machine.
     pub events: Vec<EventDef>,
+    /// Top-level functions (`fn`), shared by every machine.
+    pub functions: Vec<EventDef>,
     pub globals: Vec<Stmt>,
     /// Constructs that were parsed but are ignored by the model.
     pub notes: Vec<Diagnostic>,
@@ -211,11 +215,12 @@ fn top_level(item: Pair<Rule>, out: &mut Strategy) {
         Rule::machine => out.machines.push(machine(item, &mut out.notes)),
         Rule::event => out.events.push(event(item)),
         Rule::import | Rule::EOI => {}
-        Rule::func | Rule::module | Rule::cpp => out.notes.push(Diagnostic::new(
+        Rule::func => out.functions.push(function(item)),
+        Rule::module | Rule::cpp => out.notes.push(Diagnostic::new(
             line_of(&item),
             col_of(&item),
             Severity::Info,
-            "functions, classes and top-level C++ are not modelled by Studio",
+            "classes and top-level C++ are not modelled by Studio",
         )),
         _ => out.globals.extend(ast::statement(item)),
     }
@@ -235,6 +240,22 @@ fn event(p: Pair<Rule>) -> EventDef {
         }
     }
     EventDef { name, params, body, line }
+}
+
+/// A function (`fn name(a: T, ...) -> T { ... }`). Studio runs it like an
+/// event: arguments by value, `return` gives the result.
+fn function(p: Pair<Rule>) -> EventDef {
+    let line = line_of(&p);
+    let mut f = EventDef { name: String::new(), params: vec![], body: vec![], line };
+    for part in p.into_inner() {
+        match part.as_rule() {
+            Rule::ident if f.name.is_empty() => f.name = part.as_str().trim().to_owned(),
+            Rule::args => f.params = args(part).into_iter().map(|(n, _)| n).collect(),
+            Rule::block => f.body = ast::block(part),
+            _ => {}
+        }
+    }
+    f
 }
 
 fn args(p: Pair<Rule>) -> Vec<(String, String)> {
@@ -257,7 +278,7 @@ fn args(p: Pair<Rule>) -> Vec<(String, String)> {
 
 fn machine(p: Pair<Rule>, notes: &mut Vec<Diagnostic>) -> Machine {
     let line = line_of(&p);
-    let mut m = Machine { name: String::new(), params: vec![], vars: vec![], processes: vec![], launches: vec![], events: vec![], line };
+    let mut m = Machine { name: String::new(), params: vec![], vars: vec![], processes: vec![], launches: vec![], events: vec![], functions: vec![], line };
     for part in p.into_inner() {
         match part.as_rule() {
             Rule::ident => m.name = part.as_str().trim().to_owned(),
@@ -268,7 +289,7 @@ fn machine(p: Pair<Rule>, notes: &mut Vec<Diagnostic>) -> Machine {
                         Rule::process => m.processes.push(process(member)),
                         Rule::launcher => launcher(member, &mut m.launches, notes),
                         Rule::event => m.events.push(event(member)),
-                        Rule::func => notes.push(Diagnostic::new(line_of(&member), col_of(&member), Severity::Info, "`fn` is not modelled by Studio")),
+                        Rule::func => m.functions.push(function(member)),
                         _ => m.vars.extend(ast::statement(member)),
                     }
                 }

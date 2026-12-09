@@ -1,0 +1,19 @@
+[package]
+name = "inference"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "Generic connections to inference providers (any HTTP AI API, described by a JSON mapping) with timeouts, rate and cost limits, and record/replay for strategies"
+
+[lib]
+name = "ezt_inference"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+reqwest = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
