@@ -1,7 +1,9 @@
 # Database
 
-EZTrading keeps its users, plugins, subscriptions and running bots in a database. Nothing about the
-database is fixed in the code: the backend, the connection, the table names and even the SQL come
+EZTrading keeps its users, plugins, subscriptions, running bots and all of its configuration (data
+providers, brokers, servers, Studio's settings) in a database, with API keys and other secrets
+encrypted. The only thing outside the database is how to reach it. Nothing about the database is
+fixed in the code: the backend, the connection, the table names and even the SQL come
 from configuration, and a new backend plugs in without touching the servers.
 
 Three backends ship with EZTrading, each behind a Cargo feature (all on by default):
@@ -113,6 +115,137 @@ Names must be plain identifiers (letters, digits and `_`).
 
 The `schema` statements in each backend's statement file are what `init_schema` runs; they only
 create tables that don't exist yet.
+
+## Migrations
+
+Changes to the tables come as numbered migrations, kept in each backend's statement file
+(`[[migrations]]`, with an `id`, a `name` and the `up` statements). Each server applies the ones not
+yet applied when it starts, and records them in the `schema_migrations` table, so an existing database
+is brought up to date without a dump and reload. Turn that off with `migrate = false` (for example
+where only a database administrator may change tables) and run `ezt-db migrate` instead. Two servers
+starting at once is safe: a migration runs in a transaction, and the second one sees it applied.
+
+## Configuration in the database
+
+Every connection the platform uses (a market data provider, a broker account, a server, Studio's
+settings) is a configuration record: a `kind` (such as `data` or `broker`), a `name` (such as
+`twelvedata`), a JSON `body`, a `version` that goes up by one on each change, and when it was made and
+last changed. Nothing about providers or brokers is built in: each adapter reads its records, and
+users set them up in Studio's Settings or from a JSON file.
+
+A record never holds a secret. Where it needs one, it holds a reference, `{"$secret": "name"}`, and
+the secret is stored apart, encrypted:
+
+```json
+{ "type": "rest",
+  "values": { "url": "https://api.twelvedata.com", "api_key": { "$secret": "data/twelvedata/api_key" } } }
+```
+
+### Secrets and the master key
+
+- Secrets are encrypted with AES-256-GCM, with a new random nonce on every write and the secret's
+  name bound in, so a stored value can't be copied to another name. A copy of the database alone
+  gives nothing away.
+- The master key is 32 random bytes, written as base64 (or 64 hex digits). Make one with
+  `ezt-db master-key new`. It never goes in the database or the repository. Each server reads it, in
+  this order, from the environment variable `EZTRADING_MASTER_KEY` (rename it with `master_key_env`),
+  from the file `master_key_file`, or from the output of `master_key_command`, which is how to use a
+  keychain:
+  - macOS: `security add-generic-password -s eztrading -a eztrading -w "$(ezt-db master-key new)"`, then
+    `master_key_command = "security find-generic-password -s eztrading -w"`
+  - Linux: `secret-tool store --label=eztrading service eztrading`, then
+    `master_key_command = "secret-tool lookup service eztrading"`
+- Every server that uses secrets needs the same key. srvman passes `master_key_file`,
+  `master_key_command` and `master_key_env` on to the servers it starts (they are part of the
+  database URL, which holds no secret), so put the key file or keychain entry on each machine, or set
+  `EZTRADING_MASTER_KEY` in each machine's environment. As with the password, SSH's non-interactive
+  shells often skip rc files, so a key file is the surer choice on a cluster.
+- With no key set, nothing can read or save a secret: those calls fail with a message that says how
+  to set one. Records without secrets still work.
+- Each stored secret keeps the id of the key that sealed it (a hash, not the key). To change keys, set
+  the new key in `EZTRADING_MASTER_KEY`, the old one in `EZTRADING_MASTER_KEY_PREVIOUS`
+  (comma-separated if several), and run `ezt-db secret rotate`.
+- Listing and exporting never show secret values, only names.
+
+### Importing and exporting
+
+A configuration file is JSON:
+
+```json
+{
+  "format": "eztrading-config",
+  "version": 1,
+  "configs": [
+    { "kind": "data", "name": "twelvedata",
+      "body": { "type": "rest", "values": { "url": "https://api.twelvedata.com",
+                                            "api_key": { "$secret": "data/twelvedata/api_key" } } } }
+  ],
+  "secrets": {
+    "data/twelvedata/api_key": { "env": "TWELVEDATA_API_KEY" }
+  }
+}
+```
+
+A secret's value can be given as text, as `{"env": "NAME"}` (read from that environment variable when
+importing) or as `{"file": "path"}`. Prefer the last two, so the file itself holds no secrets. A list
+of records, or a single record, is accepted too. An import runs in one transaction: all of it is saved
+or none of it.
+
+`ezt-db export` writes the same format, with the secrets listed by name only
+(`{"name": ..., "stored": true}`), so an export can be checked into a repository or shared, and
+imported elsewhere once those secrets are set there.
+
+### `ezt-db`
+
+`ezt-db` (in `servers/dbtool`) works on the database the servers use. It takes `--db-url` (or
+`EZTRADING_DB_URL`), or `--config system.toml` to read its `[database]` table.
+
+| Command | Does |
+|---|---|
+| `ezt-db test` | Connects and runs the `ping` statement. |
+| `ezt-db migrate` | Applies the migrations not yet applied. |
+| `ezt-db import FILE [--keep] [--dry-run]` | Loads records and secrets. `--keep` leaves existing records alone; `--dry-run` only says what would change. |
+| `ezt-db export [--kind KIND] [-o FILE]` | Writes records as JSON, secrets by name only. |
+| `ezt-db list [KIND]`, `get KIND NAME [--resolve]`, `put KIND NAME FILE`, `delete KIND NAME` | Work on single records. `--resolve` fills in secrets. |
+| `ezt-db kinds` | Lists the kinds of record the servers have registered. |
+| `ezt-db secret set NAME` | Saves a secret, reading the value from standard input so it stays out of shell history. |
+| `ezt-db secret list`, `secret delete NAME`, `secret rotate` | Names and key ids only; rotation as above. |
+| `ezt-db master-key new`, `master-key id` | Makes a key; prints the id of the key that is set. |
+
+### In code
+
+```rust
+use com::db::{self, Configs, Vault};
+
+let mut store = db::open(&cfg)?;                       // runs migrations unless `migrate = false`
+let mut configs = Configs::with_vault(store.as_mut(), Vault::for_config(&cfg)?);
+let body = configs.resolved("data", "twelvedata")?;    // the record with its secrets filled in
+configs.put("data", "polygon", &serde_json::json!({ "type": "rest", "values": {} }), None)?;
+```
+
+- `Store` has `config_get`, `config_list`, `config_put` (with `expected_version`: `Some(n)` only
+  writes over version `n`, `Some(0)` only creates, and a mismatch fails with `ErrorCode::Conflict`),
+  `config_delete`, and `secret_put` / `secret_get` / `secret_list` / `secret_delete` for sealed values.
+- `Configs` adds name checks, per-kind validation, secrets through the vault, `resolve`, `import` and
+  `export`. `Configs::new(store)` without a vault works on records only.
+- An adapter can register its kind with `com::db::configs::register_kind(KindSpec { kind, label,
+  help, validate })`, so bad records are refused when they are saved, not when they are used.
+- `Vault::for_config(&cfg)` fails with the no-key message when no master key is set.
+
+### Studio's settings
+
+`com::db::DbSettingsStore` keeps Studio's Settings in the database, so every Studio and every server
+shares them. `load()` returns and `save()` takes Settings' two documents, the settings without secret
+values and the secrets, and `describe()` says where they are kept, for the Settings page.
+
+- A single section's values are a record of kind `settings` named after the section.
+- A connection is a record whose kind is its section and whose name is the connection's, with body
+  `{"type", "values", "position"}`. So a broker account added in Settings and one imported from a file
+  are the same record, and records imported from a file show up in Settings.
+- Each secret is stored encrypted as `settings/<bucket>/<key>`, and the record refers to it under the
+  same key, so `Configs::resolved` gives an adapter the value.
+- `save` replaces everything in one transaction, and removes records and secrets that Settings no
+  longer has. It leaves alone records that aren't settings or connections.
 
 ## Statement files
 

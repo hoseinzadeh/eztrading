@@ -103,6 +103,10 @@ pub fn common_fields() -> Vec<Field> {
         Field::new("tables", "Table names", Map, "Rename EZTrading's tables (users, permissions, plugins, subscriptions, bots), e.g. to share a database"),
         Field::new("statements", "Statement file", Path, "A file that replaces some or all of EZTrading's SQL for this database"),
         Field::new("init_schema", "Create tables on connect", Bool, "Create EZTrading's tables if they don't exist"),
+        Field::new("migrate", "Apply schema changes on connect", Bool, "Off where the database user can't change tables; then run `ezt-db migrate` as one who can").default(json!(true)),
+        Field::new("master_key_env", "Master key variable", Text, "The environment variable that holds the key that encrypts stored secrets").default(json!("EZTRADING_MASTER_KEY")),
+        Field::new("master_key_file", "Master key file", Path, "Or a file holding the key, readable only by you"),
+        Field::new("master_key_command", "Master key command", Text, "Or a command that prints the key, e.g. from the system keychain"),
         Field::new("driver", "Driver", Text, "For a database that speaks another's protocol, e.g. CockroachDB with the postgres driver"),
         Field::new("options", "Driver options", Map, "Passed to the driver as they are"),
     ]
@@ -186,6 +190,11 @@ pub fn open(cfg: &DbConfig) -> DbResult<Box<dyn Store>> {
     let mut store = open(&cfg)?;
     if cfg.init_schema() {
         store.init_schema()?;
+    }
+    if cfg.migrate() {
+        for m in store.migrate()? {
+            eprintln!("Database: applied migration {m}");
+        }
     }
     Ok(store)
 }

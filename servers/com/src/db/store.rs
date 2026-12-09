@@ -1,6 +1,6 @@
 //! The storage interface every database backend implements.
 
-use chrono::NaiveDate;
+use chrono::{NaiveDate, NaiveDateTime};
 use serde::{Deserialize, Serialize};
 
 use super::{Plugin, User};
@@ -51,6 +51,48 @@ pub struct StoredBot {
     pub server_id: Option<i64>,
 }
 
+/// A stored configuration record: one data provider, brokerage account, AI provider, server and
+/// so on. `kind` says what it configures (`data_provider`, `broker`, ...), `name` tells records of
+/// a kind apart, and `body` is the configuration itself as JSON. `version` starts at 1 and goes up
+/// by one with every change, so a writer can refuse to overwrite a change it hasn't seen.
+///
+/// A body never holds a secret value: it refers to one by name as `{"$secret": "name"}` (see
+/// [`super::configs`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ConfigRecord {
+    pub kind: String,
+    pub name: String,
+    pub version: i64,
+    pub body: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<NaiveDateTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<NaiveDateTime>,
+}
+
+/// A secret as stored: encrypted, with the id of the key that encrypted it (see [`super::vault`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SealedSecret {
+    pub name: String,
+    /// Which master key sealed it (a short hash of the key, never the key).
+    pub key_id: String,
+    pub nonce: Vec<u8>,
+    pub ciphertext: Vec<u8>,
+    pub version: i64,
+    pub created_at: Option<NaiveDateTime>,
+    pub updated_at: Option<NaiveDateTime>,
+}
+
+/// What can be listed about a secret without decrypting it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SecretInfo {
+    pub name: String,
+    pub key_id: String,
+    pub version: i64,
+    pub created_at: Option<NaiveDateTime>,
+    pub updated_at: Option<NaiveDateTime>,
+}
+
 /// Everything EZTrading keeps in a database.
 ///
 /// The servers only talk to the database through this trait, so any database can back the
@@ -68,6 +110,8 @@ pub trait Store: Send {
     fn ping(&mut self) -> DbResult<()>;
     /// Create the tables if they don't exist.
     fn init_schema(&mut self) -> DbResult<()>;
+    /// Apply the schema changes this database doesn't have yet and return their names.
+    fn migrate(&mut self) -> DbResult<Vec<String>>;
 
     fn begin(&mut self) -> DbResult<()>;
     fn commit(&mut self) -> DbResult<()>;
@@ -107,6 +151,24 @@ pub trait Store: Send {
     fn server_bots(&mut self, plugin: PluginId, server: Option<i64>) -> DbResult<Vec<StoredBot>>;
     /// Every stored bot with its plugin's name, by id.
     fn bots(&mut self) -> DbResult<Vec<StoredBot>>;
+
+    // Configuration records. Use [`super::configs::Configs`], which checks names and bodies.
+    fn config_get(&mut self, kind: &str, name: &str) -> DbResult<Option<ConfigRecord>>;
+    /// The records of one kind, or of every kind, ordered by kind and name.
+    fn config_list(&mut self, kind: Option<&str>) -> DbResult<Vec<ConfigRecord>>;
+    /// Create or replace a record and return it as stored. With `expected_version`, the write only
+    /// happens if the stored version is that one (0: only if there is no record yet); otherwise it
+    /// fails with [`crate::status::ErrorCode::Conflict`].
+    fn config_put(&mut self, kind: &str, name: &str, body: &serde_json::Value, expected_version: Option<i64>) -> DbResult<ConfigRecord>;
+    /// Remove a record; `false` if there was none.
+    fn config_delete(&mut self, kind: &str, name: &str) -> DbResult<bool>;
+
+    // Secrets, stored encrypted. Use [`super::vault::Vault`], which seals and opens them.
+    /// Create or replace a sealed secret and return its new version.
+    fn secret_put(&mut self, secret: &SealedSecret) -> DbResult<i64>;
+    fn secret_get(&mut self, name: &str) -> DbResult<Option<SealedSecret>>;
+    fn secret_list(&mut self) -> DbResult<Vec<SecretInfo>>;
+    fn secret_delete(&mut self, name: &str) -> DbResult<bool>;
 }
 
 impl std::fmt::Debug for dyn Store {

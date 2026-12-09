@@ -96,3 +96,63 @@ for_plugin_server = """SELECT id, user_id, plugin_id, machine, server_id FROM {b
                        WHERE plugin_id = :plugin_id AND server_id IS :server_id"""
 all = """SELECT b.id, b.user_id, b.plugin_id, p.name AS plugin_name, b.machine, b.server_id
          FROM {bots} b INNER JOIN {plugins} p ON p.id = b.plugin_id ORDER BY b.id"""
+
+[schema_migrations]
+create = """CREATE TABLE IF NOT EXISTS {schema_migrations} (
+  id         INTEGER NOT NULL PRIMARY KEY,
+  name       TEXT    NOT NULL,
+  applied_at TEXT    NOT NULL
+)"""
+applied = "SELECT id FROM {schema_migrations} ORDER BY id"
+record = "INSERT INTO {schema_migrations} (id, name, applied_at) VALUES (:id, :name, :applied_at)"
+
+[configs]
+get = """SELECT kind, name, version, body, created_at, updated_at FROM {configs}
+         WHERE kind = :kind AND name = :name"""
+list = "SELECT kind, name, version, body, created_at, updated_at FROM {configs} ORDER BY kind, name"
+by_kind = """SELECT kind, name, version, body, created_at, updated_at FROM {configs}
+             WHERE kind = :kind ORDER BY name"""
+insert = """INSERT INTO {configs} (kind, name, version, body, created_at, updated_at)
+            VALUES (:kind, :name, 1, :body, :now, :now)"""
+update = """UPDATE {configs} SET body = :body, version = version + 1, updated_at = :now
+            WHERE kind = :kind AND name = :name AND version = :version"""
+delete = "DELETE FROM {configs} WHERE kind = :kind AND name = :name"
+
+[secrets]
+get = """SELECT name, key_id, nonce, ciphertext, version, created_at, updated_at FROM {secrets}
+         WHERE name = :name"""
+list = "SELECT name, key_id, version, created_at, updated_at FROM {secrets} ORDER BY name"
+insert = """INSERT INTO {secrets} (name, key_id, nonce, ciphertext, version, created_at, updated_at)
+            VALUES (:name, :key_id, :nonce, :ciphertext, 1, :now, :now)"""
+update = """UPDATE {secrets} SET key_id = :key_id, nonce = :nonce, ciphertext = :ciphertext,
+                   version = version + 1, updated_at = :now
+            WHERE name = :name"""
+version = "SELECT version FROM {secrets} WHERE name = :name"
+delete = "DELETE FROM {secrets} WHERE name = :name"
+
+# Schema changes, applied in order by `migrate`; see mysql.toml.
+[[migrations]]
+id = 1
+name = "configuration records and secrets"
+up = [
+"""CREATE TABLE IF NOT EXISTS {configs} (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind       TEXT    NOT NULL,
+  name       TEXT    NOT NULL,
+  version    INTEGER NOT NULL DEFAULT 1,
+  body       TEXT    NOT NULL,
+  created_at TEXT    NOT NULL,
+  updated_at TEXT    NOT NULL,
+  UNIQUE (kind, name)
+)""",
+"""CREATE TABLE IF NOT EXISTS {secrets} (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  name       TEXT    NOT NULL UNIQUE,
+  key_id     TEXT    NOT NULL,
+  nonce      BLOB    NOT NULL,
+  ciphertext BLOB    NOT NULL,
+  version    INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT    NOT NULL,
+  updated_at TEXT    NOT NULL
+)""",
+]

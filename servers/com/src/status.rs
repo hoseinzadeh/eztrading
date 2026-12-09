@@ -10,7 +10,9 @@ pub enum ErrorCode {
     Socket,
     Network,
     Data,
-    Database
+    Database,
+    /// A write lost to a change it hadn't seen (e.g. a stale config version).
+    Conflict,
 }
 
 #[derive(Clone, Serialize, Deserialize, Eq, PartialEq)]
@@ -24,6 +26,10 @@ pub struct Error {
 impl Error {
     pub fn what(&self) -> &str {
         self.msg.as_str()
+    }
+
+    pub fn kind(&self) -> ErrorCode {
+        self.kind
     }
 }
 
@@ -73,6 +79,14 @@ impl Debug for Status {
 impl Status {
     pub fn successful() -> Self {
         Self::Successful
+    }
+
+    /// The error's kind, for a failed status.
+    pub fn code(&self) -> Option<ErrorCode> {
+        match self {
+            Status::Failed(e) => Some(e.kind),
+            _ => None,
+        }
     }
 
     pub fn convert<T, E: ToString>(

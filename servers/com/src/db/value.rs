@@ -252,6 +252,25 @@ impl Row {
     pub fn date(&self, col: &str) -> Result<NaiveDate, Status> {
         self.opt_date(col)?.ok_or_else(|| bad(col, "a date", &Value::Null))
     }
+
+    pub fn opt_datetime(&self, col: &str) -> Result<Option<NaiveDateTime>, Status> {
+        let v = self.value(col)?;
+        Ok(match v {
+            Value::Null => None,
+            Value::DateTime(d) => Some(*d),
+            Value::Date(d) => d.and_hms_opt(0, 0, 0),
+            other => {
+                let s = text_of(other).ok_or_else(|| bad(col, "a date and time", other))?;
+                let s = s.trim().replace('T', " ");
+                let s = s.trim_end_matches('Z');
+                Some(
+                    NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f")
+                        .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S"))
+                        .map_err(|_| bad(col, "a date and time (YYYY-MM-DD HH:MM:SS)", other))?,
+                )
+            }
+        })
+    }
 }
 
 #[cfg(test)]
@@ -279,5 +298,6 @@ mod tests {
         assert_eq!(r.opt_u32("none").unwrap(), None);
         assert_eq!(r.u32("#0").unwrap(), 42);
         assert!(r.string("missing").is_err());
+        assert_eq!(r.opt_datetime("day").unwrap().unwrap().to_string(), "2026-12-09 10:11:12");
     }
 }

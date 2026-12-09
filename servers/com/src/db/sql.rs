@@ -11,11 +11,11 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use chrono::NaiveDate;
+use chrono::{NaiveDate, NaiveDateTime, Timelike};
 
 use super::{
     config::{DbConfig, DEFAULT_TABLES},
-    store::{DbResult, PluginListing, StoredBot, Subscription},
+    store::{ConfigRecord, DbResult, PluginListing, SealedSecret, SecretInfo, StoredBot, Subscription},
     value::{Params, Row, Value},
     Plan, Plugin, Store, User,
 };
@@ -52,7 +52,30 @@ pub const REQUIRED_STATEMENTS: &[(&str, &str)] = &[
     ("bots.plugins_for_server", "plugin_id; params :server_id (may be NULL, compare null-safely)"),
     ("bots.for_plugin_server", "id, user_id, plugin_id, machine, server_id"),
     ("bots.all", "id, user_id, plugin_id, plugin_name, machine, server_id"),
+    ("schema_migrations.create", "create the table of applied migrations if it doesn't exist"),
+    ("schema_migrations.applied", "id"),
+    ("schema_migrations.record", "params :id :name :applied_at"),
+    ("configs.get", "kind, name, version, body, created_at, updated_at; params :kind :name"),
+    ("configs.list", "same columns as configs.get, ordered by kind and name"),
+    ("configs.by_kind", "same columns as configs.get; params :kind"),
+    ("configs.insert", "params :kind :name :body :now; version 1"),
+    ("configs.update", "params :kind :name :body :now :version; only where the version matches, then version + 1"),
+    ("configs.delete", "params :kind :name"),
+    ("secrets.get", "name, key_id, nonce, ciphertext, version, created_at, updated_at; params :name"),
+    ("secrets.list", "name, key_id, version, created_at, updated_at"),
+    ("secrets.insert", "params :name :key_id :nonce :ciphertext :now; version 1"),
+    ("secrets.update", "params :name :key_id :nonce :ciphertext :now; version + 1"),
+    ("secrets.version", "version; params :name"),
+    ("secrets.delete", "params :name"),
 ];
+
+/// A schema change: statements run once, in order of `id`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Migration {
+    pub id: i64,
+    pub name: String,
+    pub up: Vec<String>,
+}
 
 /// The statement files that ship with EZTrading, by driver.
 pub fn builtin_statements(driver: &str) -> Option<&'static str> {
@@ -73,6 +96,7 @@ fn err(msg: impl ToString) -> Status {
 pub struct Statements {
     stmts: HashMap<String, String>,
     schema: Vec<String>,
+    migrations: Vec<Migration>,
 }
 
 impl Statements {
@@ -90,6 +114,23 @@ impl Statements {
                         res.stmts.insert(key, s.clone());
                     }
                     toml::Value::Table(t) => walk(&key, t, res)?,
+                    toml::Value::Array(a) if key == "migrations" => {
+                        for m in a {
+                            let t = m.as_table().ok_or_else(|| err("each migration must be a table"))?;
+                            let id = t.get("id").and_then(toml::Value::as_integer).ok_or_else(|| err("a migration needs an integer id"))?;
+                            let name = t.get("name").and_then(toml::Value::as_str).unwrap_or("").to_owned();
+                            let up = t
+                                .get("up")
+                                .and_then(toml::Value::as_array)
+                                .ok_or_else(|| err(format!("migration {id} needs `up`, a list of statements")))?
+                                .iter()
+                                .map(|v| v.as_str().map(str::to_owned).ok_or_else(|| err(format!("migration {id}: `up` must be a list of statements"))))
+                                .collect::<DbResult<Vec<_>>>()?;
+                            res.migrations.retain(|m| m.id != id);
+                            res.migrations.push(Migration { id, name, up });
+                        }
+                        res.migrations.sort_by_key(|m| m.id);
+                    }
                     toml::Value::Array(a) if key == "schema" => {
                         res.schema = a
                             .iter()
@@ -111,6 +152,11 @@ impl Statements {
         if !other.schema.is_empty() {
             self.schema = other.schema;
         }
+        for m in other.migrations {
+            self.migrations.retain(|x| x.id != m.id);
+            self.migrations.push(m);
+        }
+        self.migrations.sort_by_key(|m| m.id);
     }
 
     /// The statements for a config: the built-in file for its driver (if any), then its own
@@ -138,6 +184,9 @@ impl Statements {
         };
         res.stmts = res.stmts.iter().map(|(k, v)| (k.clone(), fill(v))).collect();
         res.schema = res.schema.iter().map(|s| fill(s)).collect();
+        for m in &mut res.migrations {
+            m.up = m.up.iter().map(|s| fill(s)).collect();
+        }
         let missing: Vec<&str> = REQUIRED_STATEMENTS
             .iter()
             .map(|(k, _)| *k)
@@ -159,6 +208,10 @@ impl Statements {
 
     pub fn schema(&self) -> &[String] {
         &self.schema
+    }
+
+    pub fn migrations(&self) -> &[Migration] {
+        &self.migrations
     }
 }
 
@@ -271,6 +324,31 @@ fn plugin_from(r: &Row) -> DbResult<Plugin> {
     })
 }
 
+/// Now, in UTC, to the second (what every backend's timestamp columns keep).
+pub fn now() -> NaiveDateTime {
+    let n = chrono::Utc::now().naive_utc();
+    n.with_nanosecond(0).unwrap_or(n)
+}
+
+fn conflict(msg: impl ToString) -> Status {
+    failed!(msg.to_string(), ErrorCode::Conflict)
+}
+
+fn config_from(r: &Row) -> DbResult<ConfigRecord> {
+    let kind = r.string("kind")?;
+    let name = r.string("name")?;
+    let body = r.string("body")?;
+    let body = serde_json::from_str(&body).map_err(|e| err(format!("config {kind}/{name} is not valid JSON: {e}")))?;
+    Ok(ConfigRecord {
+        version: r.i64("version")?,
+        body,
+        created_at: r.opt_datetime("created_at")?,
+        updated_at: r.opt_datetime("updated_at")?,
+        kind,
+        name,
+    })
+}
+
 fn bot_from(r: &Row, with_name: bool) -> DbResult<StoredBot> {
     Ok(StoredBot {
         id: r.u32("id")?,
@@ -307,6 +385,48 @@ impl Store for SqlStore {
             self.run(|d, _| d.batch(&s))?;
         }
         Ok(())
+    }
+
+    fn migrate(&mut self) -> DbResult<Vec<String>> {
+        let create = self.stmts.get("schema_migrations.create")?.to_owned();
+        self.run(|d, _| d.batch(&create))?;
+        let applied = |me: &mut Self| -> DbResult<Vec<i64>> {
+            me.rows("schema_migrations.applied", db_params!())?.iter().map(|r| r.i64("id")).collect()
+        };
+        let done = applied(self)?;
+        let mut names = vec![];
+        for m in self.stmts.migrations().to_vec() {
+            if done.contains(&m.id) {
+                continue;
+            }
+            let label = format!("{} ({})", m.id, m.name);
+            self.begin()?;
+            let mut res = Ok(());
+            for stmt in &m.up {
+                res = self.run(|d, _| d.batch(stmt));
+                if res.is_err() {
+                    break;
+                }
+            }
+            if res.is_ok() {
+                res = self
+                    .exec("schema_migrations.record", db_params! { "id" => m.id, "name" => &m.name, "applied_at" => now() })
+                    .map(|_| ());
+            }
+            match res {
+                Ok(()) => self.commit()?,
+                Err(e) => {
+                    let _ = self.rollback();
+                    // Another server may have applied it at the same time.
+                    if applied(self).map(|a| a.contains(&m.id)).unwrap_or(false) {
+                        continue;
+                    }
+                    return Err(err(format!("database migration {label} failed: {e}")));
+                }
+            }
+            names.push(label);
+        }
+        Ok(names)
     }
 
     fn begin(&mut self) -> DbResult<()> {
@@ -529,6 +649,112 @@ impl Store for SqlStore {
 
     fn bots(&mut self) -> DbResult<Vec<StoredBot>> {
         self.rows("bots.all", db_params!())?.iter().map(|r| bot_from(r, true)).collect()
+    }
+
+    fn config_get(&mut self, kind: &str, name: &str) -> DbResult<Option<ConfigRecord>> {
+        self.rows("configs.get", db_params! { "kind" => kind, "name" => name })?.first().map(config_from).transpose()
+    }
+
+    fn config_list(&mut self, kind: Option<&str>) -> DbResult<Vec<ConfigRecord>> {
+        let rows = match kind {
+            Some(k) => self.rows("configs.by_kind", db_params! { "kind" => k })?,
+            None => self.rows("configs.list", db_params!())?,
+        };
+        rows.iter().map(config_from).collect()
+    }
+
+    fn config_put(&mut self, kind: &str, name: &str, body: &serde_json::Value, expected: Option<i64>) -> DbResult<ConfigRecord> {
+        let text = serde_json::to_string(body).map_err(|e| err(format!("could not encode config {kind}/{name}: {e}")))?;
+        match (self.config_get(kind, name)?, expected) {
+            (None, Some(v)) if v != 0 => {
+                return Err(conflict(format!("config {kind}/{name} does not exist (expected version {v})")))
+            }
+            (None, _) => {
+                let res = self.exec("configs.insert", db_params! { "kind" => kind, "name" => name, "body" => &text, "now" => now() });
+                if let Err(e) = res {
+                    if !self.in_tx && self.config_get(kind, name)?.is_some() {
+                        return Err(conflict(format!("config {kind}/{name} was created by someone else meanwhile")));
+                    }
+                    return Err(e);
+                }
+            }
+            (Some(cur), Some(v)) if cur.version != v => {
+                return Err(conflict(format!(
+                    "config {kind}/{name} is at version {}, not {v}: it changed since it was read",
+                    cur.version
+                )))
+            }
+            (Some(cur), _) => {
+                let n = self.exec(
+                    "configs.update",
+                    db_params! { "kind" => kind, "name" => name, "body" => &text, "now" => now(), "version" => cur.version },
+                )?;
+                if n == 0 {
+                    return Err(conflict(format!("config {kind}/{name} changed while it was being saved")));
+                }
+            }
+        }
+        self.config_get(kind, name)?.ok_or_else(|| err(format!("config {kind}/{name} was not saved")))
+    }
+
+    fn config_delete(&mut self, kind: &str, name: &str) -> DbResult<bool> {
+        Ok(self.exec("configs.delete", db_params! { "kind" => kind, "name" => name })? > 0)
+    }
+
+    fn secret_put(&mut self, s: &SealedSecret) -> DbResult<i64> {
+        let params = || {
+            db_params! {
+                "name" => &s.name,
+                "key_id" => &s.key_id,
+                "nonce" => s.nonce.clone(),
+                "ciphertext" => s.ciphertext.clone(),
+                "now" => now(),
+            }
+        };
+        if self.exec("secrets.update", params())? == 0 {
+            self.exec("secrets.insert", params())?;
+        }
+        self.rows("secrets.version", db_params! { "name" => &s.name })?
+            .first()
+            .map(|r| r.i64("version"))
+            .transpose()?
+            .ok_or_else(|| err(format!("secret {} was not saved", s.name)))
+    }
+
+    fn secret_get(&mut self, name: &str) -> DbResult<Option<SealedSecret>> {
+        self.rows("secrets.get", db_params! { "name" => name })?
+            .first()
+            .map(|r| {
+                Ok(SealedSecret {
+                    name: r.string("name")?,
+                    key_id: r.string("key_id")?,
+                    nonce: r.opt_bytes("nonce")?.unwrap_or_default(),
+                    ciphertext: r.opt_bytes("ciphertext")?.unwrap_or_default(),
+                    version: r.i64("version")?,
+                    created_at: r.opt_datetime("created_at")?,
+                    updated_at: r.opt_datetime("updated_at")?,
+                })
+            })
+            .transpose()
+    }
+
+    fn secret_list(&mut self) -> DbResult<Vec<SecretInfo>> {
+        self.rows("secrets.list", db_params!())?
+            .iter()
+            .map(|r| {
+                Ok(SecretInfo {
+                    name: r.string("name")?,
+                    key_id: r.string("key_id")?,
+                    version: r.i64("version")?,
+                    created_at: r.opt_datetime("created_at")?,
+                    updated_at: r.opt_datetime("updated_at")?,
+                })
+            })
+            .collect()
+    }
+
+    fn secret_delete(&mut self, name: &str) -> DbResult<bool> {
+        Ok(self.exec("secrets.delete", db_params! { "name" => name })? > 0)
     }
 }
 

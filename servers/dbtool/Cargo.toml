@@ -1,0 +1,17 @@
+[package]
+name = "dbtool"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "ezt-db: set up the database, import and export configuration, and manage encrypted secrets"
+
+[[bin]]
+name = "ezt-db"
+path = "src/main.rs"
+
+[dependencies]
+clap = { workspace = true }
+com = { path = "../com" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }

@@ -32,7 +32,8 @@ pub const DEFAULT_PASSWORD_ENV: &str = "EZTRADING_DB_PASSWORD";
 
 /// The tables EZTrading uses, by their key in statement files (`{users}`). Each can be renamed with
 /// `tables.<key>` in the config, e.g. to share a database with other software.
-pub const DEFAULT_TABLES: &[&str] = &["users", "permissions", "plugins", "subscriptions", "bots"];
+pub const DEFAULT_TABLES: &[&str] =
+    &["users", "permissions", "plugins", "subscriptions", "bots", "configs", "secrets", "schema_migrations"];
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -70,6 +71,16 @@ pub struct DbConfig {
     pub init_schema: Option<bool>,
     /// Seconds to wait when connecting.
     pub connect_timeout: Option<u64>,
+    /// Apply pending schema changes on connect (default: on). Turn off where the database user
+    /// can't change tables, and run `ezt-db migrate` as a user who can.
+    pub migrate: Option<bool>,
+    /// The environment variable that holds the master key for secrets (default
+    /// `EZTRADING_MASTER_KEY`). See [`super::vault`].
+    pub master_key_env: Option<String>,
+    /// A file that holds the master key (its first line), readable only by you.
+    pub master_key_file: Option<String>,
+    /// A command that prints the master key, e.g. to read it from the system keychain.
+    pub master_key_command: Option<String>,
     /// Anything else, passed to the driver as it is.
     pub options: BTreeMap<String, String>,
 }
@@ -172,6 +183,14 @@ impl DbConfig {
                 "password_file" => set(&mut self.password_file, v),
                 "tls" | "sslmode" => set(&mut self.tls, v),
                 "statements" => set(&mut self.statements, v),
+                "master_key_env" => set(&mut self.master_key_env, v),
+                "master_key_file" => set(&mut self.master_key_file, v),
+                "master_key_command" => set(&mut self.master_key_command, v),
+                "migrate" => {
+                    if self.migrate.is_none() {
+                        self.migrate = Some(parse_bool(&v).ok_or_else(|| err("migrate must be true or false"))?);
+                    }
+                }
                 "init_schema" => {
                     if self.init_schema.is_none() {
                         self.init_schema = Some(parse_bool(&v).ok_or_else(|| err("init_schema must be true or false"))?);
@@ -240,6 +259,10 @@ impl DbConfig {
 
     pub fn init_schema(&self) -> bool {
         self.init_schema.unwrap_or(self.driver_name() == "sqlite")
+    }
+
+    pub fn migrate(&self) -> bool {
+        self.migrate.unwrap_or(true)
     }
 
     /// The password, from the config, the environment, or the password file.
@@ -313,6 +336,18 @@ impl DbConfig {
         if let Some(v) = self.connect_timeout {
             add("connect_timeout", &v.to_string());
         }
+        if let Some(v) = self.migrate {
+            add("migrate", if v { "true" } else { "false" });
+        }
+        if let Some(v) = &self.master_key_env {
+            add("master_key_env", v);
+        }
+        if let Some(v) = &self.master_key_file {
+            add("master_key_file", v);
+        }
+        if let Some(v) = &self.master_key_command {
+            add("master_key_command", v);
+        }
         for (k, v) in &self.tables {
             add(&format!("table.{k}"), v);
         }
@@ -341,7 +376,7 @@ fn parse_bool(v: &str) -> Option<bool> {
     }
 }
 
-fn expand_home(path: &str) -> String {
+pub(crate) fn expand_home(path: &str) -> String {
     match (path.strip_prefix("~/"), std::env::var("HOME")) {
         (Some(rest), Ok(home)) => format!("{home}/{rest}"),
         _ => path.to_owned(),

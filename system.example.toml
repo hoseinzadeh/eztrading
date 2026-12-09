@@ -37,6 +37,13 @@ user = "root"
 # password_file = "~/.config/eztrading/db-password"
 # tls = "prefer"            # disable, prefer or require
 # init_schema = false       # create missing tables on start (on by default for SQLite)
+# migrate = true            # apply new database migrations on start (the default)
+#
+# Secrets (API keys, account tokens) are kept in the database encrypted with a master key, which
+# never goes in this file or the database. Each server reads it from EZTRADING_MASTER_KEY (rename
+# it with `master_key_env`), or from one of these. `ezt-db master-key new` makes a key.
+# master_key_file = "~/.config/eztrading/master-key"
+# master_key_command = "security find-generic-password -s eztrading -w"   # macOS keychain
 #
 # Or give the whole connection as one URL (no password in it), for example:
 # url = "postgres://ez@db.example.com:5432/eztrading?tls=require"

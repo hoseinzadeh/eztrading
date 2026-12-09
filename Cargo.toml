@@ -11,6 +11,7 @@ members = [
   "servers/com/",
   "servers/cli/",
   "servers/codesrv/",
+  "servers/dbtool/",
 ]
 
 [workspace.package]

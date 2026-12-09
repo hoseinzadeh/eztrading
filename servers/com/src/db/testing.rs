@@ -120,6 +120,102 @@ pub fn conformance(db: &mut dyn Store, tag: &str) -> Result<(), Status> {
     db.remove_bot(b2)?;
     check(db.server_bots(p.id, Some(3))?.is_empty(), "remove a bot")?;
     db.ping()?;
+    configs_conformance(db, tag)
+}
+
+/// Configuration records, secrets, import/export and migrations.
+pub fn configs_conformance(db: &mut dyn Store, tag: &str) -> Result<(), Status> {
+    use super::{configs::secret_ref, Configs, ImportMode, MasterKey, Vault};
+    use crate::status::ErrorCode;
+    use serde_json::json;
+
+    check(db.migrate()?.is_empty(), "migrations already applied are not applied again")?;
+
+    let kind = "test_provider";
+    let name = format!("feed {tag} (ünïcode)");
+    let body = json!({ "base_url": "https://example.com/v1", "symbols": ["AAPL", "BTC/USD"], "limits": { "rpm": 8 } });
+    let r = db.config_put(kind, &name, &body, None)?;
+    check(r.version == 1 && r.body == body, "a new record is version 1 with its body")?;
+    check(r.created_at.is_some() && r.updated_at.is_some(), "a record has timestamps")?;
+    check(db.config_get(kind, &name)?.as_ref() == Some(&r), "get returns the stored record")?;
+    let body2 = json!({ "base_url": "https://example.com/v2" });
+    let r2 = db.config_put(kind, &name, &body2, Some(1))?;
+    check(r2.version == 2 && r2.body == body2 && r2.created_at == r.created_at, "an update bumps the version")?;
+    let stale = db.config_put(kind, &name, &body, Some(1));
+    check(matches!(&stale, Err(e) if e.code() == Some(ErrorCode::Conflict)), "a stale version is refused")?;
+    let exists = db.config_put(kind, &name, &body, Some(0));
+    check(matches!(&exists, Err(e) if e.code() == Some(ErrorCode::Conflict)), "create-only refuses an existing record")?;
+    check(db.config_get(kind, &name)?.map(|r| r.version) == Some(2), "refused writes change nothing")?;
+    let other = format!("other {tag}");
+    db.config_put("test_broker", &other, &json!({}), None)?;
+    check(db.config_list(Some(kind))?.iter().all(|r| r.kind == kind), "list by kind")?;
+    check(db.config_list(None)?.iter().any(|r| r.kind == "test_broker" && r.name == other), "list all")?;
+    transaction(db, |db| {
+        db.config_put(kind, &format!("rolled back {tag}"), &json!(1), None)?;
+        Err::<(), _>(crate::failed!("roll back", ErrorCode::Database))
+    })
+    .ok();
+    check(db.config_get(kind, &format!("rolled back {tag}"))?.is_none(), "a rolled-back record is gone")?;
+    check(db.config_delete("test_broker", &other)?, "delete a record")?;
+    check(!db.config_delete("test_broker", &other)?, "delete a missing record")?;
+
+    // Secrets
+    let key = MasterKey::from_bytes([7; 32]);
+    let vault = Vault::new(key.clone());
+    let secret = format!("feed.{tag}.token");
+    check(vault.put(db, &secret, "s3cret-value")? == 1, "a new secret is version 1")?;
+    check(vault.get(db, &secret)?.as_deref() == Some("s3cret-value"), "a secret round-trips")?;
+    let sealed = db.secret_get(&secret)?.unwrap();
+    check(!sealed.ciphertext.windows(12).any(|w| w == b"s3cret-value"), "a secret is stored encrypted")?;
+    check(sealed.key_id == key.id(), "a secret keeps its key id")?;
+    check(vault.put(db, &secret, "new-value")? == 2, "replacing a secret bumps its version")?;
+    let info = db.secret_list()?.into_iter().find(|s| s.name == secret).unwrap();
+    check(info.version == 2, "secrets are listed without values")?;
+
+    // Rotation
+    let new = Vault::new(MasterKey::from_bytes([8; 32])).with_previous(vec![key]);
+    check(new.rotate(db)?.contains(&secret), "rotation re-seals old secrets")?;
+    check(new.get(db, &secret)?.as_deref() == Some("new-value"), "a rotated secret still opens")?;
+    check(vault.get(db, &secret).is_err(), "the old key alone can't open a rotated secret")?;
+
+    // Import, resolve, export
+    let mut cfgs = Configs::with_vault(db, new.clone());
+    let feed = format!("import {tag}");
+    let tok = format!("import.{tag}.key");
+    let file = json!({
+        "format": "eztrading-config",
+        "version": 1,
+        "configs": [
+            { "kind": kind, "name": feed, "body": { "url": "wss://example.com", "key": secret_ref(&tok) } },
+            { "kind": kind, "name": format!("{feed} b"), "body": { "missing": secret_ref(&format!("nope.{tag}")) } }
+        ],
+        "secrets": { tok.clone(): "imported-key" }
+    });
+    let dry = cfgs.import(&file, ImportMode::Replace, true)?;
+    check(dry.created.len() == 2 && cfgs.get(kind, &feed)?.is_none(), "a dry run changes nothing")?;
+    let rep = cfgs.import(&file, ImportMode::Replace, false)?;
+    check(rep.created.len() == 2 && rep.secrets == vec![tok.clone()], "import creates records and secrets")?;
+    check(rep.missing_secrets == vec![format!("nope.{tag}")], "import names missing secrets")?;
+    check(cfgs.import(&file, ImportMode::Replace, false)?.unchanged.len() == 2, "re-import changes nothing")?;
+    let mut changed = file.clone();
+    changed["configs"][0]["body"]["url"] = json!("wss://example.org");
+    check(cfgs.import(&changed, ImportMode::Keep, false)?.kept.len() == 1, "keep mode keeps existing records")?;
+    let up = cfgs.import(&changed, ImportMode::Replace, false)?;
+    check(up.updated.len() == 1 && cfgs.get(kind, &feed)?.unwrap().version == 2, "replace mode updates")?;
+    let resolved = cfgs.resolved(kind, &feed)?.unwrap();
+    check(resolved["key"] == "imported-key" && resolved["url"] == "wss://example.org", "resolve fills in secrets")?;
+    check(cfgs.resolved(kind, &format!("{feed} b")).is_err(), "resolving a missing secret fails")?;
+    let export = cfgs.export(Some(kind))?.to_string();
+    check(!export.contains("imported-key") && !export.contains("new-value"), "export never holds secret values")?;
+    check(export.contains(&tok), "export names the secrets it refers to")?;
+    let reimport: serde_json::Value = serde_json::from_str(&export).unwrap();
+    check(Configs::new(cfgs.store()).import(&reimport, ImportMode::Replace, false)?.updated.is_empty(), "an export imports back unchanged")?;
+
+    for n in [feed.clone(), format!("{feed} b"), name] {
+        cfgs.delete(kind, &n)?;
+    }
+    cfgs.delete_secret(&tok)?;
+    check(cfgs.delete_secret(&secret)? && !cfgs.delete_secret(&secret)?, "delete a secret")?;
     Ok(())
 }
 
