@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     data::Machine,
-    db::{self, TxnError}, status::Status, failed,
+    db::TxnError, status::Status, failed,
 };
 use serde::{Deserialize, Serialize};
 use std::fmt::Debug;
@@ -132,8 +132,8 @@ impl TxnError for CodeSrvRep {
     }
 }
 
-impl db::Error for CodeSrvError {
-    fn err<E: ToString>(e: E) -> Self {
-        Self::DbErr(failed!(e.to_string()))
+impl From<Status> for CodeSrvError {
+    fn from(e: Status) -> Self {
+        Self::DbErr(e)
     }
 }

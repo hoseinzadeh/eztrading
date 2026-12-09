@@ -1,11 +1,8 @@
-use mysql::{params, prelude::*, PooledConn, TxOpts};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-use crate::{
-    convert,
-    status::{ErrorCode, Status},
-};
+use super::{transaction, Store};
+use crate::status::Status;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct User {
@@ -41,77 +38,55 @@ impl User {
         }
     }
 
-    pub fn download_all(conn: &mut PooledConn) -> Result<HashMap<u32, User>, Status> {
-        Ok(convert!(
-            conn.query_map(
-                "SELECT id, name, lastname, email, phonenumber, joined, follow, simulate, develop,
-                earn from users inner JOIN permissions on users.id = permissions.user_id",
-                |(id, name, lastname, email, phonenumber, joined, follow, simulate, develop, earn)| User {
-                    id,
-                    name,
-                    lastname,
-                    email,
-                    phonenumber,
-                    joined,
-                    plan: Plan {
-                        follow,
-                        simulate,
-                        develop,
-                        earn,
-                    },
-                },
-            ),
-            ErrorCode::Database
-        )?
-        .into_iter()
-        .map(|user| (user.id, user))
-        .collect())
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
-    // TODO: use plugin.rs as a reference and fix this
-    pub fn upload(mut self, conn: &mut PooledConn) -> Result<Self, Status> {
-        let mut tx = convert!(
-            conn.start_transaction(TxOpts::default()),
-            ErrorCode::Database
-        )?;
-        convert!(
-            tx.exec_drop(
-                r"INSERT INTO users (name, lastname, email, phonenumber)
-              VALUES (:name, :lastname, :email, :number)",
-                params! {
-                    "name" => &self.name,
-                    "lastname" => &self.lastname,
-                    "email" => &self.email,
-                    "number" => &self.phonenumber,
-                },
-            ),
-            ErrorCode::Database
-        )?;
-        self.id = convert!(
-            tx.query_first(r"SELECT LAST_INSERT_ID()"),
-            ErrorCode::Database
-        )?
-        .unwrap();
-        convert!(
-            tx.exec_drop(
-                r"INSERT INTO permissions (user_id, follow, simulate, develop, earn)
-                VALUES (:user_id, :follow, :simulate, :develop, :earn)",
-                params! {
-                    "user_id" => self.id,
-                    "follow" => self.plan.follow,
-                    "simulate" => self.plan.simulate,
-                    "develop" => self.plan.develop,
-                    "earn" => self.plan.earn
-                },
-            ),
-            ErrorCode::Database
-        )?;
-        convert!(tx.commit(), ErrorCode::Database)?;
+    pub fn lastname(&self) -> Option<&str> {
+        self.lastname.as_deref()
+    }
+
+    pub fn email(&self) -> &str {
+        &self.email
+    }
+
+    pub fn phonenumber(&self) -> &str {
+        &self.phonenumber
+    }
+
+    pub fn joined(&self) -> &str {
+        &self.joined
+    }
+
+    pub fn plan(&self) -> &Plan {
+        &self.plan
+    }
+
+    /// A user as read from the database.
+    pub fn stored(
+        id: u32,
+        name: String,
+        lastname: Option<String>,
+        email: String,
+        phonenumber: String,
+        joined: String,
+        plan: Plan,
+    ) -> Self {
+        Self { id, name, lastname, email, phonenumber, joined, plan }
+    }
+
+    pub fn download_all(db: &mut dyn Store) -> Result<HashMap<u32, User>, Status> {
+        Ok(db.users()?.into_iter().map(|user| (user.id, user)).collect())
+    }
+
+    /// Store a new user with their plan.
+    pub fn upload(mut self, db: &mut dyn Store) -> Result<Self, Status> {
+        self.id = transaction(db, |db| db.add_user(&self))?;
         Ok(self)
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Plan {
     pub follow: u8,
     pub simulate: u8,
@@ -125,6 +100,7 @@ impl Default for Plan {
     }
 }
 
+#[cfg(test)]
 mod test {
 
     #[test]

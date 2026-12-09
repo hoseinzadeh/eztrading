@@ -24,11 +24,27 @@ interval  = 30
 # The number of seconds to call a server dead (shoud be a multiply of interval)
 timeout = 300
 
+# The database. EZTrading ships MySQL/MariaDB (the default), PostgreSQL and SQLite; see
+# docs/database.md for every option and for adding another database.
 [database]
+backend = "mysql"          # or "mariadb", "postgres", "sqlite"
 host = "127.0.0.1"
 port = 3306
+name = "eztrading"
 user = "root"
-pswd = "change-me" # your MySQL password
+# Keep the password out of this file: each server reads it from the EZTRADING_DB_PASSWORD
+# environment variable (rename it with `password_env`) or from `password_file`.
+# password_file = "~/.config/eztrading/db-password"
+# tls = "prefer"            # disable, prefer or require
+# init_schema = false       # create missing tables on start (on by default for SQLite)
+#
+# Or give the whole connection as one URL (no password in it), for example:
+# url = "postgres://ez@db.example.com:5432/eztrading?tls=require"
+# url = "sqlite:///var/lib/eztrading/eztrading.db"
+#
+# Rename tables to fit an existing database:
+# [database.tables]
+# users = "ez_users"
 
 # srvman starts every server over SSH (key-based login to `user@host` must work), so use absolute
 # paths in `exec`, `schlib`, `template` and `build_script`: they are resolved on the target machine.

@@ -9,8 +9,8 @@ tested.
 Studio / CLI ──► srvman ──ssh──► starts datasrv, codesrv, jobsrv (any number, on any machines)
                   │ │ │
                   │ │ └──► jobsrv ◄── prices ── datasrv ◄── Twelve Data (REST + websocket)
-                  │ └────► codesrv   compiles SML → C++ → a plugin (.so), stores it in MySQL
-                  └──────► MySQL     users, plugins, subscriptions, bots
+                  │ └────► codesrv   compiles SML → C++ → a plugin (.so), stores it in the database
+                  └──────► database  users, plugins, subscriptions, bots
 ```
 
 * **srvman** reads `system.toml`, starts the other servers over SSH, restarts the ones that die,
@@ -28,7 +28,7 @@ Studio / CLI ──► srvman ──ssh──► starts datasrv, codesrv, jobsrv
 
 ## Set it up
 
-You need: Rust, `g++` (C++20), `clang`, OpenSSL, `ssh`, and MySQL or MariaDB.
+You need: Rust, `g++` (C++20), `clang`, OpenSSL, `ssh`, and a database: MySQL/MariaDB, PostgreSQL, or SQLite for one machine (see [database.md](database.md)).
 
 1. **Build** everything and the scheduler library the job servers load:
 
@@ -38,19 +38,27 @@ You need: Rust, `g++` (C++20), `clang`, OpenSSL, `ssh`, and MySQL or MariaDB.
    secret/generate.sh             # a self-signed certificate (data server websocket, srvman HTTPS)
    ```
 
-2. **Database**: create the schema (reconstructed from the queries in `servers/`) and a user:
+2. **Database**: for MySQL/MariaDB, create the schema and a development user:
 
    ```sh
    mysql -uroot -p < db/schema.sql         # database `eztrading`, tables, and a development user #1
    ```
 
+   For PostgreSQL, create an empty `eztrading` database and set `init_schema = true`. For SQLite,
+   set `url = "sqlite:///absolute/path/eztrading.db"`: the tables are created on first start. See
+   [database.md](database.md).
+
 3. **SSH**: srvman starts servers with `ssh user@host`. For one machine, make
    `ssh localhost true` work without a password (a key in `authorized_keys`).
 
-4. **Configure**: copy `system.example.toml` to `system.toml` in the repository root, fill in the MySQL
-   password, your user, and **absolute paths** (the commands run in the SSH user's home directory).
+4. **Configure**: copy `system.example.toml` to `system.toml` in the repository root, fill in the database,
+   your user, and **absolute paths** (the commands run in the SSH user's home directory).
    Set the data server's `apikey` (or `TWELVEDATA_API_KEY`) and the `symbols` it streams: bots can only
    listen to symbols the data server streams.
+   Keep the database password out of `system.toml`: put it in a file readable only by your user
+   (`chmod 600`) on every machine and set `password_file` in `[database]`. srvman starts the servers
+   over SSH, where variables set in your shell's startup files are often not loaded, so a file is
+   more dependable than `EZTRADING_DB_PASSWORD` for a cluster.
 
 5. **Start**:
 
@@ -124,7 +132,7 @@ loaded library must never be overwritten).
 * There is no authentication or authorization: any client that reaches srvman can launch anything. The
   SSH key used by srvman is a powerful credential. Run the cluster on a private network.
 * srvman's HTTPS API (port 8080) is still the original placeholder.
-* Not tested: several machines, the real Twelve Data service, many bots, long runs, MySQL replication.
+* Not tested: several machines, the real Twelve Data service, many bots, long runs, database replication.
 
 ## Fixes this work needed
 

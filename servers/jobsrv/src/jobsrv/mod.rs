@@ -3,14 +3,13 @@ use com::{
     api::{PluginAPI, SchApi},
     convert,
     data::{Machine, Param, Ticker},
-    db::Database,
+    db::{self, DbConfig, Store, StoredBot},
     dylib_file_extension, failed,
     net::{man::HeartBeat, *},
     status::{ErrorCode, Status},
 };
 use crossbeam_channel::*;
 use dlopen::wrapper::Container;
-use mysql::{prelude::Queryable, PooledConn, params, TxOpts};
 use sch::Scheduler;
 use std::{collections::{HashMap, HashSet}, fs::OpenOptions, io::Write, net::SocketAddr, path::Path};
 
@@ -46,31 +45,18 @@ pub struct JobSrv {
     hb: Option<HeartBeat>,
     sch_idx: usize,
     workspace: String,
-    db_conn_str: String,
-    db: Option<PooledConn>,
+    db: Box<dyn Store>,
     /// The id srvman gave this server (bots are stored with it so each server restores only its own)
     server_id: Option<usize>,
 }
 
 unsafe impl Send for JobSrv {}
 
-impl Database for JobSrv {
-    fn db_conn(&mut self) -> &mut Option<PooledConn> {
-        &mut self.db
-    }
-
-    fn db_conn_str(&self) -> &str {
-        &self.db_conn_str
-    }
-}
-
 impl JobSrv {
     pub fn new(
         mut scheduler_lib_path: String,
         datasrv_ip: &str,
-        db_addr: String,
-        db_user: String,
-        db_pass: String,
+        db_config: DbConfig,
         workspace: String,
         srvman: Option<(String, usize)>,
     ) -> Result<Self, Status> {
@@ -88,7 +74,7 @@ impl JobSrv {
             convert!(std::fs::create_dir_all(plugins_dir))?;
         }
         scheduler_lib_path += "\0";
-        let db_conn_str = format!("mysql://{db_user}:{db_pass}@{db_addr}/eztrading");
+        let db = db::open(&db_config)?;
         Ok(Self {
             api: SchApi::new(scheduler_lib_path)?,
             schedulers: vec![],
@@ -102,20 +88,13 @@ impl JobSrv {
                 None
             },
             datasrv_conn,
-            db_conn_str: format!("mysql://{db_user}:{db_pass}@{db_addr}/eztrading"),
-            db: Some(Self::new_pool(&db_conn_str)?),
+            db,
             server_id,
         })
     }
 
     fn plugin_subscribers(&mut self, plugin_id: u32) -> Result<Vec<(UserId, NaiveDate)>, Status> {
-        if let Some(db_conn) = self.db_conn() {
-            convert!(db_conn
-                .query(format!("SELECT user_id,expire from subscriptions WHERE plugin_id={plugin_id}")))
-        } else {
-            Err(failed!("No DB Connection"))
-
-        }
+        self.db.subscribers(plugin_id)
     }
 
     fn download_dylib(
@@ -124,11 +103,9 @@ impl JobSrv {
         plugin_id: u32,
         force: bool,
     ) -> Result<PluginName, Status> {
-        if let Some(db_conn) = self.db_conn() {
-            if force || !Path::new(&filename).exists() {
-                let data: Option<(PluginName, Option<Vec<u8>>)> = convert!(db_conn
-                    .query_first(format!("SELECT name,lib from plugins WHERE id={plugin_id}")))?;
-                if let Some((name, Some(data))) = data {
+        if force || !Path::new(&filename).exists() {
+            match self.db.plugin_lib(plugin_id)? {
+                Some((name, Some(data))) => {
                     // save to file
                     let mut file = convert!(OpenOptions::new()
                         .create(true)
@@ -138,31 +115,17 @@ impl JobSrv {
                     // Write a slice of bytes to the file
                     convert!(file.write_all(data.as_slice()))?;
                     Ok(name)
-                } else if let Some((name, None)) = data {
-                    Err(failed!(
-                        format!("Plugin '{name}' (id={plugin_id}) has not been compiled, yet."),
-                        ErrorCode::Database
-                    ))
-                } else {
-                    Err(failed!(
-                        format!("No plugin with id {plugin_id}"),
-                        ErrorCode::Database
-                    ))
                 }
-            } else {
-                let name: Option<PluginName> = convert!(db_conn
-                    .query_first(format!("SELECT name from plugins WHERE id={plugin_id}")))?;
-                if let Some(name) = name {
-                    Ok(name)
-                } else {
-                    Err(failed!(
-                        format!("No plugin with id {plugin_id}"),
-                        ErrorCode::Database
-                    ))
-                }
+                Some((name, None)) => Err(failed!(
+                    format!("Plugin '{name}' (id={plugin_id}) has not been compiled, yet."),
+                    ErrorCode::Database
+                )),
+                None => Err(failed!(format!("No plugin with id {plugin_id}"), ErrorCode::Database)),
             }
         } else {
-            Err(failed!("No DB Connection"))
+            self.db
+                .plugin_name(plugin_id)?
+                .ok_or_else(|| failed!(format!("No plugin with id {plugin_id}"), ErrorCode::Database))
         }
     }
 
@@ -221,11 +184,12 @@ impl JobSrv {
     /// After a restart: load the plugins of the bots stored for this server and start them again.
     pub fn restore(&mut self) {
         let server_id = self.server_id.map(|i| i as i64);
-        let ids: Vec<u32> = match self.db_conn() {
-            Some(conn) => conn
-                .exec("SELECT DISTINCT plugin_id FROM bots WHERE server_id <=> :s", params! { "s" => server_id })
-                .unwrap_or_default(),
-            None => return,
+        let ids = match self.db.bot_plugins(server_id) {
+            Ok(ids) => ids,
+            Err(e) => {
+                eprintln!("Could not read the stored bots: {e}");
+                return;
+            }
         };
         for id in ids {
             if let Err(e) = self.load_plugin(id, false) {
@@ -240,16 +204,14 @@ impl JobSrv {
             return;
         }
         let server_id = self.server_id.map(|i| i as i64);
-        let rows: Vec<(u32, u32, String)> = match self.db_conn() {
-            Some(conn) => conn
-                .exec(
-                    "SELECT id, user_id, machine FROM bots WHERE plugin_id = :p AND server_id <=> :s",
-                    params! { "p" => plugin_id, "s" => server_id },
-                )
-                .unwrap_or_default(),
-            None => return,
+        let rows = match self.db.server_bots(plugin_id, server_id) {
+            Ok(rows) => rows,
+            Err(e) => {
+                eprintln!("Could not read the stored bots of plugin {plugin_id}: {e}");
+                return;
+            }
         };
-        for (run_id, user_id, json) in rows {
+        for StoredBot { id: run_id, user_id, machine: json, .. } in rows {
             if self.runs.contains_key(&run_id) {
                 continue;
             }
@@ -371,47 +333,49 @@ impl JobSrv {
         }
     }
 
-    /// Launch a machine and save it to the database
+    /// Launch a machine and save it to the database (the bot is only kept if it starts)
     pub fn launch(&mut self, machine: &Machine, user_id: u32) -> Result<usize, Status> {
         let plugin_id = self.get_plugin_id(&machine.name)?;
-        let server_id = self.server_id.map(|i| i as i64);
-        let this = self as *mut Self;
-        if let Some(db_conn) = self.db_conn() {
-            if let Ok(mut txn) = db_conn.start_transaction(TxOpts::default()) {
-                convert!(
-                    txn.exec_drop(
-                        r"INSERT INTO bots (user_id, plugin_id, machine, server_id)
-                        VALUES (:user_id, :plugin_id, :machine, :server_id)",
-                        params! {
-                            "user_id" => &user_id,
-                            "plugin_id" => &plugin_id,
-                            "machine" => serde_json::to_string(machine).unwrap(),
-                            "server_id" => server_id,
-                        },
-                    ),
-                    ErrorCode::Database
-                )?;
-                let run_id: Option<u32> = convert!(txn.query_first("SELECT LAST_INSERT_ID()"))?;
-                match unsafe {&mut *this}.relaunch(machine, user_id, run_id.ok_or(failed!("DB Error"))?) {
-                    Ok(idx) => {
-                        convert!(txn.commit())?;
-                        unsafe {&mut *this}.listen_to(machine);
-                        Ok(idx)
-                    }
-                    Err(e) => {
-                        convert!(txn.rollback())?;
-                        Err(e)
-                    }
-                }
-            } else {
-                Err(failed!("Could not start a transaction"))
+        let bot = StoredBot {
+            id: 0,
+            user_id,
+            plugin_id,
+            plugin_name: None,
+            machine: convert!(serde_json::to_string(machine))?,
+            server_id: self.server_id.map(|i| i as i64),
+        };
+        self.db.begin()?;
+        let run_id = match self.db.add_bot(&bot) {
+            Ok(id) => id,
+            Err(e) => {
+                let _ = self.db.rollback();
+                return Err(e);
             }
-        } else {
-            Err(failed!("No DB Connection"))
+        };
+        match self.relaunch(machine, user_id, run_id) {
+            Ok(idx) => {
+                if let Err(e) = self.db.commit() {
+                    // The bot runs but isn't stored: stop it rather than lose it at the next restart.
+                    let _ = self.stop_running(run_id);
+                    return Err(e);
+                }
+                self.listen_to(machine);
+                Ok(idx)
+            }
+            Err(e) => {
+                self.db.rollback()?;
+                Err(e)
+            }
         }
     }
 
     pub fn stop(&mut self, run_id: u32) -> Result<(), Status> {
+        self.stop_running(run_id)?;
+        self.db.remove_bot(run_id)
+    }
+
+    /// Stop a bot without touching the database.
+    fn stop_running(&mut self, run_id: u32) -> Result<(), Status> {
         let Some(run) = self.runs.remove(&run_id) else {
             return Err(failed!(format!("No bot {run_id} is running on this server")));
         };
@@ -419,9 +383,6 @@ impl JobSrv {
         unsafe { self.api.stop_machine(run.handle) };
         if let Some(sch) = self.schedulers.get_mut(run.sch_idx) {
             sch.forget_machine(run.handle);
-        }
-        if let Some(db_conn) = self.db_conn() {
-            convert!(db_conn.exec_drop(r"DELETE FROM bots WHERE id=:run_id", params! { "run_id" => run_id }), ErrorCode::Database)?;
         }
         if !self.runs.values().any(|r| r.user_id == run.user_id && r.plugin_id == run.plugin_id) {
             if let Some(p) = self.plugins.get_mut(&run.plugin_id) {
@@ -447,37 +408,38 @@ impl JobSrv {
     }
 
     pub fn all_plugins(&mut self) -> JobSrvRep {
-        if let Some(db_conn) = self.db_conn() {
-            match db_conn.query_map(
-                "SELECT plugins.id, user_id, users.name, users.lastname, users.email, plugins.name, machines, version,
-                price, plugins.date, published from plugins inner JOIN users on users.id = plugins.user_id",
-                |(id, owner_id, user_name, user_lastname, owner_email, name, machines, version, price, date, published)| {
-                    let machines: Option<String> = machines;
-                    let user_name: String = user_name;
-                    let user_lastname: String = user_lastname;
-                    let mut machines: Option<HashMap<String, Vec<Machine>>> = machines.map(|s| serde_json::from_str(&s).unwrap());
-                    (
-                        id,
-                        PluginDBEntry {
-                            name,
-                            owner_id,
-                            owner_name: format!("{user_name} {user_lastname}"),
-                            owner_email,
-                            version,
-                            price,
-                            date,
-                            published,
-                            machines: if let Some(m) = &mut machines { Some(m.remove("machines").unwrap()) } else { None }
-                        }
-                    )
+        let listings = match self.db.plugin_listings() {
+            Ok(l) => l,
+            Err(e) => return JobSrvRep::Error(JobSrvError::Err(e)),
+        };
+        let mut res = HashMap::new();
+        for l in listings {
+            let machines = match l.machines.as_deref().map(serde_json::from_str::<HashMap<String, Vec<Machine>>>) {
+                None => None,
+                Some(Ok(mut m)) => m.remove("machines"),
+                Some(Err(e)) => {
+                    return JobSrvRep::Error(JobSrvError::Err(failed!(
+                        format!("plugin {} has invalid machines: {e}", l.id),
+                        ErrorCode::Database
+                    )))
                 }
-            ) {
-                Ok(res) => JobSrvRep::AllPlugins(res.into_iter().collect()),
-                Err(e) => JobSrvRep::Error(JobSrvError::Err(failed!(e, ErrorCode::Database)))                
-            }
-        } else {
-            JobSrvRep::Error(JobSrvError::Err(failed!("No DB Connection", ErrorCode::Database)))
+            };
+            res.insert(
+                l.id,
+                PluginDBEntry {
+                    name: l.name,
+                    owner_id: l.owner_id,
+                    owner_name: format!("{} {}", l.owner_name, l.owner_lastname.unwrap_or_default()),
+                    owner_email: l.owner_email,
+                    version: l.version,
+                    price: l.price,
+                    date: l.date,
+                    published: l.published,
+                    machines,
+                },
+            );
         }
+        JobSrvRep::AllPlugins(res)
     }
 
     pub fn machines(&self) -> HashMap<MachineName, (Machine, PluginId)> {

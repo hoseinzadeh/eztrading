@@ -1,0 +1,98 @@
+# EZTrading's SQL for SQLite: a single file, no server to run. Good for trying EZTrading on one
+# machine and for tests; the cluster's servers each open the file, so keep them on that machine.
+#
+# See mysql.toml for how statement files work.
+
+ping = "SELECT 1"
+begin = "BEGIN"
+commit = "COMMIT"
+rollback = "ROLLBACK"
+
+# Run on connect unless `init_schema = false`.
+schema = [
+"""CREATE TABLE IF NOT EXISTS {users} (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  name        TEXT NOT NULL,
+  lastname    TEXT NOT NULL DEFAULT '',
+  email       TEXT NOT NULL UNIQUE,
+  phonenumber TEXT NOT NULL DEFAULT '',
+  joined      TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+)""",
+"""CREATE TABLE IF NOT EXISTS {permissions} (
+  user_id  INTEGER NOT NULL PRIMARY KEY REFERENCES {users}(id) ON DELETE CASCADE,
+  follow   INTEGER NOT NULL DEFAULT 1,
+  simulate INTEGER NOT NULL DEFAULT 1,
+  develop  INTEGER NOT NULL DEFAULT 1,
+  earn     INTEGER NOT NULL DEFAULT 0
+)""",
+"""CREATE TABLE IF NOT EXISTS {plugins} (
+  id        INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id   INTEGER NOT NULL REFERENCES {users}(id) ON DELETE CASCADE,
+  name      TEXT    NOT NULL,
+  source    TEXT    NOT NULL,
+  machines  TEXT    NULL,
+  lib       BLOB    NULL,
+  version   TEXT    NOT NULL DEFAULT '0.1.0',
+  price     REAL    NULL,
+  date      TEXT    NOT NULL DEFAULT (date('now')),
+  published INTEGER NOT NULL DEFAULT 0,
+  UNIQUE (user_id, name)
+)""",
+"""CREATE TABLE IF NOT EXISTS {subscriptions} (
+  user_id   INTEGER NOT NULL REFERENCES {users}(id) ON DELETE CASCADE,
+  plugin_id INTEGER NOT NULL REFERENCES {plugins}(id) ON DELETE CASCADE,
+  renew     INTEGER NOT NULL DEFAULT 0,
+  expire    TEXT    NOT NULL,
+  PRIMARY KEY (user_id, plugin_id)
+)""",
+"""CREATE TABLE IF NOT EXISTS {bots} (
+  id        INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id   INTEGER NOT NULL REFERENCES {users}(id) ON DELETE CASCADE,
+  plugin_id INTEGER NOT NULL REFERENCES {plugins}(id) ON DELETE CASCADE,
+  machine   TEXT    NOT NULL,
+  server_id INTEGER NULL
+)""",
+]
+
+[users]
+list = """SELECT u.id, u.name, u.lastname, u.email, u.phonenumber, u.joined,
+                 p.follow, p.simulate, p.develop, p.earn
+          FROM {users} u INNER JOIN {permissions} p ON u.id = p.user_id"""
+insert = """INSERT INTO {users} (name, lastname, email, phonenumber)
+            VALUES (:name, COALESCE(:lastname, ''), :email, :phonenumber)"""
+insert_permissions = """INSERT INTO {permissions} (user_id, follow, simulate, develop, earn)
+                        VALUES (:user_id, :follow, :simulate, :develop, :earn)"""
+
+[plugins]
+insert = """INSERT INTO {plugins} (user_id, name, source, machines, lib, version, price, published)
+            VALUES (:user_id, :name, :source, :machines, :lib, :version, :price, :published)"""
+by_id = """SELECT id, user_id, name, source, machines, lib, version, price, date, published
+           FROM {plugins} WHERE id = :id"""
+by_name = """SELECT id, user_id, name, source, machines, lib, version, price, date, published
+             FROM {plugins} WHERE user_id = :user_id AND name = :name"""
+all = """SELECT id, user_id, name, source, machines, lib, version, price, date, published FROM {plugins}"""
+save = """UPDATE {plugins} SET user_id = :user_id, name = :name, source = :source, machines = :machines,
+              lib = :lib, version = :version, price = :price, date = COALESCE(:date, date), published = :published
+          WHERE id = :id"""
+name = "SELECT name FROM {plugins} WHERE id = :id"
+lib = "SELECT name, lib FROM {plugins} WHERE id = :id"
+listings = """SELECT p.id, p.user_id AS owner_id, u.name AS owner_name, u.lastname AS owner_lastname,
+                     u.email AS owner_email, p.name, p.machines, p.version, p.price, p.date, p.published
+              FROM {plugins} p INNER JOIN {users} u ON u.id = p.user_id"""
+
+[subscriptions]
+insert = """INSERT INTO {subscriptions} (user_id, plugin_id, renew, expire)
+            VALUES (:user_id, :plugin_id, :renew, :expire)"""
+delete = "DELETE FROM {subscriptions} WHERE user_id = :user_id AND plugin_id = :plugin_id"
+by_plugin = "SELECT user_id, expire FROM {subscriptions} WHERE plugin_id = :plugin_id"
+
+[bots]
+insert = """INSERT INTO {bots} (user_id, plugin_id, machine, server_id)
+            VALUES (:user_id, :plugin_id, :machine, :server_id)"""
+delete = "DELETE FROM {bots} WHERE id = :id"
+by_id = "SELECT id, user_id, plugin_id, machine, server_id FROM {bots} WHERE id = :id"
+plugins_for_server = "SELECT DISTINCT plugin_id FROM {bots} WHERE server_id IS :server_id"
+for_plugin_server = """SELECT id, user_id, plugin_id, machine, server_id FROM {bots}
+                       WHERE plugin_id = :plugin_id AND server_id IS :server_id"""
+all = """SELECT b.id, b.user_id, b.plugin_id, p.name AS plugin_name, b.machine, b.server_id
+         FROM {bots} b INNER JOIN {plugins} p ON p.id = b.plugin_id ORDER BY b.id"""

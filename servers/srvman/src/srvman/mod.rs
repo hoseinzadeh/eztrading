@@ -1,6 +1,5 @@
 use com::chrono::NaiveDate;
-use com::mysql::prelude::Queryable;
-use com::mysql::{params, PooledConn};
+use com::db::{DbConfig, Store, Subscription};
 use com::net::{BotInfo,
     CodeSrvRep, CodeSrvReq, Connection, Handshake, JobId, JobSrvListReq, JobSrvRep, JobSrvReq,
     Packet, PluginId, Server, ServerConnection, SrvManError, SrvManListReq, SrvManRep, SrvManReq,
@@ -25,7 +24,7 @@ mod server;
 pub struct SrvMan {
     pub name: Option<String>,
     pub system: System,
-    pub database: Database,
+    pub database: DbConfig,
     pub servers: Servers,
 
     #[serde(skip)]
@@ -44,10 +43,7 @@ pub struct SrvMan {
     tasks: TaskManager,
 
     #[serde(skip)]
-    db_conn_str: String,
-
-    #[serde(skip)]
-    db: Option<PooledConn>,
+    db: Option<Box<dyn Store>>,
 
     /// The index a job server got when it was added (it is what the server reports as its `--id`)
     /// and its name in `system.toml`. Sorted by name, so it is the same after a restart.
@@ -63,14 +59,6 @@ pub struct System {
     pub http_port: u16,
     pub interval: u64,
     pub timeout: u64,
-}
-
-#[derive(Deserialize, Debug)]
-pub struct Database {
-    pub host: String,
-    pub port: u16,
-    pub user: String,
-    pub pswd: String,
 }
 
 #[derive(Deserialize, Debug)]
@@ -155,15 +143,12 @@ impl ServiceProvider {
 
 impl SrvMan {
     pub fn new() -> Result<Self, Status> {
-        use com::db::Database;
         let mut this: Self = convert!(toml::from_str(
             convert!(std::fs::read_to_string("system.toml"))?.as_str()
         ))?;
-        this.db_conn_str = format!(
-            "mysql://{}:{}@{}:{}/eztrading",
-            this.database.user, this.database.pswd, this.database.host, this.database.port
-        );
-        this.db = Some(Self::new_pool(&this.db_conn_str)?);
+        this.database = std::mem::take(&mut this.database).normalized()?;
+        this.db = Some(com::db::open(&this.database)?);
+        println!("Database: {}", this.database);
         let listener = com::listen!(&format!("{}:{}", this.system.host, this.system.port))?;
         this.ready.store(false, Ordering::Relaxed);
         this.conn = Some(Self::connect(
@@ -180,11 +165,20 @@ impl SrvMan {
             Duration::from_secs(this.system.timeout),
         );
 
-        let dbsrv = &this.database;
-        let db = format!(
-            "--db {}:{} --db-user {} --db-password {}",
-            dbsrv.host, dbsrv.port, dbsrv.user, dbsrv.pswd
-        );
+        // The servers get the database as a URL without the password; they read the password
+        // from their own environment or password file. A password written in system.toml is
+        // still passed on the command line, as before.
+        let mut db = format!("--db-url {}", shell_quote(&this.database.to_url()));
+        if let Some(p) = &this.database.password {
+            db += &format!(" --db-password {}", shell_quote(p));
+        }
+        if this.database.password.is_none() && this.database.password_file.is_none() {
+            eprintln!(
+                "Note: the database password is not in system.toml, so each server reads it from its own {} \
+                 environment variable (set `password_file` in [database] to read it from a file instead)",
+                this.database.password_env.as_deref().unwrap_or(com::db::config::DEFAULT_PASSWORD_ENV)
+            );
+        }
 
         let datasrv = &this.servers.datasrv;
         let datasrv_addr = format!("{}:{}", datasrv.host, datasrv.port);
@@ -206,7 +200,6 @@ impl SrvMan {
                 datasrv.exec.clone(),
                 "--ip".to_owned(),
                 datasrv_addr.clone(),
-                db.clone(),
                 apikey,
                 workspace,
                 datasrv.symbols.as_ref().map(|s| format!("--symbols {}", s.join(","))).unwrap_or_default(),
@@ -530,23 +523,10 @@ impl SrvMan {
         renew: bool,
         expire: NaiveDate,
     ) -> Result<SrvManRep, SrvManError> {
-        if let Some(db_conn) = &mut self.db {
-            db_conn
-                .exec_drop(
-                    r"INSERT INTO subscriptions (user_id, plugin_id, renew, expire)
-                VALUES (:user_id, :plugin_id, :renew, :expire)",
-                    params! {
-                        "user_id" => &user_id,
-                        "plugin_id" => &plugin_id,
-                        "renew" => &renew,
-                        "expire" => &expire,
-                    },
-                )
-                .map_err(|e| SrvManError::Err(failed!(e)))?;
-            Ok(SrvManRep::Successful)
-        } else {
-            Err(SrvManError::Err(failed!("No DB Connection")))
-        }
+        self.store()?
+            .subscribe(&Subscription { user_id, plugin_id, renew, expire })
+            .map_err(SrvManError::Err)?;
+        Ok(SrvManRep::Successful)
     }
 
     fn unsubscribe(
@@ -554,32 +534,23 @@ impl SrvMan {
         user_id: UserId,
         plugin_id: PluginId,
     ) -> Result<SrvManRep, SrvManError> {
-        if let Some(db_conn) = &mut self.db {
-            db_conn
-                .exec_drop(
-                    r"DELETE FROM subscriptions WHERE user_id=:user_id AND plugin_id=:plugin_id",
-                    params! {
-                        "user_id" => &user_id,
-                        "plugin_id" => &plugin_id,
-                    },
-                )
-                .map_err(|e| SrvManError::Err(failed!(e)))?;
-            Ok(SrvManRep::Successful)
-        } else {
-            Err(SrvManError::Err(failed!("No DB Connection")))
+        self.store()?.unsubscribe(user_id, plugin_id).map_err(SrvManError::Err)?;
+        Ok(SrvManRep::Successful)
+    }
+
+    fn store(&mut self) -> Result<&mut dyn Store, SrvManError> {
+        match self.db.as_mut() {
+            Some(db) => Ok(db.as_mut()),
+            None => Err(SrvManError::Err(failed!("No DB Connection"))),
         }
     }
 }
 
-impl com::db::Database for SrvMan {
-    fn db_conn(&mut self) -> &mut Option<PooledConn> {
-        &mut self.db
-    }
-
-    fn db_conn_str(&self) -> &str {
-        &self.db_conn_str
-    }
+/// Quote a value for the remote shell that runs a server's command line.
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
+
 
 impl SrvMan {
     /// The connection of any job server that is up (they all load the same plugins).
@@ -596,10 +567,7 @@ impl SrvMan {
         use com::db::User;
         match req {
             SrvManListReq::Users => {
-                let Some(conn) = self.db.as_mut() else {
-                    return Err(SrvManError::Err(failed!("No DB Connection")));
-                };
-                let mut users: Vec<User> = User::download_all(conn).map_err(SrvManError::Err)?.into_values().collect();
+                let mut users: Vec<User> = User::download_all(self.store()?).map_err(SrvManError::Err)?.into_values().collect();
                 users.sort_by_key(|u| u.id());
                 Ok(SrvManRep::Users(users))
             }
@@ -620,21 +588,16 @@ impl SrvMan {
                 Ok(SrvManRep::Clients(out))
             }
             SrvManListReq::Bots => {
-                let Some(conn) = self.db.as_mut() else {
-                    return Err(SrvManError::Err(failed!("No DB Connection")));
-                };
-                let rows: Vec<(u32, u32, u32, String, String, Option<u32>)> = conn
-                    .query("SELECT bots.id, bots.user_id, bots.plugin_id, plugins.name, bots.machine, bots.server_id FROM bots INNER JOIN plugins ON plugins.id = bots.plugin_id ORDER BY bots.id")
-                    .map_err(|e| SrvManError::Err(failed!(e)))?;
+                let bots = self.store()?.bots().map_err(SrvManError::Err)?;
                 Ok(SrvManRep::Bots(
-                    rows.into_iter()
-                        .map(|(id, user_id, plugin_id, plugin_name, json, server)| BotInfo {
-                            id,
-                            user_id,
-                            plugin_id,
-                            plugin_name,
-                            machine: serde_json::from_str::<com::data::Machine>(&json).map(|m| m.name).unwrap_or_default(),
-                            server,
+                    bots.into_iter()
+                        .map(|b| BotInfo {
+                            id: b.id,
+                            user_id: b.user_id,
+                            plugin_id: b.plugin_id,
+                            plugin_name: b.plugin_name.unwrap_or_default(),
+                            machine: serde_json::from_str::<com::data::Machine>(&b.machine).map(|m| m.name).unwrap_or_default(),
+                            server: b.server_id.and_then(|s| u32::try_from(s).ok()),
                         })
                         .collect(),
                 ))
@@ -689,13 +652,8 @@ impl Server for SrvMan {
             }
             SrvManReq::List(list) => self.list(list),
             SrvManReq::Stop(run_id) => {
-                let Some(conn) = self.db.as_mut() else {
-                    return Err(SrvManError::Err(failed!("No DB Connection")));
-                };
-                let server: Option<Option<u32>> = conn
-                    .exec_first("SELECT server_id FROM bots WHERE id = :id", params! { "id" => run_id })
-                    .map_err(|e| SrvManError::Err(failed!(e)))?;
-                let Some(server) = server else {
+                let bot = self.store()?.bot(*run_id).map_err(SrvManError::Err)?;
+                let Some(server) = bot.map(|b| b.server_id.and_then(|s| u32::try_from(s).ok())) else {
                     return Err(SrvManError::Err(failed!(format!("No bot {run_id} is running"))));
                 };
                 let target = match server {

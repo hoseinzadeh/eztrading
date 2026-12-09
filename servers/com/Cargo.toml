@@ -6,6 +6,14 @@ license.workspace = true
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
+[features]
+# Database drivers that ship with EZTrading. Turn off the ones you don't need with
+# `--no-default-features --features <list>`; other databases plug in through `com::db::register_backend`.
+default = ["mysql", "postgres", "sqlite"]
+mysql = ["dep:mysql", "dep:mysql_common"]
+postgres = ["dep:postgres", "dep:postgres-native-tls"]
+sqlite = ["dep:rusqlite"]
+
 [dependencies]
 bincode = { workspace = true }
 chrono = { workspace = true }
@@ -18,8 +26,14 @@ futures-channel = { workspace = true }
 futures-util = { workspace = true }
 libc = { workspace = true }
 memmap2 = { workspace = true }
-mysql = { workspace = true }
-mysql_common = { workspace = true }
+mysql = { workspace = true, optional = true }
+mysql_common = { workspace = true, optional = true }
+postgres = { workspace = true, optional = true }
+postgres-native-tls = { version = "0.5", optional = true }
+rusqlite = { workspace = true, optional = true }
+clap = { workspace = true }
+once_cell = { workspace = true }
+toml = { workspace = true }
 native-tls = { workspace = true }
 net2 = { workspace = true }
 num_cpus = { workspace = true }

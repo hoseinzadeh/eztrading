@@ -1,9 +1,8 @@
 use com::{
     api,
     chrono::Utc,
-    db::{self, Database},
+    db::{self, DbConfig, Store},
     dylib_file_extension,
-    mysql::{Transaction, PooledConn},
     net::{man::HeartBeat, *},
     status::Status, failed,
 };
@@ -17,21 +16,10 @@ pub struct CodeSrv {
     workspace: String,
     template_path: String,
     builder: String,
-    conn_string: String,
-    db: Option<PooledConn>,
+    db: Box<dyn Store>,
 }
 
 unsafe impl Send for CodeSrv {}
-
-impl Database for CodeSrv {
-    fn db_conn(&mut self) -> &mut Option<PooledConn> {
-        &mut self.db
-    }
-
-    fn db_conn_str(&self) -> &str {
-        self.conn_string.as_str()
-    }
-}
 
 impl CodeSrv {
     pub fn new(
@@ -39,12 +27,10 @@ impl CodeSrv {
         workspace: String,
         template_path: String,
         builder: String,
-        db_addr: String,
-        db_user: String,
-        db_pass: String,
+        db_config: DbConfig,
         srvman: Option<(String, usize)>,
     ) -> Result<Self, Status> {
-        let conn_string = format!("mysql://{db_user}:{db_pass}@{db_addr}/eztrading");
+        let db = db::open(&db_config)?;
         Ok(Self {
             conn: Self::connect(ServerConnection::AsServer(server), Handshake::CodeSrv(0))?,
             hb: if let Some(sys) = srvman {
@@ -55,13 +41,12 @@ impl CodeSrv {
             workspace,
             template_path,
             builder,
-            db: Some(Self::new_pool(&conn_string)?),
-            conn_string,
+            db,
         })
     }
 
     pub fn build(
-        txn: &mut Transaction,
+        txn: &mut dyn Store,
         workspace: &String,
         template_path: &String,
         builder: &String,
@@ -133,7 +118,7 @@ impl CodeSrv {
     }
 
     pub fn upload(
-        txn: &mut Transaction,
+        txn: &mut dyn Store,
         upload: Upload,
     ) -> Result<CodeSrvRep, CodeSrvError> {
         if let Some(pid) = upload.id {
@@ -219,7 +204,7 @@ impl Server for CodeSrv {
                 Ok(CodeSrvRep::Successful(0, "".into(), vec![]))
             }
             CodeSrvReq::Shutdown => Err(CodeSrvError::Shutdown),
-            CodeSrvReq::Build(plugin_id, publish, price, job_id) => self.txn(|txn| {
+            CodeSrvReq::Build(plugin_id, publish, price, job_id) => db::txn(self.db.as_mut(), |txn| {
                 Self::build(
                     txn,
                     &workspace,
@@ -232,7 +217,7 @@ impl Server for CodeSrv {
                 )
             }),
             CodeSrvReq::Upload(upload) => {
-                self.txn(|txn| Self::upload(txn, upload))
+                db::txn(self.db.as_mut(), |txn| Self::upload(txn, upload))
             }
         }
     }

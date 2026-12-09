@@ -2,8 +2,8 @@
 # Start or stop a local cluster (srvman starts datasrv, codesrv and jobsrv over SSH).
 #   scripts/cluster.sh up [SECONDS_TO_WAIT]   (default 15)
 #   scripts/cluster.sh down
-# Needs a built workspace (cargo build --workspace), system.toml in the repository root, MySQL/MariaDB
-# with db/schema.sql loaded, `ssh localhost` working without a password, and scripts that read
+# Needs a built workspace (cargo build --workspace), system.toml in the repository root, a database (see
+# docs/database.md), `ssh localhost` working without a password, and scripts that read
 # TWELVEDATA_API_URL / TWELVEDATA_WS_URL from the *ssh* environment if you use tools/fake_twelvedata.py
 # (see docs/cluster.md).
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
