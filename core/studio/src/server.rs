@@ -851,11 +851,11 @@ mod tests {
         atest::TestRequest::post().uri(uri).insert_header((header::HOST, "127.0.0.1:8787")).set_json(body)
     }
 
-    fn put(uri: &str, body: Value) -> atest::TestRequest {
+    fn put_doc(uri: &str, body: Value) -> atest::TestRequest {
         atest::TestRequest::put().uri(uri).insert_header((header::HOST, "127.0.0.1:8787")).set_json(body)
     }
 
-    fn delete(uri: &str) -> atest::TestRequest {
+    fn delete_at(uri: &str) -> atest::TestRequest {
         atest::TestRequest::delete().uri(uri).insert_header((header::HOST, "127.0.0.1:8787"))
     }
 
@@ -1140,35 +1140,35 @@ mod tests {
         // edit a connection, and add one with a non-secret value written in it
         let mut c = example("connections/tradier-sandbox.json");
         c["description"] = "edited".into();
-        let ok = atest::call_service(&app, put("/api/brokers/connections/tradier-sandbox", c.clone()).to_request()).await;
+        let ok = atest::call_service(&app, put_doc("/api/brokers/connections/tradier-sandbox", c.clone()).to_request()).await;
         assert_eq!(ok.status(), StatusCode::OK);
-        let wrong = atest::call_service(&app, put("/api/brokers/connections/other", c.clone()).to_request()).await;
+        let wrong = atest::call_service(&app, put_doc("/api/brokers/connections/other", c.clone()).to_request()).await;
         assert_eq!(wrong.status(), StatusCode::BAD_REQUEST);
         c["name"] = "mine".into();
         c["credentials"]["token"] = json!({"value": "pasted-token"});
-        let refused = atest::call_service(&app, put("/api/brokers/connections/mine", c.clone()).to_request()).await;
+        let refused = atest::call_service(&app, put_doc("/api/brokers/connections/mine", c.clone()).to_request()).await;
         assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "a secret's value is never stored");
         c["credentials"]["token"] = json!({"store": "tradier-token"});
         c["credentials"]["account"] = json!({"value": "VA123"});
-        let ok = atest::call_service(&app, put("/api/brokers/connections/mine", c).to_request()).await;
+        let ok = atest::call_service(&app, put_doc("/api/brokers/connections/mine", c).to_request()).await;
         assert_eq!(ok.status(), StatusCode::OK);
         let reserved = json!({"name": "schema", "mapping": "tradier", "credentials": {"token": "T", "account": "A"}});
-        assert_eq!(atest::call_service(&app, put("/api/brokers/connections/schema", reserved).to_request()).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(atest::call_service(&app, put_doc("/api/brokers/connections/schema", reserved).to_request()).await.status(), StatusCode::BAD_REQUEST);
         let l: Value = atest::call_and_read_body_json(&app, get("/api/brokers").to_request()).await;
         assert_eq!(l["brokers"].as_array().unwrap().len(), 2, "{l}");
         assert_eq!(l["brokers"][1]["description"], "edited");
 
         // a mapping in use stays until its connections go; then it can be removed
-        assert_eq!(atest::call_service(&app, delete("/api/brokers/mappings/tradier").to_request()).await.status(), StatusCode::CONFLICT);
+        assert_eq!(atest::call_service(&app, delete_at("/api/brokers/mappings/tradier").to_request()).await.status(), StatusCode::CONFLICT);
         for n in ["mine", "tradier-sandbox"] {
-            assert_eq!(atest::call_service(&app, delete(&format!("/api/brokers/connections/{n}")).to_request()).await.status(), StatusCode::OK);
+            assert_eq!(atest::call_service(&app, delete_at(&format!("/api/brokers/connections/{n}")).to_request()).await.status(), StatusCode::OK);
         }
-        assert_eq!(atest::call_service(&app, delete("/api/brokers/connections/mine").to_request()).await.status(), StatusCode::NOT_FOUND);
-        assert_eq!(atest::call_service(&app, delete("/api/brokers/mappings/tradier").to_request()).await.status(), StatusCode::OK);
+        assert_eq!(atest::call_service(&app, delete_at("/api/brokers/connections/mine").to_request()).await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(atest::call_service(&app, delete_at("/api/brokers/mappings/tradier").to_request()).await.status(), StatusCode::OK);
         assert_eq!(atest::call_service(&app, get("/api/brokers/mappings/tradier").to_request()).await.status(), StatusCode::NOT_FOUND);
 
         // a write from another web page is refused
-        let foreign = put("/api/brokers/mappings/tradier", example("mappings/tradier.json")).insert_header((header::ORIGIN, "https://evil.example")).to_request();
+        let foreign = put_doc("/api/brokers/mappings/tradier", example("mappings/tradier.json")).insert_header((header::ORIGIN, "https://evil.example")).to_request();
         assert!(atest::call_service(&app, foreign).await.status().is_client_error());
         st.live.shutdown();
     }
