@@ -51,4 +51,4 @@ to work on the compiler or the agent.
   `*.example` files and environment variables.
 
 By contributing you agree that your contribution is licensed under the
-project's [MIT license](LICENSE).
+project's [Sustainable Use License](LICENSE).

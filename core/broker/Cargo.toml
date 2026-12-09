@@ -2,6 +2,7 @@
 name = "broker"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
 description = "A small brokerage abstraction: one Broker trait, a deterministic paper broker, a declarative REST adapter and safety guards"
 
 [lib]
