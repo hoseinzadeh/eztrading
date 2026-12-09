@@ -8,7 +8,8 @@ use serde_json::{json, Value};
 
 const LANGUAGE_REFERENCE: &str = include_str!("../../../docs/sml-language.md");
 const EXAMPLE_THRESHOLD: &str = include_str!("../../../examples/threshold.sm");
-const MAX_SOURCE_BYTES: usize = 64 * 1024;
+/// The largest strategy the agent accepts unless configured otherwise.
+pub const DEFAULT_MAX_SOURCE_BYTES: usize = 64 * 1024;
 
 pub struct Config {
     pub max_turns: usize,
@@ -16,6 +17,14 @@ pub struct Config {
     /// privileges of the job server.
     pub allow_cpp: bool,
     pub verbose: bool,
+    /// The largest strategy (in bytes) the agent may accept.
+    pub max_source_bytes: usize,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config { max_turns: 12, allow_cpp: false, verbose: false, max_source_bytes: DEFAULT_MAX_SOURCE_BYTES }
+    }
 }
 
 pub enum Task<'a> {
@@ -220,8 +229,8 @@ fn run_tool(ctx: &Context, cfg: &Config, name: &str, input: &Value, outcome: &mu
 
 /// Rules enforced by the harness regardless of what the model decides.
 fn policy(source: &str, cfg: &Config) -> Option<String> {
-    if source.len() > MAX_SOURCE_BYTES {
-        return Some(format!("the strategy is larger than {MAX_SOURCE_BYTES} bytes"));
+    if source.len() > cfg.max_source_bytes {
+        return Some(format!("the strategy is larger than {} bytes", cfg.max_source_bytes));
     }
     if !cfg.allow_cpp && source.contains("{%") {
         return Some(
@@ -278,7 +287,7 @@ mod tests {
     }
 
     fn cfg() -> Config {
-        Config { max_turns: 5, allow_cpp: false, verbose: false }
+        Config { max_turns: 5, ..Config::default() }
     }
 
     fn ctx<'a>(llm: &'a Script) -> Context<'a> {

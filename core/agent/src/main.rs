@@ -25,9 +25,9 @@ struct Cli {
 
 #[derive(Args)]
 struct ModelOpts {
-    /// Claude model to use
-    #[arg(long, env = "EZT_AGENT_MODEL", default_value = "claude-opus-5-5")]
-    model: String,
+    /// The provider's id of the model to use
+    #[arg(long, env = "EZT_AGENT_MODEL")]
+    model: Option<String>,
 
     /// Reasoning effort: low, medium, high, xhigh or max (omit for the model default)
     #[arg(long, env = "EZT_AGENT_EFFORT")]
@@ -36,6 +36,10 @@ struct ModelOpts {
     /// Maximum model turns before giving up
     #[arg(long, default_value_t = 12)]
     max_turns: usize,
+
+    /// The largest strategy, in bytes, the agent may accept
+    #[arg(long, env = "EZT_AGENT_MAX_SOURCE_BYTES", default_value_t = agent::DEFAULT_MAX_SOURCE_BYTES)]
+    max_source_bytes: usize,
 
     /// Allow inline C++ ({% %}) in the result. Such strategies run as native code: review them.
     #[arg(long)]
@@ -137,8 +141,9 @@ fn real_main() -> Result<ExitCode, String> {
 
 fn run_agent(stdlib: &Path, checker: &Checker, opts: &ModelOpts, task: Task) -> Result<agent::Outcome, String> {
     let std_sm = read(&stdlib.join("std.sm"))?;
-    let llm = llm::Anthropic::from_env(&opts.model, opts.effort.clone())?;
-    let cfg = Config { max_turns: opts.max_turns, allow_cpp: opts.allow_cpp, verbose: opts.verbose };
+    let model = opts.model.as_deref().filter(|m| !m.trim().is_empty()).ok_or("name the model to use with --model or EZT_AGENT_MODEL")?;
+    let llm = llm::Anthropic::from_env(model, opts.effort.clone())?;
+    let cfg = Config { max_turns: opts.max_turns, allow_cpp: opts.allow_cpp, verbose: opts.verbose, max_source_bytes: opts.max_source_bytes };
     let ctx = Context { llm: &llm, validator: checker, stdlib: &std_sm };
     agent::run(&ctx, task, &cfg)
 }

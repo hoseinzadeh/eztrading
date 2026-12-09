@@ -31,7 +31,7 @@ pub(crate) mod stdlib;
 #[cfg(test)]
 mod lang_tests;
 
-pub use ai::AiMode;
+pub use ai::{for_backtest, AiMode, MAX_BACKTEST_CALLS};
 
 const MAX_STEPS: u64 = 50_000_000;
 const MAX_LOOP: usize = 10_000;
@@ -218,6 +218,9 @@ pub struct Backtest {
     pub logs: Vec<String>,
     /// Final state of every process instance.
     pub final_states: BTreeMap<String, String>,
+    /// AI calls the strategy made, and how many of them used their fallback.
+    pub ai_calls: u64,
+    pub ai_fallbacks: u64,
 }
 
 /// Shares or contracts held: negative for a short option. Prices are per share.
@@ -2130,6 +2133,8 @@ impl Engine {
             stats,
             warnings: self.st.warnings,
             logs: self.st.logs,
+            ai_calls: self.st.ai_calls,
+            ai_fallbacks: self.st.ai_fallbacks,
         }
     }
 }

@@ -46,7 +46,8 @@ pub struct ConnectionConfig {
     pub temperature: f64,
     #[serde(default = "d_timeout")]
     pub timeout_secs: u64,
-    #[serde(default)]
+    /// Rate, cost and size limits (stored as fields of the connection itself).
+    #[serde(default, flatten)]
     pub limits: Limits,
     /// The connection a strategy gets when it names none.
     #[serde(default)]
@@ -339,42 +340,79 @@ impl Registry {
         result
     }
 
-    /// The settings section for AI connections, for the Studio's settings
-    /// page: what can be set, with types, defaults and limits.
+    /// The settings section for AI connections, in the form a settings page
+    /// registers from JSON: one connection type ("backend") per provider
+    /// mapping, with the fields every connection shares. A connection's
+    /// values, as one JSON object with the mapping under `provider`,
+    /// deserialize into [`ConnectionConfig`] (the API key aside).
     pub fn schema(&self) -> Value {
-        let providers: Vec<Value> = self
+        let backends: Vec<Value> = self
             .providers()
             .0
             .values()
-            .map(|p| json!({"name": p.name, "description": p.description, "base_url": p.base_url, "key_required": p.key.required, "key_env": p.key.env}))
+            .map(|p| {
+                let mut key = json!({"key": "api_key", "label": "API key", "kind": "secret", "required": p.key.required,
+                    "help": "Kept on this server only, never shown again, and sent only to the address it was saved for."});
+                if let Some(env) = p.key.env.as_deref().filter(|e| !e.is_empty()) {
+                    key["env"] = json!(env);
+                }
+                json!({"name": p.name, "label": p.name, "help": format!("{} ({})", p.description, p.base_url), "fields": [key]})
+            })
             .collect();
+        let d = Limits::default();
         json!({
-            "id": "inference",
+            "section": "inference",
             "title": "AI / inference",
-            "description": "Connections that strategies can ask for a judgment (brain.ask, brain.choose, ...). Any HTTP inference API works once a provider mapping describes it.",
-            "collection": "connections",
-            "endpoint": "/api/inference/connections",
-            "providers": providers,
-            "fields": [
-                {"key": "name", "type": "string", "required": true, "pattern": "^[A-Za-z0-9_-]{1,64}$"},
-                {"key": "provider", "type": "choice", "required": true, "choices": "providers"},
-                {"key": "description", "type": "string"},
-                {"key": "base_url", "type": "url", "help": "Leave empty for the provider's own server. https://, or http:// to this machine or a private network."},
-                {"key": "model", "type": "string", "required": true},
-                {"key": "system", "type": "text", "help": "Instructions sent with every call."},
-                {"key": "max_tokens", "type": "integer", "default": d_max_tokens(), "min": 1, "max": 100000},
-                {"key": "temperature", "type": "number", "default": 0.0, "min": 0.0, "max": 2.0},
-                {"key": "timeout_secs", "type": "integer", "default": d_timeout(), "min": 1, "max": MAX_TIMEOUT_SECS},
-                {"key": "limits.calls_per_minute", "type": "integer", "default": 10, "min": 1},
-                {"key": "limits.calls_per_day", "type": "integer", "default": 500, "min": 1},
-                {"key": "limits.max_cost_per_day", "type": "number", "min": 0, "help": "Needs both prices."},
-                {"key": "limits.input_cost_per_mtok", "type": "number", "min": 0},
-                {"key": "limits.output_cost_per_mtok", "type": "number", "min": 0},
-                {"key": "limits.max_prompt_chars", "type": "integer", "default": 8000, "min": 100},
-                {"key": "default", "type": "boolean", "default": false},
-                {"key": "api_key", "type": "secret", "write_only": true, "help": "Kept on this server only and never shown again."}
-            ]
+            "help": "Connections that strategies can ask for a judgment (AI.ask, AI.choose, ...). Any HTTP inference API works once a provider mapping in inference-providers/ describes it.",
+            "key": "provider",
+            "multiple": true,
+            "backends": backends,
+            "common": [
+                {"key": "model", "label": "Model", "kind": "text", "required": true, "help": "The provider's id of the model."},
+                {"key": "base_url", "label": "Server address", "kind": "url", "help": "Leave empty for the provider's own server. https://, or http:// to this machine or a private network."},
+                {"key": "description", "label": "Description", "kind": "text"},
+                {"key": "system", "label": "Instructions", "kind": "text", "help": "Sent with every call on this connection."},
+                {"key": "max_tokens", "label": "Longest answer (tokens)", "kind": "integer", "default": d_max_tokens(), "min": 1, "max": 100000},
+                {"key": "temperature", "label": "Temperature", "kind": "number", "default": 0.0, "min": 0.0, "max": 2.0},
+                {"key": "timeout_secs", "label": "Timeout (seconds)", "kind": "integer", "default": d_timeout(), "min": 1, "max": MAX_TIMEOUT_SECS},
+                {"key": "calls_per_minute", "label": "Calls per minute", "kind": "integer", "default": d.calls_per_minute, "min": 1, "max": 100000},
+                {"key": "calls_per_day", "label": "Calls per day", "kind": "integer", "default": d.calls_per_day, "min": 1, "max": 10000000},
+                {"key": "max_prompt_chars", "label": "Longest question (characters)", "kind": "integer", "default": d.max_prompt_chars, "min": 100, "max": 1000000},
+                {"key": "input_cost_per_mtok", "label": "Price per million input tokens", "kind": "number", "min": 0.0},
+                {"key": "output_cost_per_mtok", "label": "Price per million output tokens", "kind": "number", "min": 0.0},
+                {"key": "max_cost_per_day", "label": "Most to spend per day", "kind": "number", "min": 0.0, "help": "Needs both prices."},
+                {"key": "default", "label": "Default connection", "kind": "bool", "default": false, "help": "Used when a strategy names no connection."}
+            ],
+            "actions": [{"id": "test_connection", "label": "Test connection"}]
         })
+    }
+
+    /// Asks one short question through a connection that may not be saved yet
+    /// (a settings page's Test button). `api_key` overrides the saved key.
+    /// Not counted toward the connection's limits.
+    pub fn try_config(&self, c: &ConnectionConfig, api_key: Option<&str>, prompt: &Prompt) -> Result<Answer, AiError> {
+        if let Some(m) = self.fakes.lock().unwrap().get(&c.name).cloned() {
+            return m.complete(prompt);
+        }
+        let spec = self.validate(c).map_err(AiError::Off)?;
+        let key = match api_key.filter(|k| !k.trim().is_empty()) {
+            Some(k) => Some(k.trim().to_owned()),
+            None => self.key_for(c, &spec).map(|(k, _)| k),
+        };
+        if spec.key.required && key.is_none() {
+            return Err(AiError::NoKey(c.name.clone()));
+        }
+        let model = HttpModel {
+            base_url: self.effective_base(c, &spec),
+            spec,
+            model: c.model.clone(),
+            system: c.system.clone(),
+            max_tokens: c.max_tokens,
+            temperature: c.temperature,
+            timeout: Duration::from_secs(c.timeout_secs.clamp(1, MAX_TIMEOUT_SECS)),
+            key,
+        };
+        model.complete(prompt)
     }
 }
 
@@ -505,7 +543,7 @@ mod tests {
         let (p, errors) = reg.providers();
         assert!(p.contains_key("my-llm") && p.contains_key("anthropic"));
         assert_eq!(errors.len(), 1);
-        assert!(reg.schema()["providers"].as_array().unwrap().iter().any(|v| v["name"] == "my-llm"));
+        assert!(reg.schema()["backends"].as_array().unwrap().iter().any(|v| v["name"] == "my-llm"));
     }
 
     #[test]

@@ -459,6 +459,11 @@ impl Manager {
         &self.brokers
     }
 
+    /// The AI connections, shared with the server so limits count every caller.
+    pub fn inference(&self) -> &Arc<ezt_inference::Registry> {
+        &self.inference
+    }
+
     /// Stops all new orders everywhere, pauses every deployment that trades through a
     /// brokerage and cancels its working orders. Positions are left alone (flatten is a
     /// separate, deliberate action). Returns the ids that were paused.

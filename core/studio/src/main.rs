@@ -90,7 +90,12 @@ async fn main() -> std::io::Result<()> {
     }
     // Restoring may talk to a brokerage (blocking HTTP), so it must not run on the async worker.
     let dir = args.dir.clone();
-    let live_manager = web::block(move || studio::live::Manager::open_with(&dir, brokers))
+    let inference = Arc::new(ezt_inference::Registry::from_process_env(&args.dir));
+    let ai_connections = inference.connections();
+    if !ai_connections.is_empty() {
+        println!("AI connections: {}", ai_connections.iter().map(|c| c.name.clone()).collect::<Vec<_>>().join(", "));
+    }
+    let live_manager = web::block(move || studio::live::Manager::open_full(&dir, brokers, inference))
         .await
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;

@@ -59,9 +59,10 @@ produces is financial advice.
 
 | Option | Environment | Default | Meaning |
 | --- | --- | --- | --- |
-| `--model` | `EZT_AGENT_MODEL` | `claude-opus-5-5` | Claude model. `claude-sonnet-5-5` is cheaper and usually enough for simple strategies. |
+| `--model` | `EZT_AGENT_MODEL` | none: required except for `check` | The provider's model id. A smaller model is cheaper and usually enough for simple strategies. |
 | `--effort` | `EZT_AGENT_EFFORT` | model default | `low`, `medium`, `high`, `xhigh`, `max`. |
 | `--max-turns` | | `12` | Model calls before giving up. Bounds the cost of a run. |
+| `--max-source-bytes` | `EZT_AGENT_MAX_SOURCE_BYTES` | `65536` | The largest strategy the agent may accept. |
 | `--allow-cpp` | | off | Permit inline C++ in the result. Review such output as code. |
 | `-v`, `--verbose` | | off | Print each tool call. |
 | `--compiler` | `EZT_COMPILER` | sibling `compile`, then `PATH` | SML compiler binary. |
