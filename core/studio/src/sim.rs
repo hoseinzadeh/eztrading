@@ -1860,6 +1860,27 @@ impl Engine {
         &self.st.warnings
     }
 
+    /// Says where a process's `every` does not do what it reads like on this series: a backtest
+    /// has one price per bar, so an interval finer than a bar, or one that is not a whole number
+    /// of bars, is rounded, and a process that `listen`s wakes on every bar whatever its interval.
+    fn note_intervals(&mut self) {
+        let bar = self.market.bar_secs;
+        let mut notes = vec![];
+        for inst in &self.instances {
+            let Some(ms) = inst.every_ms else { continue };
+            let secs = ms / 1000.0;
+            let (every, bar_text) = (ast::show_duration(secs), ast::show_duration(bar));
+            if inst.wakes_every_bar {
+                notes.push(format!("process `{}` has `every {every}` and also `listen`s, so in a backtest it wakes on every bar ({bar_text}) and the interval makes no difference; remove the `listen` for the interval to apply", inst.name));
+            } else if secs < bar * 0.999 {
+                notes.push(format!("process `{}` runs every {every}, but the bars are {bar_text} long, so it wakes once per bar and the interval makes no difference; use a bar size of {every} or smaller to simulate it", inst.name));
+            } else if ((secs / bar) - (secs / bar).round()).abs() > 1e-6 {
+                notes.push(format!("process `{}` runs every {every}, which is not a whole number of {bar_text} bars; it wakes every {} bar(s)", inst.name, inst.every));
+            }
+        }
+        self.st.warnings.extend(notes);
+    }
+
     /// Feeds the next bar of every symbol and runs one wake-up cycle.
     /// Switches to the wall clock: every later step must come through `step_at`.
     pub fn set_clock(&mut self, clock: Clock) {
@@ -2230,6 +2251,7 @@ pub fn backtest_with_ai(strat: &Strategy, market: &Market, cfg: &Config, ai: Opt
     market.validate().map_err(plain)?;
     let broker = bk::PaperBroker::new(cfg.initial_cash, cfg.fee_bps).with_options(cfg.options.clone());
     let mut engine = Engine::with_broker_and_ai(Arc::new(strat.clone()), &market.symbols(), market.bar_secs, cfg, Box::new(broker), ai)?;
+    engine.note_intervals();
     for i in 0..market.len() {
         let bars: BTreeMap<String, Bar> = market.series.iter().map(|(s, v)| (s.clone(), v[i].clone())).collect();
         engine.step(&bars)?;
@@ -2255,6 +2277,25 @@ mod tests {
 
     fn cfg(params: serde_json::Value) -> Config {
         Config { params: serde_json::from_value(params).unwrap(), ..Default::default() }
+    }
+
+    #[test]
+    fn a_backtest_says_when_an_interval_cannot_apply() {
+        let closes = [12.0, 11.0, 9.0, 9.5];
+        let market = |bar: f64| market_from_closes("TEST", &closes, bar);
+        let src = |every: &str, listen: &str| format!("machine M {{ init {{ launch (p, A); }} process p() every {every} {{ {listen} state A: goto A; }} }}");
+        let notes = |src: String, bar: f64| backtest(&parse(&src).unwrap(), &market(bar), &Config::default()).unwrap().warnings;
+        // The shipped example: `listen` and `every 5 min` on daily bars.
+        let w = notes(THRESHOLD.to_owned(), 86_400.0);
+        assert!(w.iter().any(|m| m.contains("also `listen`s") && m.contains("every 5 min")), "{w:?}");
+        // Finer than a bar, without listen.
+        let w = notes(src("5 min", ""), 86_400.0);
+        assert!(w.iter().any(|m| m.contains("once per bar") && m.contains("every 5 min") && m.contains("1 day")), "{w:?}");
+        // Not a whole number of bars.
+        let w = notes(src("90 min", ""), 3600.0);
+        assert!(w.iter().any(|m| m.contains("not a whole number") && m.contains("2 bar")), "{w:?}");
+        // Whole bars: nothing to say.
+        assert!(notes(src("2 hour", ""), 3600.0).iter().all(|m| !m.contains("process")));
     }
 
     #[test]
