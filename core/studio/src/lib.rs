@@ -1,6 +1,7 @@
 pub mod analyze;
 pub mod brokers;
 pub mod config;
+pub mod data_store;
 pub mod db_settings;
 pub mod cluster;
 pub mod config_store;

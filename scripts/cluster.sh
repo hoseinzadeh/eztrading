@@ -6,9 +6,10 @@
 # system.toml to use (default system.toml in the repository root). Server logs go to the
 # `log_dir` of system.toml on each machine.
 # Needs a built workspace (cargo build --workspace), system.toml in the repository root, a database (see
-# docs/database.md), and `ssh localhost` working without a password. To use
-# tools/fake_twelvedata.py, set TWELVEDATA_API_URL / TWELVEDATA_WS_URL under [env] in system.toml
-# (see docs/cluster.md).
+# docs/database.md), `ssh localhost` working without a password, and a market-data provider set up
+# for the data server (system.toml `provider` and `import`, or a record added in Studio). To run
+# without a real API, set the provider's *_URL variables to a local stand-in under [env] in
+# system.toml (see docs/cluster.md).
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 case "${1:-up}" in
   down)

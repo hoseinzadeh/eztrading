@@ -110,6 +110,8 @@ enum KeyCmd {
 }
 
 fn main() -> ExitCode {
+    // Kinds owned by other parts of the platform, so their records are checked here too.
+    com::db::data_config::register_kinds();
     match run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

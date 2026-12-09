@@ -37,8 +37,10 @@ Studio can keep deployments running on the server, on a simulated account or
 through a brokerage connection. It has no login:
 keep it on loopback (the default) or behind an authenticating proxy. Studio only
 accepts requests whose `Host` and `Origin` are its own and writes only as JSON, which
-protects a local instance from other web pages. The Twelve Data API key is read
-from the server's environment, never stored in a deployment and stripped from
-error messages. Brokerage secrets are `${NAME}` placeholders resolved from the environment and
+protects a local instance from other web pages. Market-data keys are named by a provider's mapping
+and read only from sources the user chose (the value saved in an owner-only
+file, an environment variable or a key file), only for the provider's own
+addresses; they are never stored in a deployment or sent to the browser, and are
+stripped from error messages (see docs/data-providers.md). Brokerage secrets are `${NAME}` placeholders resolved from the environment and
 redacted from errors. Real-money connections need `--allow-live`, limits and a typed
 confirmation; connection files are read-only for the web UI.

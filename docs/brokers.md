@@ -474,7 +474,7 @@ hold:
 1. the server was started with `--allow-live`;
 2. the connection has both `max_order_value` and `max_position_value` (its own or
    from the deployment);
-3. the deployment uses a real price feed (a broker or Twelve Data feed), not a
+3. the deployment uses a real price feed (a broker or market-data provider feed), not a
    simulated or replayed one;
 4. you type the connection's name in the Deploy dialog to confirm.
 

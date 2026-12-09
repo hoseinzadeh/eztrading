@@ -161,6 +161,15 @@ pub fn configure(cfg: &mut web::ServiceConfig, state: web::Data<AppState>) {
                 .route("/api/brokers/connections/{name}", web::delete().to(broker_connection_delete))
                 .route("/api/brokers/{name}/settings", web::get().to(brokers_settings))
                 .route("/api/brokers/{name}/test", web::post().to(brokers_test))
+                .route("/api/data-providers", web::get().to(data_list))
+                .route("/api/data-providers/schema", web::get().to(data_schema))
+                .route("/api/data-providers/import", web::post().to(data_import))
+                .route("/api/data-providers/{name}", web::get().to(data_get))
+                .route("/api/data-providers/{name}", web::put().to(data_save))
+                .route("/api/data-providers/{name}", web::delete().to(data_remove))
+                .route("/api/data-providers/{name}/test", web::post().to(data_test))
+                .route("/api/data-providers/{name}/keys/{key}", web::put().to(data_set_key))
+                .route("/api/data-providers/{name}/keys/{key}", web::delete().to(data_clear_key))
                 .route("/api/live", web::get().to(live_list))
                 .route("/api/live", web::post().to(live_deploy))
                 .route("/api/live/emergency-stop", web::post().to(live_emergency))
@@ -665,7 +674,7 @@ async fn live_list(state: web::Data<AppState>) -> ApiResult {
         "max_running": state.live.limits().max_running,
         "max_deployments": state.live.limits().max_deployments,
         "max_bars": state.live.limits().max_bars,
-        "twelvedata": std::env::var("TWELVEDATA_API_KEY").map_or(false, |k| !k.trim().is_empty()),
+        "data_providers": state.live.data().list(),
         "kill_switch": state.live.brokers().kill_switch().is_tripped(),
     })))
 }
@@ -848,6 +857,106 @@ async fn brokers_test(state: web::Data<AppState>, name: web::Path<String>, body:
     Ok(HttpResponse::Ok().json(json!({ "ok": steps.iter().all(|s| s.ok), "steps": steps })))
 }
 
+// ---- market-data providers -------------------------------------------------
+//
+// Nothing is built in: providers are imported (JSON) or written here, and kept with their key
+// settings in the platform database (key values encrypted with the master key). Key values are
+// never sent back.
+
+fn data_name(name: &str) -> Result<(), ApiError> {
+    if ezt_data::spec::valid_name(name) { Ok(()) } else { Err(ApiError::bad("invalid provider name")) }
+}
+
+async fn data_list(state: web::Data<AppState>) -> ApiResult {
+    let reg = state.live.data().clone();
+    let settings = web::block(move || reg.settings_schema()).await.map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(HttpResponse::Ok().json(json!({ "providers": state.live.data().list(), "settings": settings })))
+}
+
+async fn data_schema() -> ApiResult {
+    Ok(HttpResponse::Ok().json(ezt_data::Registry::schema()))
+}
+
+async fn data_get(state: web::Data<AppState>, name: web::Path<String>) -> ApiResult {
+    data_name(&name)?;
+    let spec = state.live.data().spec(&name).map_err(ApiError::not_found)?;
+    Ok(HttpResponse::Ok().json(json!({ "mapping": spec, "info": state.live.data().info(&name) })))
+}
+
+/// Creates or replaces a provider. The body is the mapping; its `name` must match the path.
+async fn data_save(state: web::Data<AppState>, name: web::Path<String>, body: web::Json<Value>) -> ApiResult {
+    data_name(&name)?;
+    let v = body.into_inner();
+    if v.get("name").and_then(Value::as_str) != Some(name.as_str()) {
+        return Err(ApiError::bad("the mapping's `name` must match the provider in the address"));
+    }
+    state.live.data().save(&v).map_err(ApiError::bad)?;
+    Ok(HttpResponse::Ok().json(state.live.data().info(&name)))
+}
+
+/// Imports one mapping or a list of them (the request body). Every mapping is checked before any
+/// is saved; one of the same name is replaced.
+async fn data_import(state: web::Data<AppState>, body: web::Json<Value>) -> ApiResult {
+    let text = body.into_inner().to_string();
+    let reg = state.live.data().clone();
+    let names = web::block(move || reg.import(&text)).await.map_err(|e| ApiError::internal(e.to_string()))?.map_err(ApiError::bad)?;
+    Ok(HttpResponse::Ok().json(json!({ "imported": names, "providers": state.live.data().list() })))
+}
+
+async fn data_remove(state: web::Data<AppState>, name: web::Path<String>) -> ApiResult {
+    data_name(&name)?;
+    state.live.data().remove(&name).map_err(ApiError::not_found)?;
+    Ok(HttpResponse::Ok().json(json!({ "ok": true })))
+}
+
+/// Where a key comes from: `{"value": "..."}` (saved here), `{"env": "VAR"}` (an environment
+/// variable of this server) or `{"file": "/path"}` (a file on this server).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyBody {
+    #[serde(default)]
+    value: Option<String>,
+    #[serde(default)]
+    env: Option<String>,
+    #[serde(default)]
+    file: Option<String>,
+}
+
+async fn data_set_key(state: web::Data<AppState>, path: web::Path<(String, String)>, body: web::Json<KeyBody>) -> ApiResult {
+    let (name, key) = path.into_inner();
+    data_name(&name)?;
+    let source = match body.into_inner() {
+        KeyBody { value: Some(v), env: None, file: None } => ezt_data::KeySource::Store(v),
+        KeyBody { value: None, env: Some(e), file: None } => ezt_data::KeySource::Env(e),
+        KeyBody { value: None, env: None, file: Some(f) } => ezt_data::KeySource::File(f),
+        _ => return Err(ApiError::bad("give one of `value`, `env` or `file`")),
+    };
+    let (reg, provider) = (state.live.data().clone(), name.clone());
+    web::block(move || reg.set_key_source(&provider, &key, &source)).await.map_err(|e| ApiError::internal(e.to_string()))?.map_err(ApiError::bad)?;
+    Ok(HttpResponse::Ok().json(state.live.data().info(&name)))
+}
+
+async fn data_clear_key(state: web::Data<AppState>, path: web::Path<(String, String)>) -> ApiResult {
+    let (name, key) = path.into_inner();
+    data_name(&name)?;
+    state.live.data().clear_key(&name, Some(&key)).map_err(ApiError::bad)?;
+    Ok(HttpResponse::Ok().json(state.live.data().info(&name)))
+}
+
+/// Asks the provider for a quote (or its latest bars) for one symbol.
+async fn data_test(state: web::Data<AppState>, name: web::Path<String>, body: web::Json<TestBody>) -> ApiResult {
+    let name = name.into_inner();
+    data_name(&name)?;
+    let symbol = body.into_inner().symbol.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).ok_or_else(|| ApiError::bad("give a `symbol` to test with"))?;
+    if !crate::feed::valid_symbol(&symbol) {
+        return Err(ApiError::bad("invalid symbol"));
+    }
+    let reg = state.live.data().clone();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let r = web::block(move || reg.test(&name, &symbol, now)).await.map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(HttpResponse::Ok().json(r))
+}
+
 /// Kill switch on, every brokerage deployment paused, working orders cancelled.
 async fn live_emergency(state: web::Data<AppState>) -> ApiResult {
     let manager = state.live.clone();
@@ -938,7 +1047,7 @@ async fn live_delete(state: web::Data<AppState>, id: web::Path<String>) -> ApiRe
 pub fn prepare_workspace(dir: &std::path::Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let has_strategies = std::fs::read_dir(dir)?.flatten().any(|e| e.file_name().to_string_lossy().ends_with(".sm"));
-    if !has_strategies && std::fs::read_dir(dir)?.flatten().all(|e| e.file_name() == ".studio" || e.file_name() == ".live") {
+    if !has_strategies && std::fs::read_dir(dir)?.flatten().all(|e| [".studio", ".live", ".secrets"].iter().any(|n| e.file_name() == *n)) {
         for (name, content) in [
             ("threshold.sm", include_str!("../../../examples/threshold.sm")),
             ("threshold.test.json", include_str!("../../../examples/threshold.test.json")),
@@ -952,6 +1061,7 @@ pub fn prepare_workspace(dir: &std::path::Path) -> std::io::Result<()> {
             std::fs::write(dir.join(name), content)?;
         }
     }
+    // No brokerage setups and no market-data providers are installed: the user imports or adds them in Settings.
     Ok(())
 }
 
@@ -992,12 +1102,18 @@ mod tests {
             model: "test-model".into(),
             stdlib: String::new(),
             allowed_hosts: vec!["studio.example".into()],
-            live: live::Manager::open_with(dir, Arc::new(brokers)).unwrap(),
+            live: test_manager(dir, brokers),
             cluster: crate::cluster::Cluster::new(None),
             settings,
         });
         config::wire(&st.settings, st.live.clone(), st.cluster.clone());
         st
+    }
+
+    /// A manager whose providers are kept in an in-memory database with a test master key.
+    fn test_manager(dir: &std::path::Path, brokers: crate::brokers::Brokers) -> Arc<live::Manager> {
+        let (data, _) = crate::data_store::for_tests();
+        live::Manager::open_full(dir, Arc::new(brokers), Default::default(), Arc::new(data)).unwrap()
     }
 
     macro_rules! app {
@@ -1299,6 +1415,81 @@ mod tests {
     }
 
     #[actix_web::test]
+    async fn data_providers_over_http() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), None);
+        let app = app!(st);
+        let req = |m: actix_web::http::Method, uri: &str| atest::TestRequest::default().method(m).uri(uri).insert_header((header::HOST, "127.0.0.1:8787"));
+        let (put, delete) = (actix_web::http::Method::PUT, actix_web::http::Method::DELETE);
+        const SECRET: &str = "tok-0123456789-secret";
+
+        let l: Value = atest::call_and_read_body_json(&app, get("/api/data-providers").to_request()).await;
+        assert_eq!(l["providers"], json!([]), "nothing is built in: {l}");
+        let example = |n: &str| -> Value { serde_json::from_str(&std::fs::read_to_string(format!("{}/../../examples/data-providers/{n}.json", env!("CARGO_MANIFEST_DIR"))).unwrap()).unwrap() };
+        for n in ["twelvedata", "tradier"] {
+            let r: Value = atest::call_and_read_body_json(&app, post("/api/data-providers/import", example(n)).to_request()).await;
+            assert_eq!(r["imported"], json!([n]), "{r}");
+        }
+        // An imported file can't make this server read its own variables or files.
+        for secret in [json!({"env": "HOME"}), json!({"file": "/etc/passwd"})] {
+            let doc = json!({"format": "eztrading-config", "version": 1, "configs": [], "secrets": {"data_provider/tradier/TRADIER_TOKEN": secret}});
+            let refused = atest::call_service(&app, post("/api/data-providers/import", doc).to_request()).await;
+            assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        }
+        let bad = atest::call_service(&app, post("/api/data-providers/import", json!({"name": "x"})).to_request()).await;
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+        let l: Value = atest::call_and_read_body_json(&app, get("/api/data-providers").to_request()).await;
+        let names: Vec<&str> = l["providers"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["tradier", "twelvedata"], "{l}");
+        assert_eq!(l["settings"]["section"], "data");
+        assert!(l["settings"]["mapping_schema"]["properties"]["quote"].is_object());
+
+        // A key typed in Settings is saved for the provider and never sent back.
+        let r: Value = atest::call_and_read_body_json(&app, req(put.clone(), "/api/data-providers/tradier/keys/TRADIER_TOKEN").set_json(json!({"value": SECRET})).to_request()).await;
+        assert_eq!(r["ready"], true, "{r}");
+        for uri in ["/api/data-providers", "/api/data-providers/tradier", "/api/live"] {
+            let body = atest::read_body(atest::call_service(&app, get(uri).to_request()).await).await;
+            assert!(!String::from_utf8_lossy(&body).contains(SECRET), "{uri}");
+        }
+        let store = st.live.data().config();
+        assert_eq!(store.secret(&ezt_data::config::secret_name("tradier", "TRADIER_TOKEN")).unwrap().as_deref(), Some(SECRET), "a value typed here is kept as an encrypted secret");
+        assert!(!store.get(ezt_data::config::KEYS, "tradier").unwrap().unwrap().to_string().contains(SECRET), "the key record only refers to it");
+        let bad_key = atest::call_service(&app, req(put.clone(), "/api/data-providers/tradier/keys/HOME").set_json(json!({"value": "x"})).to_request()).await;
+        assert_eq!(bad_key.status(), StatusCode::BAD_REQUEST, "only keys the mapping declares");
+        // ...or read from an environment variable or a file the user names.
+        let file = dir.path().join("token.txt");
+        std::fs::write(&file, SECRET).unwrap();
+        let r: Value = atest::call_and_read_body_json(&app, req(put.clone(), "/api/data-providers/tradier/keys/TRADIER_TOKEN").set_json(json!({"file": file.to_str().unwrap()})).to_request()).await;
+        assert_eq!((r["ready"].clone(), r["keys"][0]["origin"].clone()), (json!(true), json!("file")), "{r}");
+        assert!(!r.to_string().contains(SECRET));
+        let two = atest::call_service(&app, req(put.clone(), "/api/data-providers/tradier/keys/TRADIER_TOKEN").set_json(json!({"env": "X", "file": "/x"})).to_request()).await;
+        assert_eq!(two.status(), StatusCode::BAD_REQUEST);
+        let r: Value = atest::call_and_read_body_json(&app, req(put.clone(), "/api/data-providers/tradier/keys/TRADIER_TOKEN").set_json(json!({"env": "EZT_TEST_UNSET_TOKEN"})).to_request()).await;
+        assert_eq!(r["ready"], false, "{r}");
+        assert!(r["keys"][0]["note"].as_str().unwrap().contains("EZT_TEST_UNSET_TOKEN is not set"), "{r}");
+        let r: Value = atest::call_and_read_body_json(&app, req(delete.clone(), "/api/data-providers/tradier/keys/TRADIER_TOKEN").to_request()).await;
+        assert_eq!(r["ready"], false);
+
+        // Add, test, and remove a provider of one's own.
+        let demo = json!({"name": "demo", "base_url": "http://127.0.0.1:1", "quote": {"path": "/q", "query": {"s": "{symbol}"}, "map": {"last": "p"}}});
+        let mismatch = atest::call_service(&app, req(put.clone(), "/api/data-providers/other").set_json(demo.clone()).to_request()).await;
+        assert_eq!(mismatch.status(), StatusCode::BAD_REQUEST);
+        let r: Value = atest::call_and_read_body_json(&app, req(put.clone(), "/api/data-providers/demo").set_json(demo).to_request()).await;
+        assert_eq!((r["name"].clone(), r["ready"].clone(), r["quotes"].clone()), (json!("demo"), json!(true), json!(true)), "{r}");
+        let t: Value = atest::call_and_read_body_json(&app, post("/api/data-providers/demo/test", json!({"symbol": "ACME"})).to_request()).await;
+        assert_eq!(t["ok"], false, "nothing listens there: {t}");
+        let no_symbol = atest::call_service(&app, post("/api/data-providers/demo/test", json!({})).to_request()).await;
+        assert_eq!(no_symbol.status(), StatusCode::BAD_REQUEST);
+        let got: Value = atest::call_and_read_body_json(&app, get("/api/data-providers/demo").to_request()).await;
+        assert_eq!(got["mapping"]["base_url"], "http://127.0.0.1:1");
+        assert_eq!(atest::call_service(&app, req(delete.clone(), "/api/data-providers/demo").to_request()).await.status(), StatusCode::OK);
+        assert_eq!(atest::call_service(&app, get("/api/data-providers/demo").to_request()).await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(atest::call_service(&app, get("/api/data-providers/..%2Fx").to_request()).await.status(), StatusCode::BAD_REQUEST);
+        let schema: Value = atest::call_and_read_body_json(&app, get("/api/data-providers/schema").to_request()).await;
+        assert!(schema["properties"]["history"].is_object());
+    }
+
+    #[actix_web::test]
     async fn brokerage_connections_over_http() {
         use ezt_broker::fake::{FakeServer, Flavor};
         let fake = FakeServer::start(Flavor::Alpaca, "key-123", "", 50_000.0);
@@ -1498,9 +1689,21 @@ mod tests {
         assert_eq!(r.status(), StatusCode::BAD_REQUEST);
         let msg: Value = atest::read_body_json(r).await;
         assert!(msg["error"].as_str().unwrap().contains("syntax error on line 2"), "{msg}");
-        // Twelve Data without a key is a clear 400, not a crash
+        // A provider without its key, or one that does not exist, is a clear 400, not a crash
         std::env::remove_var("TWELVEDATA_API_KEY");
         let r = atest::call_service(&app, post("/api/live", deploy_body(json!({"kind": "twelve_data", "symbols": ["AAPL"]}))).to_request()).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let r = atest::call_service(&app, post("/api/live", deploy_body(json!({"kind": "data", "provider": "tradier", "symbols": ["AAPL"], "bar_size": "5min"}))).to_request()).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let msg: Value = atest::read_body_json(r).await;
+        assert!(msg["error"].as_str().unwrap().contains("import its mapping"), "nothing is built in: {msg}");
+        let tradier: Value = serde_json::from_str(&std::fs::read_to_string(format!("{}/../../examples/data-providers/tradier.json", env!("CARGO_MANIFEST_DIR"))).unwrap()).unwrap();
+        assert_eq!(atest::call_service(&app, post("/api/data-providers/import", tradier).to_request()).await.status(), StatusCode::OK);
+        let r = atest::call_service(&app, post("/api/live", deploy_body(json!({"kind": "data", "provider": "tradier", "symbols": ["AAPL"], "bar_size": "5min"}))).to_request()).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let msg: Value = atest::read_body_json(r).await;
+        assert!(msg["error"].as_str().unwrap().contains("TRADIER_TOKEN"), "{msg}");
+        let r = atest::call_service(&app, post("/api/live", deploy_body(json!({"kind": "data", "provider": "nope", "symbols": ["AAPL"]}))).to_request()).await;
         assert_eq!(r.status(), StatusCode::BAD_REQUEST);
         // unknown deployment / action
         assert_eq!(atest::call_service(&app, post("/api/live/nope/pause", json!({})).to_request()).await.status(), StatusCode::NOT_FOUND);
@@ -1536,7 +1739,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().join("ws");
         prepare_workspace(&ws).unwrap();
-        assert_eq!(std::fs::read_dir(&ws).unwrap().count(), 8, "eight example files, and no brokerage setups");
+        assert_eq!(std::fs::read_dir(&ws).unwrap().count(), 8, "eight example files, and no brokerage setups or market-data providers");
         std::fs::remove_file(ws.join("momentum.sm")).unwrap();
         prepare_workspace(&ws).unwrap();
         assert!(!ws.join("momentum.sm").exists(), "existing workspaces are left alone");

@@ -8,14 +8,14 @@ tested.
 ```
 Studio / CLI ──► srvman ──ssh──► starts datasrv, codesrv, jobsrv (any number, on any machines)
                   │ │ │
-                  │ │ └──► jobsrv ◄── prices ── datasrv ◄── Twelve Data (REST + websocket)
+                  │ │ └──► jobsrv ◄── prices ── datasrv ◄── data provider (REST + websocket)
                   │ └────► codesrv   compiles SML → C++ → a plugin (.so), stores it in the database
-                  └──────► database  users, plugins, subscriptions, bots
+                  └──────► database  users, plugins, subscriptions, bots, data providers
 ```
 
 * **srvman** reads `system.toml`, starts the other servers over SSH, restarts the ones that die,
   and is the single address clients talk to (default port 2022).
-* **datasrv** streams prices (Twelve Data) to every job server that asked for a symbol.
+* **datasrv** streams prices (from a provider mapping: Twelve Data, Tradier or your own) to every job server that asked for a symbol.
 * **codesrv** turns an uploaded strategy into a plugin with `compile` + `g++` and stores it.
 * **jobsrv** loads plugins, launches machines (bots) with their parameters, feeds them prices and
   restarts the bots stored for it after a restart.
@@ -53,8 +53,12 @@ You need: Rust, `g++` (C++20), `clang`, OpenSSL, `ssh`, and a database: MySQL/Ma
 
 4. **Configure**: copy `system.example.toml` to `system.toml` in the repository root, fill in the database,
    your user, and **absolute paths** (the commands run in the SSH user's home directory).
-   Set the data server's `apikey` (or `TWELVEDATA_API_KEY`) and the `symbols` it streams: bots can only
-   listen to symbols the data server streams.
+   Nothing is built in: set the data server's `provider` (a name you choose) and the `symbols` it
+   streams (both required; bots can only listen to symbols the data server streams). The provider is
+   a record in the database: add it in Studio's Market data settings, with `ezt-db import`, or with
+   `import` in `system.toml` (an import file; examples in `examples/data-providers/`, see
+   [data-providers.md](data-providers.md)). Its key is stored encrypted in the database, or read from
+   a file or variable named in `[servers.datasrv.keys]`.
    Keep the database password out of `system.toml`: put it in a file readable only by your user
    (`chmod 600`) on every machine and set `password_file` in `[database]`, or set
    `EZTRADING_DB_PASSWORD` where you start srvman and add `EZTRADING_DB_PASSWORD = "${EZTRADING_DB_PASSWORD}"`
@@ -70,8 +74,8 @@ You need: Rust, `g++` (C++20), `clang`, OpenSSL, `ssh`, and a database: MySQL/Ma
    cargo run -p cli -- -s 127.0.0.1:2022
    ```
 
-   Without a Twelve Data account you can use the local stand-in
-   (`pip install websockets; python3 tools/fake_twelvedata.py`) and tell the data server where it is with
+   To try it without a provider account, import `examples/data-providers/twelvedata.json`, run its
+   local stand-in (`pip install websockets; python3 tools/fake_twelvedata.py`) and tell the data server where it is with
    `TWELVEDATA_API_URL = "http://127.0.0.1:3030"` and `TWELVEDATA_WS_URL = "ws://127.0.0.1:3030"`
    under `[env]` (or `[servers.datasrv.env]`) in `system.toml`. The stand-in imitates the shape of the
    API; it is not the service.
@@ -93,11 +97,12 @@ themselves:
 | `[env]` | | Environment variables for every server, e.g. `EZT_LISTEN_BACKLOG` |
 | `[servers.<kind>.env]` | | Environment variables for one server (`[servers.jobsrv.1.env]`) |
 
-**Secrets do not go on command lines.** srvman hands the database password and the data server's
-API key to each server as environment variables (`EZTRADING_DB_PASSWORD` when the password is in
-`system.toml`, `EZTRADING_MASTER_KEY` when srvman has one, `TWELVEDATA_API_KEY`),
+**Secrets do not go on command lines.** srvman hands the database password and the master key
+to each server as environment variables (`EZTRADING_DB_PASSWORD` when the password is in
+`system.toml`, `EZTRADING_MASTER_KEY` when srvman has one, and any data-provider key written as a
+value in `[servers.datasrv.keys]`),
 together with the `env` tables, over the ssh connection's standard input. They no longer show in
-`ps` on the server machines or in ssh logs. An `apikey` or `env` value written as `"${NAME}"` is
+`ps` on the server machines or in ssh logs. An `env` value written as `"${NAME}"` is
 copied from srvman's own environment, so it doesn't have to be in `system.toml`.
 
 Every server's listen backlog is `EZT_LISTEN_BACKLOG` (default 128; it used to be 2, which refused

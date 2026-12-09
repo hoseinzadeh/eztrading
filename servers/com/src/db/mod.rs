@@ -14,6 +14,7 @@
 
 pub mod config;
 pub mod configs;
+pub mod data_config;
 pub mod drivers;
 mod plugin;
 pub mod registry;
@@ -36,4 +37,5 @@ pub use store::{
 pub use user::*;
 pub use value::{Params, Row, Value};
 pub use settings_store::DbSettingsStore;
+pub use data_config::DataConfig;
 pub use vault::{MasterKey, Vault};

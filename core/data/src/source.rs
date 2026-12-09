@@ -1,0 +1,552 @@
+//! A connected provider: a mapping plus resolved keys, ready to fetch history,
+//! quotes and market hours over HTTP.
+
+use crate::barsize::BarSize;
+use crate::json::{self, matches, number, pick, text};
+use crate::keys::Keys;
+use crate::spec::{host_of, HistoryEndpoint, Page, Request, Spec};
+use crate::time;
+use reqwest::blocking::Client;
+use reqwest::Method;
+use serde::Serialize;
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorKind {
+    /// The mapping is wrong or asks for something it does not describe.
+    Config,
+    /// A key is missing or the provider refused it.
+    Auth,
+    /// The provider could not be reached or answered with a server error.
+    Network,
+    /// The provider answered with an error.
+    Provider,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Error {
+    pub kind: ErrorKind,
+    pub message: String,
+}
+
+impl Error {
+    pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
+        Self { kind, message: message.into() }
+    }
+    fn config(m: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Config, m)
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Error {}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// One bar. `time` is the bar's start (unix seconds, UTC).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Bar {
+    pub time: i64,
+    pub open: f64,
+    pub high: f64,
+    pub low: f64,
+    pub close: f64,
+    pub volume: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct History {
+    pub bars: Vec<Bar>,
+    /// Descriptive fields the mapping's `meta` asked for (exchange, currency...).
+    pub meta: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Quote {
+    pub last: Option<f64>,
+    pub bid: Option<f64>,
+    pub ask: Option<f64>,
+    pub open: Option<f64>,
+    pub high: Option<f64>,
+    pub low: Option<f64>,
+    pub close: Option<f64>,
+    pub volume: Option<f64>,
+    pub time: Option<i64>,
+}
+
+impl Quote {
+    /// The last trade, or the middle of bid and ask.
+    pub fn price(&self) -> Option<f64> {
+        self.last.filter(|p| *p > 0.0).or_else(|| match (self.bid, self.ask) {
+            (Some(b), Some(a)) if b > 0.0 && a > 0.0 => Some((a + b) / 2.0),
+            _ => None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct MarketInfo {
+    pub name: String,
+    pub code: Option<String>,
+    pub country: Option<String>,
+    pub open: bool,
+    pub opens_at: Option<i64>,
+    pub closes_at: Option<i64>,
+}
+
+/// Most pages fetched for one history request.
+const MAX_PAGES: usize = 200;
+
+pub struct Source {
+    spec: Spec,
+    base: String,
+    hosts: Vec<String>,
+    stream_url: Option<String>,
+    headers: BTreeMap<String, String>,
+    query: BTreeMap<String, String>,
+    stream_headers: BTreeMap<String, String>,
+    stream_query: BTreeMap<String, String>,
+    secrets: Vec<String>,
+    /// Key values under `$NAME`, for `${NAME}` in endpoint templates.
+    key_vars: BTreeMap<String, String>,
+    tz: chrono_tz::Tz,
+    client: Mutex<Option<Client>>,
+    last_request: Mutex<Option<Instant>>,
+}
+
+/// The URL to use: the first set `*_URL` override, else the mapping's.
+fn effective_url(mapped: &str, overrides: &[String], keys: &Keys) -> (String, bool) {
+    for n in overrides {
+        if let Some(v) = keys.env(n) {
+            return (v.trim().trim_end_matches('/').to_owned(), true);
+        }
+    }
+    (mapped.trim_end_matches('/').to_owned(), false)
+}
+
+/// Replace the scheme and host of `url` with those of `origin` (keeping its path).
+fn rebase(url: &str, origin: &str) -> String {
+    match (url::Url::parse(url), url::Url::parse(origin)) {
+        (Ok(u), Ok(o)) => {
+            let mut path = o.path().trim_end_matches('/').to_owned();
+            path.push_str(u.path());
+            format!("{}://{}{}", o.scheme(), o.host_str().map(|h| match o.port() { Some(p) => format!("{h}:{p}"), None => h.to_owned() }).unwrap_or_default(), path)
+        }
+        _ => url.to_owned(),
+    }
+}
+
+fn substitute(s: &str, keys: &BTreeMap<String, String>) -> String {
+    let mut out = s.to_owned();
+    for (k, v) in keys {
+        out = out.replace(&format!("${{{k}}}"), v);
+    }
+    out
+}
+
+impl Source {
+    /// Where this provider's requests would go, and which of those hosts the user set
+    /// through their own `*_URL` environment variables.
+    pub fn hosts(spec: &Spec, keys: &Keys) -> (Vec<String>, Vec<String>) {
+        let mut hosts = vec![];
+        let mut user = vec![];
+        let (base, o1) = effective_url(&spec.base_url, &spec.base_url_env, keys);
+        if let Some(h) = host_of(&base) {
+            if o1 {
+                user.push(h.clone());
+            }
+            hosts.push(h);
+        }
+        if let Some(s) = &spec.stream {
+            let (origin, o2) = effective_url(&s.url, &s.url_env, keys);
+            let url = if o2 { rebase(&s.url, &origin) } else { s.url.clone() };
+            if let Some(h) = host_of(&url) {
+                if o2 && !user.contains(&h) {
+                    user.push(h.clone());
+                }
+                if !hosts.contains(&h) {
+                    hosts.push(h);
+                }
+            }
+        }
+        (hosts, user)
+    }
+
+    /// Resolve keys and get ready to talk to the provider. No request is made.
+    pub fn connect(spec: &Spec, keys: &Keys) -> Result<Source> {
+        let (base, _) = effective_url(&spec.base_url, &spec.base_url_env, keys);
+        if !(base.starts_with("https://") || base.starts_with("http://")) || host_of(&base).is_none() {
+            return Err(Error::config(format!("{}: the base URL from the environment is not an http(s) URL", spec.name)));
+        }
+        let (hosts, user_hosts) = Self::hosts(spec, keys);
+        let values = keys.resolve(spec, &hosts, &user_hosts).map_err(|e| Error::new(ErrorKind::Auth, e))?;
+        let secrets: Vec<String> = values.values().filter(|v| v.len() >= 4).cloned().collect();
+        let sub = |m: &BTreeMap<String, String>| m.iter().map(|(k, v)| (k.clone(), substitute(v, &values))).collect::<BTreeMap<_, _>>();
+        let stream_url = spec.stream.as_ref().map(|s| {
+            let (origin, o) = effective_url(&s.url, &s.url_env, keys);
+            if o { rebase(&s.url, &origin) } else { s.url.clone() }
+        });
+        let tz = spec.time_zone.as_deref().unwrap_or("UTC").parse().map_err(|_| Error::config("bad time_zone"))?;
+        Ok(Source {
+            base,
+            hosts,
+            stream_url,
+            headers: sub(&spec.headers),
+            query: sub(&spec.query),
+            stream_headers: spec.stream.as_ref().map(|s| sub(&s.headers)).unwrap_or_default(),
+            stream_query: spec.stream.as_ref().map(|s| sub(&s.query)).unwrap_or_default(),
+            secrets,
+            key_vars: values.iter().map(|(k, v)| (format!("${k}"), v.clone())).collect(),
+            tz,
+            spec: spec.clone(),
+            client: Mutex::new(None),
+            last_request: Mutex::new(None),
+        })
+    }
+
+    pub fn spec(&self) -> &Spec {
+        &self.spec
+    }
+
+    pub fn name(&self) -> &str {
+        &self.spec.name
+    }
+
+    pub fn hosts_in_use(&self) -> &[String] {
+        &self.hosts
+    }
+
+    pub(crate) fn tz(&self) -> chrono_tz::Tz {
+        self.tz
+    }
+
+    /// Replaces every key value in `s` with `***`.
+    pub fn redact(&self, mut s: String) -> String {
+        for sec in &self.secrets {
+            s = s.replace(sec.as_str(), "***");
+            let enc = json::encode(sec);
+            if enc != *sec {
+                s = s.replace(&enc, "***");
+            }
+        }
+        s
+    }
+
+    pub(crate) fn key_vars(&self) -> impl Iterator<Item = (&String, &String)> {
+        self.key_vars.iter()
+    }
+
+    pub(crate) fn stream_target(&self) -> Option<(String, &BTreeMap<String, String>, &BTreeMap<String, String>)> {
+        self.stream_url.clone().map(|u| (u, &self.stream_query, &self.stream_headers))
+    }
+
+    // ---- HTTP -------------------------------------------------------------
+
+    fn client(&self) -> Result<Client> {
+        let mut g = self.client.lock().unwrap_or_else(|p| p.into_inner());
+        if g.is_none() {
+            let t = Duration::from_secs(self.spec.timeout_secs.unwrap_or(15).clamp(1, 120));
+            let c = Client::builder()
+                .timeout(t)
+                .connect_timeout(Duration::from_secs(5))
+                // A redirect could carry the key to another host.
+                .redirect(reqwest::redirect::Policy::none())
+                .user_agent("ezt-data/0.1")
+                .build()
+                .map_err(|e| Error::new(ErrorKind::Network, format!("http client: {e}")))?;
+            *g = Some(c);
+        }
+        Ok(g.as_ref().expect("just set").clone())
+    }
+
+    fn throttle(&self) {
+        let Some(ms) = self.spec.min_request_interval_ms.filter(|m| *m > 0) else { return };
+        let mut g = self.last_request.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(last) = *g {
+            let gap = Duration::from_millis(ms);
+            let since = last.elapsed();
+            if since < gap {
+                std::thread::sleep(gap - since);
+            }
+        }
+        *g = Some(Instant::now());
+    }
+
+    fn url(&self, r: &Request, vars: &BTreeMap<&str, String>) -> Result<String> {
+        let mut enc: BTreeMap<&str, String> = vars.iter().map(|(k, v)| (*k, json::encode(v))).collect();
+        for (k, v) in &self.key_vars {
+            enc.insert(k.as_str(), json::encode(v));
+        }
+        let mut url = json::render(&r.path, &enc).map_err(Error::config)?;
+        if url.starts_with("http://") || url.starts_with("https://") {
+            // Absolute paths were checked against the mapping's host; with an override, keep to it.
+            if host_of(&url) != host_of(&self.spec.base_url) {
+                return Err(Error::config("an absolute path must be on the provider's host"));
+            }
+            if self.base != self.spec.base_url.trim_end_matches('/') {
+                url = rebase(&url, &self.base);
+            }
+        } else if url.starts_with('/') {
+            url = format!("{}{}", self.base, url);
+        } else {
+            url = format!("{}/{}", self.base, url);
+        }
+        let mut first = !url.contains('?');
+        let mut add = |k: &str, v: &str| {
+            url.push(if first { '?' } else { '&' });
+            first = false;
+            url.push_str(&json::encode(k));
+            url.push('=');
+            url.push_str(v);
+        };
+        for (k, v) in &r.query {
+            let v = json::render(v, &enc).map_err(Error::config)?;
+            if !v.is_empty() {
+                add(k, &v);
+            }
+        }
+        for (k, v) in &self.query {
+            if !r.query.contains_key(k) {
+                add(k, &json::encode(v));
+            }
+        }
+        Ok(url)
+    }
+
+    /// One request; GETs are retried once on a transport failure or a 5xx.
+    pub(crate) fn call(&self, r: &Request, vars: &BTreeMap<&str, String>) -> Result<Value> {
+        let url = self.url(r, vars)?;
+        let method = Method::from_bytes(r.method.to_uppercase().as_bytes()).map_err(|_| Error::config("bad method"))?;
+        let body = match &r.body {
+            Some(b) => {
+                let mut all = vars.clone();
+                for (k, v) in &self.key_vars {
+                    all.insert(k.as_str(), v.clone());
+                }
+                Some(json::render_value(b, &all).map_err(Error::config)?)
+            }
+            None => None,
+        };
+        let attempts = if method == Method::GET { 2 } else { 1 };
+        let mut last = Error::new(ErrorKind::Network, "no attempt made");
+        for _ in 0..attempts {
+            self.throttle();
+            let mut rq = self.client()?.request(method.clone(), &url);
+            for (k, v) in &self.headers {
+                rq = rq.header(k, v);
+            }
+            if let Some(b) = &body {
+                rq = rq.json(b);
+            }
+            let resp = match rq.send() {
+                Ok(r) => r,
+                Err(e) => {
+                    last = Error::new(ErrorKind::Network, self.redact(format!("{}: cannot reach the provider: {}", self.spec.name, e.without_url())));
+                    continue;
+                }
+            };
+            let status = resp.status();
+            let txt = resp.text().unwrap_or_default();
+            let parsed: Option<Value> = serde_json::from_str(&txt).ok();
+            if let (Some(v), Some(cond)) = (&parsed, self.spec.errors.no_data.as_deref()) {
+                if matches(v, cond) {
+                    return Ok(Value::Null);
+                }
+            }
+            let api_msg = parsed.as_ref().and_then(|v| self.error_message(v));
+            if status.is_server_error() {
+                last = Error::new(ErrorKind::Network, self.redact(format!("{}: HTTP {status}{}", self.spec.name, api_msg.map(|m| format!(": {m}")).unwrap_or_default())));
+                continue;
+            }
+            if status.is_redirection() {
+                return Err(Error::new(ErrorKind::Provider, format!("{}: the provider answered with a redirect (HTTP {status}); check base_url", self.spec.name)));
+            }
+            if !status.is_success() {
+                let detail = api_msg.or_else(|| Some(txt.trim().chars().take(200).collect::<String>()).filter(|s| !s.is_empty())).unwrap_or_else(|| status.to_string());
+                let kind = if status.as_u16() == 401 || status.as_u16() == 403 { ErrorKind::Auth } else { ErrorKind::Provider };
+                return Err(Error::new(kind, self.redact(format!("{}: HTTP {}: {detail}", self.spec.name, status.as_u16()))));
+            }
+            let Some(v) = parsed else {
+                return Err(Error::new(ErrorKind::Provider, format!("{}: the reply is not JSON (HTTP {status})", self.spec.name)));
+            };
+            if self.spec.errors.when.as_deref().map(|w| matches(&v, w)).unwrap_or(false) {
+                let m = self.error_message(&v).unwrap_or_else(|| "request rejected".into());
+                return Err(Error::new(ErrorKind::Provider, self.redact(format!("{}: {m}", self.spec.name))));
+            }
+            return Ok(v);
+        }
+        Err(last)
+    }
+
+    fn error_message(&self, v: &Value) -> Option<String> {
+        self.spec.errors.message.as_deref().and_then(|p| pick(v, p)).and_then(text).filter(|s| !s.is_empty())
+    }
+
+    // ---- operations -------------------------------------------------------
+
+    fn sym_vars<'a>(&self, symbol: &str) -> BTreeMap<&'a str, String> {
+        BTreeMap::from([("symbol", self.spec.symbols.to_api(symbol))])
+    }
+
+    /// The latest quote for one symbol.
+    pub fn quote(&self, symbol: &str) -> Result<Quote> {
+        let q = self.spec.quote.as_ref().ok_or_else(|| Error::config(format!("{} has no quote endpoint", self.spec.name)))?;
+        let v = self.call(&q.request, &self.sym_vars(symbol))?;
+        let list = json::list_at(&v, q.request.at.as_deref());
+        let api_sym = self.spec.symbols.to_api(symbol);
+        // When a list comes back, prefer the entry for our symbol.
+        let item = list
+            .iter()
+            .find(|x| q.map.get("symbol").and_then(|p| pick(x, p)).and_then(text).map(|s| s.eq_ignore_ascii_case(&api_sym)).unwrap_or(false))
+            .or(list.first())
+            .ok_or_else(|| Error::new(ErrorKind::Provider, format!("{symbol}: {} returned no quote", self.spec.name)))?;
+        let f = |k: &str| q.map.get(k).and_then(|p| pick(item, p)).and_then(number);
+        let quote = Quote {
+            last: f("last"),
+            bid: f("bid"),
+            ask: f("ask"),
+            open: f("open"),
+            high: f("high"),
+            low: f("low"),
+            close: f("close"),
+            volume: f("volume"),
+            time: q.map.get("time").and_then(|p| pick(item, p)).and_then(|t| time::parse(t, None, self.tz)),
+        };
+        if quote.price().is_none() {
+            return Err(Error::new(ErrorKind::Provider, format!("{symbol}: the {} quote has no valid price", self.spec.name)));
+        }
+        Ok(quote)
+    }
+
+    /// Native bars in `[start, end]` from one endpoint, page by page.
+    fn fetch_native(&self, ep: &HistoryEndpoint, size: &BarSize, symbol: &str, start: i64, end: i64) -> Result<History> {
+        let api_size = self.spec.api_size(size).ok_or_else(|| Error::config(format!("{size} is not in bar_sizes")))?;
+        let fmt = ep.time_format.as_deref();
+        let mut out: BTreeMap<i64, Bar> = BTreeMap::new();
+        let mut meta = BTreeMap::new();
+        let (mut lo, mut hi) = (start, end);
+        for _ in 0..MAX_PAGES {
+            let mut vars = self.sym_vars(symbol);
+            vars.insert("bar_size", api_size.to_owned());
+            vars.insert("start", time::format(lo, fmt, self.tz));
+            vars.insert("end", time::format(hi, fmt, self.tz));
+            vars.insert("limit", ep.limit.map(|l| l.to_string()).unwrap_or_default());
+            let v = self.call(&ep.request, &vars)?;
+            if meta.is_empty() {
+                for (k, p) in &ep.meta {
+                    if let Some(t) = pick(&v, p).and_then(text) {
+                        meta.insert(k.clone(), t);
+                    }
+                }
+            }
+            let rows = json::list_at(&v, ep.request.at.as_deref());
+            let n = rows.len();
+            let mut page: Vec<Bar> = rows.iter().filter_map(|r| self.bar(ep, r)).collect();
+            page.sort_by_key(|b| b.time);
+            let (first, last) = (page.first().map(|b| b.time), page.last().map(|b| b.time));
+            let before = out.len();
+            for b in page {
+                if b.time >= start && b.time <= end {
+                    out.insert(b.time, b);
+                }
+            }
+            let full = ep.limit.map(|l| n >= l as usize).unwrap_or(false);
+            if !full || out.len() == before {
+                break;
+            }
+            match (ep.page, first, last) {
+                (Page::Backward, Some(f), _) if f > start => hi = f - 1,
+                (Page::Forward, _, Some(l)) if l < end => lo = l + 1,
+                _ => break,
+            }
+        }
+        Ok(History { bars: out.into_values().collect(), meta })
+    }
+
+    fn bar(&self, ep: &HistoryEndpoint, row: &Value) -> Option<Bar> {
+        let m = &ep.map;
+        let f = |p: &Option<String>| p.as_deref().and_then(|p| pick(row, p)).and_then(number);
+        let close = pick(row, &m.close).and_then(number)?;
+        let time = time::parse(pick(row, &m.time)?, m.time_format.as_deref(), self.tz)?;
+        let open = f(&m.open).unwrap_or(close);
+        Some(Bar {
+            time,
+            open,
+            high: f(&m.high).unwrap_or(open.max(close)),
+            low: f(&m.low).unwrap_or(open.min(close)),
+            close,
+            volume: f(&m.volume).unwrap_or(0.0),
+        })
+    }
+
+    /// Bars of `size` whose start is in `[start, end]`, oldest first. Sizes the API does not
+    /// serve are built from the largest native size that divides them.
+    pub fn history(&self, symbol: &str, size: &BarSize, start: i64, end: i64) -> Result<History> {
+        let native = self.spec.plan(size).ok_or_else(|| {
+            let have = self.spec.native_sizes().iter().map(|b| b.to_string()).collect::<Vec<_>>().join(", ");
+            Error::config(format!("{} cannot provide {size} bars (it serves: {})", self.spec.name, if have.is_empty() { "none".into() } else { have }))
+        })?;
+        let ep = self.spec.history_for(&native).expect("planned");
+        if native == *size {
+            return self.fetch_native(ep, size, symbol, start, end);
+        }
+        let from = size.floor(start);
+        let h = self.fetch_native(ep, &native, symbol, from, end)?;
+        let bars = crate::resample::merge(&h.bars, size).into_iter().filter(|b| b.time >= start && b.time <= end).collect();
+        Ok(History { bars, meta: h.meta })
+    }
+
+    /// The most recent `n` bars of `size` (the last one may still be forming).
+    pub fn latest(&self, symbol: &str, size: &BarSize, n: usize, now: i64) -> Result<History> {
+        let span = size.secs() * (n.max(1) as i64 + 1);
+        // Leave room for nights and weekends on intraday sizes.
+        let pad = if size.secs() < 86_400 { 4 * 86_400 } else { 0 };
+        let mut h = self.history(symbol, size, size.floor(now - span - pad), now)?;
+        let keep = h.bars.len().saturating_sub(n);
+        h.bars.drain(..keep);
+        Ok(h)
+    }
+
+    /// The first time the API has history for, if the mapping says how to ask.
+    pub fn earliest(&self, symbol: &str, size: &BarSize) -> Result<Option<i64>> {
+        let Some(e) = &self.spec.earliest else { return Ok(None) };
+        let native = self.spec.plan(size).unwrap_or(*size);
+        let mut vars = self.sym_vars(symbol);
+        vars.insert("bar_size", self.spec.api_size(&native).unwrap_or_default().to_owned());
+        let v = self.call(&e.request, &vars)?;
+        let item = json::list_at(&v, e.request.at.as_deref()).into_iter().next().unwrap_or(v);
+        Ok(pick(&item, &e.time).and_then(|t| time::parse(t, None, self.tz)))
+    }
+
+    /// Market hours, if the mapping says how to ask.
+    pub fn markets(&self, now: i64) -> Result<Vec<MarketInfo>> {
+        let Some(m) = &self.spec.markets else { return Ok(vec![]) };
+        let v = self.call(&m.request, &BTreeMap::new())?;
+        let mut out = vec![];
+        for row in json::list_at(&v, m.request.at.as_deref()) {
+            let get = |k: &str| m.map.get(k).and_then(|p| pick(&row, p));
+            let Some(name) = get("name").and_then(text) else { continue };
+            let open = get("open").and_then(json::boolean).unwrap_or(false);
+            let at = |abs: &str, rel: &str| get(abs).and_then(|t| time::parse(t, None, self.tz)).or_else(|| get(rel).and_then(time::duration).map(|d| now + d));
+            out.push(MarketInfo {
+                name,
+                code: get("code").and_then(text),
+                country: get("country").and_then(text),
+                open,
+                opens_at: if open { None } else { at("opens_at", "opens_in") },
+                closes_at: if open { at("closes_at", "closes_in") } else { None },
+            });
+        }
+        Ok(out)
+    }
+}

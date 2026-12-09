@@ -2,6 +2,7 @@
 //! symbol each time it is asked; the deployment's thread paces the asking.
 
 use crate::market::{self, Bar, GenStream, Generator, MAX_BARS, MAX_SYMBOLS};
+use ezt_data::{BarSize, Registry, Source};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -42,8 +43,20 @@ pub enum FeedSpec {
         #[serde(default = "default_tick")]
         tick_ms: u64,
     },
-    /// The latest price from Twelve Data, polled every `interval_secs` seconds
-    /// (needs `TWELVEDATA_API_KEY` in the server's environment).
+    /// Prices from a market-data provider set up in Settings (`data-providers/<name>.json`),
+    /// asked every `interval_secs` seconds. With `bar_size`, each ask delivers the newest finished
+    /// bar of that size, once; without it, the bar is the latest quote.
+    Data {
+        provider: String,
+        symbols: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bar_size: Option<BarSize>,
+        #[serde(default = "default_interval")]
+        interval_secs: u64,
+    },
+    /// Deployments saved before providers were configurable: the same as a `data` feed of quotes
+    /// from a provider the user set up under the name `twelvedata` (none is built in; without
+    /// one, deploying says so).
     TwelveData {
         symbols: Vec<String>,
         #[serde(default = "default_interval")]
@@ -76,7 +89,7 @@ impl FeedSpec {
     pub fn symbols(&self) -> Vec<String> {
         match self {
             FeedSpec::Replay { symbol, .. } | FeedSpec::Simulated { symbol, .. } => vec![symbol.clone()],
-            FeedSpec::TwelveData { symbols, .. } | FeedSpec::Broker { symbols, .. } => symbols.clone(),
+            FeedSpec::Data { symbols, .. } | FeedSpec::TwelveData { symbols, .. } | FeedSpec::Broker { symbols, .. } => symbols.clone(),
         }
     }
 
@@ -84,9 +97,24 @@ impl FeedSpec {
     pub fn tick(&self) -> Duration {
         match self {
             FeedSpec::Replay { tick_ms, .. } | FeedSpec::Simulated { tick_ms, .. } => Duration::from_millis(*tick_ms),
-            FeedSpec::TwelveData { interval_secs, .. } => Duration::from_secs(*interval_secs),
+            FeedSpec::Data { interval_secs, .. } | FeedSpec::TwelveData { interval_secs, .. } => Duration::from_secs(*interval_secs),
             FeedSpec::Broker { tick_ms, .. } => Duration::from_millis(*tick_ms),
         }
+    }
+
+    /// The bar length a deployment uses when it does not set one.
+    pub fn default_bar_seconds(&self) -> f64 {
+        match self {
+            FeedSpec::Data { bar_size: Some(b), .. } => b.secs() as f64,
+            FeedSpec::Data { interval_secs, .. } | FeedSpec::TwelveData { interval_secs, .. } => *interval_secs as f64,
+            FeedSpec::Broker { tick_ms, .. } => (*tick_ms as f64 / 1000.0).max(1.0),
+            FeedSpec::Replay { .. } | FeedSpec::Simulated { .. } => 86_400.0,
+        }
+    }
+
+    /// True for feeds of real market prices (not synthetic or replayed data).
+    pub fn is_real(&self) -> bool {
+        !matches!(self, FeedSpec::Replay { .. } | FeedSpec::Simulated { .. })
     }
 
     /// A one-line description for lists.
@@ -100,6 +128,8 @@ impl FeedSpec {
                 format!("{symbol}: {what}, one bar per {}", fmt_ms(*tick_ms))
             }
             FeedSpec::Simulated { symbol, generator, tick_ms } => format!("{symbol}: simulated {} stream, one bar per {}", generator.kind, fmt_ms(*tick_ms)),
+            FeedSpec::Data { provider, symbols, bar_size: Some(b), interval_secs } => format!("{}: {b} bars from {provider}, checked every {interval_secs}s", symbols.join(", ")),
+            FeedSpec::Data { provider, symbols, bar_size: None, interval_secs } => format!("{}: quotes from {provider} every {interval_secs}s", symbols.join(", ")),
             FeedSpec::TwelveData { symbols, interval_secs, .. } => format!("{}: Twelve Data every {interval_secs}s", symbols.join(", ")),
             FeedSpec::Broker { broker, symbols, tick_ms } => format!("{}: quotes from {broker} every {}", symbols.join(", "), fmt_ms(*tick_ms)),
         }
@@ -119,6 +149,14 @@ impl FeedSpec {
             FeedSpec::Replay { tick_ms, .. } | FeedSpec::Simulated { tick_ms, .. } => {
                 if !(MIN_TICK_MS..=MAX_TICK_MS).contains(tick_ms) {
                     return Err(format!("tick_ms must be between {MIN_TICK_MS} and {MAX_TICK_MS}"));
+                }
+            }
+            FeedSpec::Data { provider, interval_secs, .. } => {
+                if !ezt_data::spec::valid_name(provider) {
+                    return Err("the market-data feed needs the name of a provider".into());
+                }
+                if !(5..=86_400).contains(interval_secs) {
+                    return Err("interval_secs must be between 5 and 86400".into());
                 }
             }
             FeedSpec::TwelveData { interval_secs, .. } => {
@@ -149,6 +187,8 @@ pub fn valid_symbol(s: &str) -> bool {
 
 pub enum Poll {
     Bars(BTreeMap<String, Bar>),
+    /// Nothing new yet (the current bar has not finished); ask again next tick.
+    Wait,
     /// The feed has no more data (a finished replay).
     End,
     /// A transient failure; asking again later may succeed.
@@ -161,14 +201,14 @@ pub trait Feed: Send {
     fn skip(&mut self, n: usize);
 }
 
-/// Builds the feed for a spec. `bar_secs` labels synthetic bars; the Twelve Data
-/// key is read from the environment here and never stored.
+/// Builds the feed for a spec. `bar_secs` labels synthetic bars.
 pub fn open(spec: &FeedSpec, bar_secs: f64) -> Result<Box<dyn Feed>, String> {
-    open_with(spec, bar_secs, None)
+    open_with(spec, bar_secs, None, None)
 }
 
-/// Like `open`, with the registry that broker quote feeds connect through.
-pub fn open_with(spec: &FeedSpec, bar_secs: f64, brokers: Option<&crate::brokers::Brokers>) -> Result<Box<dyn Feed>, String> {
+/// Like `open`, with the registries that broker quote feeds and market-data feeds connect
+/// through. API keys are looked up by the data registry and never stored with the deployment.
+pub fn open_with(spec: &FeedSpec, bar_secs: f64, brokers: Option<&crate::brokers::Brokers>, data: Option<&Registry>) -> Result<Box<dyn Feed>, String> {
     spec.validate()?;
     Ok(match spec {
         FeedSpec::Replay { symbol, data, .. } => {
@@ -182,10 +222,13 @@ pub fn open_with(spec: &FeedSpec, bar_secs: f64, brokers: Option<&crate::brokers
             Box::new(ReplayFeed { symbol: symbol.clone(), bars, pos: 0 })
         }
         FeedSpec::Simulated { symbol, generator, .. } => Box::new(SimFeed { symbol: symbol.clone(), stream: GenStream::new(generator, bar_secs)? }),
+        FeedSpec::Data { provider, symbols, bar_size, .. } => {
+            let reg = data.ok_or("market-data feeds are not available here")?;
+            Box::new(DataFeed::open(reg, provider, symbols.clone(), *bar_size)?)
+        }
         FeedSpec::TwelveData { symbols, .. } => {
-            let key = std::env::var("TWELVEDATA_API_KEY").ok().filter(|k| !k.trim().is_empty()).ok_or("TWELVEDATA_API_KEY is not set in the server's environment")?;
-            let base = std::env::var("TWELVEDATA_BASE_URL").unwrap_or_else(|_| "https://api.twelvedata.com".into());
-            Box::new(TwelveDataFeed::new(symbols.clone(), key, base)?)
+            let reg = data.ok_or("market-data feeds are not available here")?;
+            Box::new(DataFeed::open(reg, "twelvedata", symbols.clone(), None)?)
         }
         FeedSpec::Broker { broker, symbols, .. } => {
             let reg = brokers.ok_or("broker quote feeds are not available here")?;
@@ -260,70 +303,94 @@ impl Feed for SimFeed {
     }
 }
 
-pub struct TwelveDataFeed {
-    /// Built on first use, on the deployment's own thread: `reqwest::blocking` panics if its
-    /// client is created or dropped inside an async runtime (e.g. while restoring at startup).
-    http: Option<reqwest::blocking::Client>,
+/// Quotes or bars from a provider mapping. The HTTP client is built on first use, on the
+/// deployment's own thread (`reqwest::blocking` panics if it is created inside an async runtime).
+pub struct DataFeed {
+    source: Source,
     symbols: Vec<String>,
-    key: String,
-    base: String,
+    bar_size: Option<BarSize>,
+    /// Start time of the newest bar delivered (bar mode).
+    last: Option<i64>,
+    /// After a restart, the newest finished bar was probably delivered already.
+    resumed: bool,
 }
 
-impl TwelveDataFeed {
-    pub fn new(symbols: Vec<String>, key: String, base: String) -> Result<Self, String> {
-        Ok(Self { http: None, symbols, key, base: base.trim_end_matches('/').to_owned() })
-    }
-
-    fn client(&mut self) -> Result<&reqwest::blocking::Client, String> {
-        if self.http.is_none() {
-            let c = reqwest::blocking::Client::builder().timeout(Duration::from_secs(10)).build().map_err(|e| e.to_string())?;
-            self.http = Some(c);
+impl DataFeed {
+    pub fn open(reg: &Registry, provider: &str, symbols: Vec<String>, bar_size: Option<BarSize>) -> Result<Self, String> {
+        let source = reg.open(provider).map_err(|e| e.message)?;
+        let spec = source.spec();
+        match &bar_size {
+            Some(b) if spec.plan(b).is_none() => {
+                let have: Vec<String> = spec.native_sizes().iter().map(|s| s.to_string()).collect();
+                return Err(format!("{provider} cannot provide {b} bars (it serves: {})", if have.is_empty() { "none".into() } else { have.join(", ") }));
+            }
+            None if spec.quote.is_none() => return Err(format!("{provider} has no quote endpoint; choose a bar size")),
+            _ => {}
         }
-        Ok(self.http.as_ref().expect("just set"))
+        Ok(Self { source, symbols, bar_size, last: None, resumed: false })
     }
 
-    fn price(&mut self, symbol: &str) -> Result<f64, String> {
-        let (base, key) = (self.base.clone(), self.key.clone());
-        let resp = self
-            .client()?
-            .get(format!("{base}/price"))
-            .query(&[("symbol", symbol), ("apikey", key.as_str())])
-            .send()
-            // `without_url`: the request URL contains the API key.
-            .map_err(|e| format!("{symbol}: request failed: {}", e.without_url()))?;
-        let status = resp.status();
-        let body: serde_json::Value = resp.json().map_err(|e| format!("{symbol}: unreadable response (HTTP {status}): {}", e.without_url()))?;
-        if body["status"] == "error" || !status.is_success() {
-            let msg = body["message"].as_str().unwrap_or("request rejected");
-            return Err(format!("{symbol}: {msg}"));
-        }
-        let price = match &body["price"] {
-            serde_json::Value::String(s) => s.parse::<f64>().ok(),
-            serde_json::Value::Number(n) => n.as_f64(),
-            _ => None,
-        };
-        price.filter(|p| p.is_finite() && *p > 0.0).ok_or_else(|| format!("{symbol}: the response has no valid price"))
-    }
-}
-
-impl Feed for TwelveDataFeed {
-    fn next(&mut self) -> Poll {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-        let label = market::iso_timestamp(now);
+    fn quotes(&self) -> Poll {
+        let label = market::iso_timestamp(now());
         let mut bars = BTreeMap::new();
-        for sym in self.symbols.clone() {
-            match self.price(&sym) {
-                Ok(p) => {
-                    bars.insert(sym, Bar { label: label.clone(), open: p, high: p, low: p, close: p, volume: 0.0 });
-                }
-                Err(e) => return Poll::Failed(e),
+        for sym in &self.symbols {
+            match self.source.quote(sym) {
+                Ok(q) => match q.price().filter(|p| p.is_finite() && *p > 0.0) {
+                    Some(p) => {
+                        bars.insert(sym.clone(), Bar { label: label.clone(), open: p, high: p, low: p, close: p, volume: 0.0 });
+                    }
+                    None => return Poll::Failed(format!("{sym}: the quote has no valid price")),
+                },
+                Err(e) => return Poll::Failed(format!("{sym}: {}", e.message)),
             }
         }
         Poll::Bars(bars)
     }
 
-    fn skip(&mut self, _n: usize) {
-        // History comes from the deployment's own log; live quotes cannot be replayed.
+    fn bars(&mut self, size: BarSize) -> Poll {
+        let now = now();
+        let mut out = BTreeMap::new();
+        let mut newest = i64::MIN;
+        for sym in &self.symbols {
+            let h = match self.source.latest(sym, &size, 3, now) {
+                Ok(h) => h,
+                Err(e) => return Poll::Failed(format!("{sym}: {}", e.message)),
+            };
+            // The newest bar that has finished; a forming one would change before the next ask.
+            let Some(b) = h.bars.iter().rev().find(|b| size.next(b.time) <= now) else { return Poll::Wait };
+            newest = newest.max(b.time);
+            out.insert(sym.clone(), Bar { label: market::iso_timestamp(b.time), open: b.open, high: b.high, low: b.low, close: b.close, volume: b.volume });
+        }
+        if std::mem::take(&mut self.resumed) && self.last.is_none() {
+            self.last = Some(newest);
+            return Poll::Wait;
+        }
+        if self.last.is_some_and(|l| newest <= l) {
+            return Poll::Wait;
+        }
+        self.last = Some(newest);
+        Poll::Bars(out)
+    }
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
+impl Feed for DataFeed {
+    fn next(&mut self) -> Poll {
+        match self.bar_size {
+            Some(size) => self.bars(size),
+            None => self.quotes(),
+        }
+    }
+
+    fn skip(&mut self, n: usize) {
+        // History comes from the deployment's own log; live prices cannot be replayed. In bar
+        // mode, skip the bar that was newest at restart so it is not applied twice.
+        if n > 0 {
+            self.resumed = true;
+        }
     }
 }
 
@@ -341,6 +408,7 @@ mod tests {
         match p {
             Poll::Bars(b) => b.values().map(|x| x.close).collect(),
             Poll::End => panic!("end"),
+            Poll::Wait => panic!("wait"),
             Poll::Failed(e) => panic!("{e}"),
         }
     }
@@ -395,6 +463,8 @@ mod tests {
             (r#"{"kind":"simulated","symbol":"a b"}"#, "invalid symbol"),
             (r#"{"kind":"twelve_data","symbols":[]}"#, "symbols"),
             (r#"{"kind":"twelve_data","symbols":["A"],"interval_secs":1}"#, "interval_secs"),
+            (r#"{"kind":"data","provider":"../x","symbols":["A"]}"#, "provider"),
+            (r#"{"kind":"data","provider":"x","symbols":["A"],"interval_secs":2}"#, "interval_secs"),
         ] {
             let spec: FeedSpec = serde_json::from_str(bad).unwrap();
             assert!(spec.validate().unwrap_err().contains(why), "{bad}");
@@ -402,19 +472,34 @@ mod tests {
         assert!(serde_json::from_str::<FeedSpec>(r#"{"kind":"nope"}"#).is_err());
     }
 
-    /// A tiny HTTP server answering `/price?symbol=...` for the Twelve Data tests.
-    fn fake_twelvedata(requests: usize) -> (String, std::thread::JoinHandle<Vec<String>>) {
+    const SECRET: &str = "SECRET-KEY-0123";
+
+    /// A tiny HTTP server standing in for Twelve Data: `/price` and `/time_series`. Returns its
+    /// address and the request lines it saw.
+    fn fake_twelvedata() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let handle = std::thread::spawn(move || {
-            let mut seen = vec![];
-            for _ in 0..requests {
-                let (mut sock, _) = listener.accept().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let log = seen.clone();
+        // Two finished one-minute bars from yesterday, newest first as Twelve Data sends them.
+        let t = (now() - 86_400) / 60 * 60;
+        let dt = |t: i64| market::iso_timestamp(t).replace('T', " ").trim_end_matches('Z').to_owned();
+        let series = serde_json::json!({"meta": {"symbol": "AAPL"}, "status": "ok", "values": [
+            {"datetime": dt(t), "open": "11", "high": "12", "low": "10", "close": "11.5", "volume": "300"},
+            {"datetime": dt(t - 60), "open": "10", "high": "11", "low": "9", "close": "10.5", "volume": "200"},
+        ]})
+        .to_string();
+        std::thread::spawn(move || {
+            for sock in listener.incoming() {
+                let Ok(mut sock) = sock else { continue };
                 let mut buf = [0u8; 4096];
-                let n = sock.read(&mut buf).unwrap();
-                let req = String::from_utf8_lossy(&buf[..n]).to_string();
-                let line = req.lines().next().unwrap_or("").to_owned();
-                let body = if line.contains("symbol=BAD") {
+                let n = sock.read(&mut buf).unwrap_or(0);
+                let line = String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("").to_owned();
+                let body = if !line.contains(&format!("apikey={SECRET}")) {
+                    r#"{"code":401,"message":"apikey is incorrect","status":"error"}"#.to_owned()
+                } else if line.contains("/time_series") {
+                    series.clone()
+                } else if line.contains("symbol=BAD") {
                     r#"{"code":400,"message":"symbol not found","status":"error"}"#.to_owned()
                 } else if line.contains("symbol=AAPL") {
                     r#"{"price":"189.3200"}"#.to_owned()
@@ -422,18 +507,39 @@ mod tests {
                     r#"{"price":101.5}"#.to_owned()
                 };
                 let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-                sock.write_all(resp.as_bytes()).unwrap();
-                seen.push(line);
+                let _ = sock.write_all(resp.as_bytes());
+                log.lock().unwrap().push(line);
             }
-            seen
         });
-        (base, handle)
+        (base, seen)
+    }
+
+    /// A registry holding the example Twelve Data mapping (imported, as a user would), pointed at
+    /// `base` with an `*_URL` variable, with the key in the environment and allowed.
+    fn registry(_dir: &std::path::Path, base: &str, key: Option<&str>) -> Registry {
+        let (base, key) = (base.to_owned(), key.map(str::to_owned));
+        let env: ezt_data::keys::EnvFn = std::sync::Arc::new(move |n| match n {
+            "TWELVEDATA_API_URL" => Some(base.clone()),
+            "TWELVEDATA_API_KEY" => key.clone(),
+            "EZT_DATA_KEYS" => Some("TWELVEDATA_API_KEY".into()),
+            _ => None,
+        });
+        let config = ezt_data::MemoryConfig::new();
+        let reg = Registry::new(config, ezt_data::Keys::new(env));
+        reg.import_file(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/data-providers/twelvedata.json")).unwrap();
+        reg
+    }
+
+    fn data(symbols: &[&str], bar_size: Option<&str>) -> FeedSpec {
+        FeedSpec::Data { provider: "twelvedata".into(), symbols: symbols.iter().map(|s| s.to_string()).collect(), bar_size: bar_size.map(|b| b.parse().unwrap()), interval_secs: 60 }
     }
 
     #[test]
-    fn twelve_data_polls_prices_and_reports_api_errors_without_leaking_the_key() {
-        let (base, server) = fake_twelvedata(3);
-        let mut f = TwelveDataFeed::new(vec!["AAPL".into(), "MSFT".into()], "SECRET-KEY".into(), base.clone()).unwrap();
+    fn data_feed_polls_quotes_and_reports_api_errors() {
+        let (base, seen) = fake_twelvedata();
+        let dir = tempfile::tempdir().unwrap();
+        let reg = registry(dir.path(), &base, Some(SECRET));
+        let mut f = open_with(&data(&["AAPL", "MSFT"], None), 60.0, None, Some(&reg)).unwrap();
         match f.next() {
             Poll::Bars(b) => {
                 assert_eq!(b["AAPL"].close, 189.32);
@@ -442,42 +548,87 @@ mod tests {
             }
             _ => panic!("expected bars"),
         }
-        let mut bad = TwelveDataFeed::new(vec!["BAD".into()], "SECRET-KEY".into(), base).unwrap();
+        let mut bad = open_with(&data(&["BAD"], None), 60.0, None, Some(&reg)).unwrap();
         match bad.next() {
-            Poll::Failed(e) => assert_eq!(e, "BAD: symbol not found"),
+            Poll::Failed(e) => assert_eq!(e, "BAD: twelvedata: symbol not found"),
             _ => panic!("expected failure"),
         }
-        let lines = server.join().unwrap();
-        assert!(lines[0].starts_with("GET /price?symbol=AAPL&apikey=SECRET-KEY"), "{}", lines[0]);
+        assert!(seen.lock().unwrap()[0].starts_with("GET /price?"), "{:?}", seen.lock().unwrap());
     }
 
     #[test]
-    fn twelve_data_connection_errors_do_not_contain_the_key() {
-        let mut f = TwelveDataFeed::new(vec!["AAPL".into()], "SECRET-KEY".into(), "http://127.0.0.1:1".into()).unwrap();
+    fn data_feed_delivers_each_finished_bar_once() {
+        let (base, _) = fake_twelvedata();
+        let dir = tempfile::tempdir().unwrap();
+        let reg = registry(dir.path(), &base, Some(SECRET));
+        let spec = data(&["AAPL"], Some("1min"));
+        assert_eq!(spec.default_bar_seconds(), 60.0);
+        let mut f = open_with(&spec, 60.0, None, Some(&reg)).unwrap();
+        match f.next() {
+            Poll::Bars(b) => assert_eq!((b["AAPL"].open, b["AAPL"].close, b["AAPL"].volume), (11.0, 11.5, 300.0)),
+            _ => panic!("expected the newest finished bar"),
+        }
+        assert!(matches!(f.next(), Poll::Wait), "the same bar is not delivered twice");
+        // After a restart the newest bar was already applied.
+        let mut g = open_with(&spec, 60.0, None, Some(&reg)).unwrap();
+        g.skip(4);
+        assert!(matches!(g.next(), Poll::Wait));
+        // Sizes the provider can build from what it serves are fine; others are refused up front.
+        assert!(open_with(&data(&["AAPL"], Some("3min")), 180.0, None, Some(&reg)).is_ok());
+        let e = open_with(&data(&["AAPL"], Some("90s")), 90.0, None, Some(&reg)).err().unwrap();
+        assert!(e.contains("cannot provide 90s"), "{e}");
+    }
+
+    #[test]
+    fn data_feed_errors_do_not_contain_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = registry(dir.path(), "http://127.0.0.1:1", Some(SECRET));
+        let mut f = open_with(&data(&["AAPL"], None), 60.0, None, Some(&reg)).unwrap();
         match f.next() {
             Poll::Failed(e) => {
-                assert!(e.starts_with("AAPL: request failed"), "{e}");
-                assert!(!e.contains("SECRET-KEY") && !e.contains("apikey"), "{e}");
+                assert!(e.starts_with("AAPL: "), "{e}");
+                assert!(!e.contains(SECRET), "{e}");
             }
             _ => panic!("expected failure"),
         }
     }
 
     #[test]
-    fn creating_and_dropping_a_feed_inside_an_async_runtime_does_not_panic() {
-        // Restoring deployments at startup happens inside the web server's runtime.
-        actix_web::rt::System::new().block_on(async {
-            let spec = FeedSpec::TwelveData { symbols: vec!["AAPL".into()], interval_secs: 60 };
-            let feed = TwelveDataFeed::new(vec!["AAPL".into()], "k".into(), "http://127.0.0.1:1".into()).unwrap();
-            drop(feed);
-            assert!(spec.validate().is_ok());
-        });
+    fn a_missing_key_or_provider_is_reported_when_deploying() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = registry(dir.path(), "http://127.0.0.1:1", None);
+        assert!(open_with(&data(&["AAPL"], None), 60.0, None, Some(&reg)).err().unwrap().contains("TWELVEDATA_API_KEY"));
+        let other = FeedSpec::Data { provider: "nope".into(), symbols: vec!["AAPL".into()], bar_size: None, interval_secs: 60 };
+        assert!(open_with(&other, 60.0, None, Some(&reg)).err().unwrap().contains("no data provider called `nope`"));
+        assert!(open(&data(&["AAPL"], None), 60.0).err().unwrap().contains("not available"));
+        let empty = Registry::new(ezt_data::MemoryConfig::new(), ezt_data::Keys::new(std::sync::Arc::new(|_| None)));
+        let old: FeedSpec = serde_json::from_str(r#"{"kind":"twelve_data","symbols":["AAPL"]}"#).unwrap();
+        assert!(open_with(&old, 60.0, None, Some(&empty)).err().unwrap().contains("add one in Settings"), "nothing is built in");
     }
 
     #[test]
-    fn twelve_data_requires_a_key_in_the_environment() {
-        let spec = FeedSpec::TwelveData { symbols: vec!["AAPL".into()], interval_secs: 60 };
-        std::env::remove_var("TWELVEDATA_API_KEY");
-        assert!(open(&spec, 60.0).err().unwrap().contains("TWELVEDATA_API_KEY"));
+    fn deployments_saved_with_the_old_twelve_data_feed_still_open() {
+        let (base, _) = fake_twelvedata();
+        let dir = tempfile::tempdir().unwrap();
+        let reg = registry(dir.path(), &base, Some(SECRET));
+        let old: FeedSpec = serde_json::from_str(r#"{"kind":"twelve_data","symbols":["AAPL"],"interval_secs":30}"#).unwrap();
+        assert_eq!((old.tick(), old.default_bar_seconds()), (Duration::from_secs(30), 30.0));
+        let mut f = open_with(&old, 30.0, None, Some(&reg)).unwrap();
+        assert!(matches!(f.next(), Poll::Bars(b) if b["AAPL"].close == 189.32));
+        let new: FeedSpec = serde_json::from_str(r#"{"kind":"data","provider":"tradier","symbols":["AAPL"],"bar_size":"5min"}"#).unwrap();
+        assert_eq!(new, FeedSpec::Data { provider: "tradier".into(), symbols: vec!["AAPL".into()], bar_size: Some("5min".parse().unwrap()), interval_secs: 60 });
+        assert_eq!(serde_json::from_str::<FeedSpec>(&serde_json::to_string(&new).unwrap()).unwrap(), new);
+        assert!(serde_json::from_str::<FeedSpec>(r#"{"kind":"data","provider":"x","symbols":["A"],"bar_size":"2 parsecs"}"#).is_err());
+    }
+
+    #[test]
+    fn creating_and_dropping_a_feed_inside_an_async_runtime_does_not_panic() {
+        // Restoring deployments at startup happens inside the web server's runtime.
+        let dir = tempfile::tempdir().unwrap();
+        let reg = registry(dir.path(), "http://127.0.0.1:1", Some(SECRET));
+        actix_web::rt::System::new().block_on(async {
+            let feed = open_with(&data(&["AAPL"], None), 60.0, None, Some(&reg)).unwrap();
+            drop(feed);
+        });
     }
 }

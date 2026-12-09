@@ -26,12 +26,14 @@ pub struct DataSrv<P> {
     provider: Arc<RwLock<P>>,
 }
 
-impl<P: Provider + Default> DataSrv<P> {
-    pub fn new<'a>(
+/// Makes a configured provider (called again on every reconnect).
+pub type MakeProvider<P> = Arc<dyn Fn() -> Result<P, Status> + Send + Sync>;
+
+impl<P: Provider> DataSrv<P> {
+    pub fn new(
         socket: TcpListener,
         srvman: Option<(String, usize)>,
-        workspace: &str,
-        api_key: &str,
+        make: MakeProvider<P>,
         symbols: Vec<String>,
         cert: &str,
         key: &str,
@@ -42,10 +44,8 @@ impl<P: Provider + Default> DataSrv<P> {
     {
         let is_working = Arc::new(AtomicBool::new(true));
         let is_working_clone = is_working.clone();
-        let provider = Arc::new(RwLock::new(P::default()));
+        let provider = Arc::new(RwLock::new(make()?));
         let provider_clone = provider.clone();
-        let api_key = api_key.to_owned();
-        let workspace = workspace.to_owned();
         let cert = cert.to_owned();
         let key = key.to_owned();
         let addr: SocketAddr = addr.into();
@@ -53,9 +53,8 @@ impl<P: Provider + Default> DataSrv<P> {
         let provider_thread = Some(builder.spawn(move || {
             while is_working_clone.load(Relaxed) {
                 match P::launch(
-                    format!("{workspace}/twelvedata").as_str(),
+                    &*make,
                     symbols.iter().map(|s| s.as_str()).collect(),
-                    api_key.clone(),
                     &cert,
                     &key,
                     addr,
@@ -168,7 +167,7 @@ impl<P: Provider + Default> DataSrv<P> {
     }
 }
 
-impl<P: Provider + Default> Server for DataSrv<P> {
+impl<P: Provider> Server for DataSrv<P> {
     type Error = DataSrvError;
     type Reply = DataSrvRep;
     type Request = DataSrvReq;

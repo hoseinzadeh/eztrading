@@ -1,83 +1,9 @@
-use std::{collections::HashSet, fmt::{Display, Debug}};
+use std::collections::HashSet;
 use serde::{Serialize, Deserialize};
 
-/// The interval in the time series. The following intervals are supported:
-/// 1min, 5min, 15min, 30min, 45min, 1h, 2h, 4h, 1day, 1week, and 1month.
-#[derive(PartialEq,Hash,Eq,Clone,Copy,Serialize,Deserialize)]
-pub enum Interval {
-    Every1Minute,
-    Every5Minutes,
-    Every15Minutes,
-    Every30Minutes,
-    Every45Minutes,
-    Every1Hour,
-    Every2Hours,
-    Every4Hours,
-    Daily,
-    Weekly,
-    Monthly
-}
-
-impl Display for Interval {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", match self {
-            Interval::Every1Minute   => "Every Minute",
-            Interval::Every5Minutes  => "Every 5 Minutes",
-            Interval::Every15Minutes => "Every 15 Minutes",
-            Interval::Every30Minutes => "Every Half an Hour",
-            Interval::Every45Minutes => "Every 3 Quarters",
-            Interval::Every1Hour     => "Hourly",
-            Interval::Every2Hours    => "Every 2 Hours",
-            Interval::Every4Hours    => "Every 4 Hours",
-            Interval::Daily          => "Daily",
-            Interval::Weekly         => "Weekly",
-            Interval::Monthly        => "Monthly",
-        })
-    }
-}
-
-impl Debug for Interval {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self)
-    }
-}
-
-impl Interval {
-    #[inline]
-    pub fn as_secs(&self) -> i64 {
-        match self {
-            Interval::Every1Minute   => 60,
-            Interval::Every5Minutes  => 5 * 60,
-            Interval::Every15Minutes => 15 * 60,
-            Interval::Every30Minutes => 30 * 60,
-            Interval::Every45Minutes => 45 * 60,
-            Interval::Every1Hour     => 3600,
-            Interval::Every2Hours    => 2 * 3600,
-            Interval::Every4Hours    => 4 * 3600,
-            Interval::Daily          => 24 * 3600,
-            Interval::Weekly         => 7 * 24 * 3600,
-            Interval::Monthly        => 30 * 7 * 24 * 3600,
-        }
-    }
-
-    pub fn from_str(n: &str) -> Option<Self> {
-        use Interval::*;
-        match n {
-            "1min" => Some(Every1Minute),
-            "5min" => Some(Every5Minutes),
-            "15min" => Some(Every15Minutes),
-            "30min" => Some(Every30Minutes),
-            "45min" => Some(Every45Minutes),
-            "1h" => Some(Every1Hour),
-            "2h" => Some(Every2Hours),
-            "4h" => Some(Every4Hours),
-            "daily" => Some(Daily),
-            "weekly" => Some(Weekly),
-            "monthly" => Some(Monthly),
-            _ => None
-        }
-    }
-}
+/// A bar size (`1min`, `4h`, `1day`, `1week`...). Which sizes are kept is set when the data
+/// server starts (`--bar-sizes`), and the provider's mapping says which it can serve.
+pub use ezt_data::BarSize as Interval;
 
 /// This is to be used to create a search filter can be used for quoting,
 /// searching, and time series.

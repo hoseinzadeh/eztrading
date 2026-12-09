@@ -1,0 +1,140 @@
+{
+  "format": "eztrading-config",
+  "version": 1,
+  "configs": [
+    {
+      "kind": "data_provider",
+      "name": "twelvedata",
+      "body": {
+        "name": "twelvedata",
+        "description": "Twelve Data: stocks, forex and crypto. History from 1 minute to 1 month, live prices over a WebSocket.",
+        "docs_url": "https://twelvedata.com/docs",
+        "base_url": "https://api.twelvedata.com",
+        "base_url_env": [
+          "TWELVEDATA_API_URL",
+          "TWELVEDATA_BASE_URL"
+        ],
+        "keys": [
+          {
+            "name": "TWELVEDATA_API_KEY",
+            "label": "API key",
+            "help": "From your Twelve Data account page."
+          }
+        ],
+        "query": {
+          "apikey": "${TWELVEDATA_API_KEY}"
+        },
+        "time_zone": "UTC",
+        "bar_sizes": {
+          "1min": "1min",
+          "5min": "5min",
+          "15min": "15min",
+          "30min": "30min",
+          "45min": "45min",
+          "1h": "1h",
+          "2h": "2h",
+          "4h": "4h",
+          "1day": "1day",
+          "1week": "1week",
+          "1month": "1month"
+        },
+        "errors": {
+          "when": "status=error",
+          "message": "message",
+          "no_data": "message~no data"
+        },
+        "history": [
+          {
+            "path": "/time_series",
+            "query": {
+              "symbol": "{symbol}",
+              "interval": "{bar_size}",
+              "start_date": "{start}",
+              "end_date": "{end}",
+              "outputsize": "{limit}",
+              "timezone": "UTC"
+            },
+            "time_format": "%Y-%m-%d %H:%M:%S",
+            "limit": 5000,
+            "page": "backward",
+            "at": "values",
+            "map": {
+              "time": "datetime",
+              "open": "open",
+              "high": "high",
+              "low": "low",
+              "close": "close",
+              "volume": "volume"
+            },
+            "meta": {
+              "currency": "meta.currency",
+              "exchange": "meta.exchange",
+              "exchange_timezone": "meta.exchange_timezone",
+              "mic_code": "meta.mic_code",
+              "type": "meta.type"
+            }
+          }
+        ],
+        "quote": {
+          "path": "/price",
+          "query": {
+            "symbol": "{symbol}"
+          },
+          "map": {
+            "last": "price"
+          },
+          "poll_secs": 60
+        },
+        "earliest": {
+          "path": "/earliest_timestamp",
+          "query": {
+            "symbol": "{symbol}",
+            "interval": "{bar_size}",
+            "timezone": "UTC"
+          },
+          "time": "unix_time"
+        },
+        "markets": {
+          "path": "/market_state",
+          "map": {
+            "name": "name",
+            "code": "code",
+            "country": "country",
+            "open": "is_market_open",
+            "opens_in": "time_to_open",
+            "closes_in": "time_to_close"
+          }
+        },
+        "stream": {
+          "url": "wss://ws.twelvedata.com/v1/quotes/price",
+          "url_env": [
+            "TWELVEDATA_WS_URL"
+          ],
+          "query": {
+            "apikey": "${TWELVEDATA_API_KEY}"
+          },
+          "subscribe": {
+            "action": "subscribe",
+            "params": {
+              "symbols": "{symbols}"
+            }
+          },
+          "heartbeat": {
+            "every_secs": 10,
+            "message": {
+              "action": "heartbeat"
+            }
+          },
+          "when": "event=price",
+          "map": {
+            "symbol": "symbol",
+            "price": "price",
+            "time": "timestamp",
+            "volume": "day_volume"
+          },
+          "volume": "cumulative"
+        }
+      }
+    }
+  ]
+}

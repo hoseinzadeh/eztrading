@@ -40,10 +40,10 @@ that does not exist).
 | --- | --- |
 | **Simulated** | An endless synthetic stream (random walk, oscillating, trends, crash), one bar per interval. Deterministic for a seed, so it can be resumed exactly after a restart. |
 | **Replay** | Plays a generated or pasted CSV history one bar per interval, then the deployment is *finished*. The quickest way to watch a strategy live through a past market. |
-| **Twelve Data** | Polls the latest price of each symbol every `interval_secs` (5 s to 24 h) using `TWELVEDATA_API_KEY` from the server's environment (`TWELVEDATA_BASE_URL` can point at a proxy). Each poll becomes one bar (open = high = low = close). The key is never stored or sent to the browser, and is stripped from error messages. |
+| **Market-data provider** | Prices from a provider set up under **Market data** (none are built in; add any API with a mapping, or import one, see [data-providers.md](data-providers.md)). Every `interval_secs` (5 s to 24 h) it either polls the latest quote of each symbol (one bar per poll, open = high = low = close) or, with a bar size (`1min`, `5min`, `1h`, `1day`…), applies each newly finished bar once. Keys are never stored with the deployment or sent to the browser, and are stripped from error messages. Deployments saved with the older `twelve_data` feed load as quotes from a provider you added under the name `twelvedata`. |
 
-Twelve Data support is covered by tests against a local stand-in for the HTTP
-API; **it has not been exercised against the real service**. Market hours,
+Providers are covered by tests against local stand-ins for their APIs; **they
+have not been exercised against the real services**. Market hours,
 rate limits and missed polls are not handled specially: a failed poll is logged
 and retried on the next interval, and after 10 failures in a row the deployment
 pauses itself.
@@ -112,7 +112,7 @@ The engine is deterministic, so after a restart each deployment is **rebuilt by
 replaying `log.jsonl`**: positions, cash, equity and process states come back
 exactly (this is tested bit for bit), and a deployment that was running simply
 continues. Paused and final deployments stay as they were; if a feed cannot be
-reopened (for example the Twelve Data key is gone), the deployment comes back
+reopened (for example the provider's key is gone), the deployment comes back
 paused with the reason. A write cut off by a crash leaves at most one torn last
 line, which is ignored. The restart is recorded in the activity log.
 

@@ -390,6 +390,8 @@ pub struct Manager {
     shutdown: Arc<AtomicBool>,
     counter: AtomicU64,
     brokers: Arc<Brokers>,
+    /// Market-data providers the user set up and where their keys come from (the database).
+    data: Arc<ezt_data::Registry>,
     limits: SharedLimits,
 }
 
@@ -428,7 +430,16 @@ impl Manager {
     }
 
     /// Like [`Manager::open_with`], with the limits (from Settings) in force while restoring.
+    /// Market-data providers are read from the workspace's own database (see
+    /// [`crate::data_store::workspace`]).
     pub fn open_with_limits(root: &Path, brokers: Arc<Brokers>, limits: LiveLimits) -> Result<Arc<Manager>, String> {
+        let data = Arc::new(crate::data_store::workspace(root)?);
+        Self::open_full(root, brokers, limits, data)
+    }
+
+    /// Like [`Manager::open_with_limits`], with the market-data registry (the providers the user
+    /// set up, kept in the database; none are built in).
+    pub fn open_full(root: &Path, brokers: Arc<Brokers>, limits: LiveLimits, data: Arc<ezt_data::Registry>) -> Result<Arc<Manager>, String> {
         let root = root.join(".live");
         std::fs::create_dir_all(&root).map_err(|e| format!("cannot create {}: {e}", root.display()))?;
         let lock_file = OpenOptions::new().create(true).write(true).truncate(false).open(root.join("lock")).map_err(|e| format!("cannot open the lock file: {e}"))?;
@@ -447,6 +458,7 @@ impl Manager {
             shutdown: Arc::new(AtomicBool::new(false)),
             counter: AtomicU64::new(0),
             brokers,
+            data,
             limits: Arc::new(std::sync::RwLock::new(limits)),
         });
         let entries = std::fs::read_dir(&m.root).map_err(|e| e.to_string())?;
@@ -473,6 +485,10 @@ impl Manager {
         }
         // Release the workspace so another manager (or a restarted server) can take over.
         lock(&self.lock).take();
+    }
+
+    pub fn data(&self) -> &Arc<ezt_data::Registry> {
+        &self.data
     }
 
     pub fn brokers(&self) -> &Arc<Brokers> {
@@ -550,12 +566,8 @@ impl Manager {
             return Err(LiveError::Invalid(format!("fix {} error(s) before deploying; first: line {}: {}", errors.len(), first.line, first.message)));
         }
         req.feed.validate().map_err(LiveError::Invalid)?;
-        let bar_seconds = req.bar_seconds.unwrap_or(match &req.feed {
-            FeedSpec::TwelveData { interval_secs, .. } => *interval_secs as f64,
-            FeedSpec::Broker { tick_ms, .. } => (*tick_ms as f64 / 1000.0).max(1.0),
-            _ => 86_400.0,
-        });
-        let feed = feed::open_with(&req.feed, bar_seconds, Some(&self.brokers)).map_err(LiveError::Invalid)?;
+        let bar_seconds = req.bar_seconds.unwrap_or_else(|| req.feed.default_bar_seconds());
+        let feed = feed::open_with(&req.feed, bar_seconds, Some(&self.brokers), Some(&self.data)).map_err(LiveError::Invalid)?;
         let risk = Risk { max_position_value: req.max_position_value };
         let id = self.new_id();
         let dir = self.root.join(&id);
@@ -566,8 +578,8 @@ impl Manager {
         let mut warning = None;
         if let Execution::Broker { broker, limits, confirm } = &req.execution {
             let (spec, effective) = self.brokers.check_for_trading(broker, limits, confirm.as_deref()).map_err(LiveError::Invalid)?;
-            if spec.environment() == bk::Environment::Live && matches!(req.feed, FeedSpec::Replay { .. } | FeedSpec::Simulated { .. }) {
-                return Err(LiveError::Invalid("a connection that trades real money needs real prices: use a broker or Twelve Data feed, not a simulated one".into()));
+            if spec.environment() == bk::Environment::Live && !req.feed.is_real() {
+                return Err(LiveError::Invalid("a connection that trades real money needs real prices: use a broker or market-data feed, not a simulated one".into()));
             }
             // Reach the brokerage once, on a separate unrecorded connection, to check the credentials
             // and learn the starting equity (the figure returns are measured against).
@@ -771,7 +783,7 @@ impl Manager {
         let feed = if stored.status.is_final() {
             None
         } else {
-            match feed::open_with(&stored.feed, stored.bar_seconds, Some(&self.brokers)) {
+            match feed::open_with(&stored.feed, stored.bar_seconds, Some(&self.brokers), Some(&self.data)) {
                 Ok(mut f) => {
                     f.skip(engine.bar_count());
                     Some(f)
@@ -1225,6 +1237,7 @@ impl Deployment {
                     }
                     return;
                 }
+                Poll::Wait => {}
                 Poll::Failed(e) => self.feed_failed(e),
             }
         }

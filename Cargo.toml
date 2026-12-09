@@ -4,6 +4,7 @@ members = [
   "core/transpiler/",
   "core/agent/",
   "core/broker/",
+  "core/data/",
   "core/studio/",
   "servers/datasrv/",
   "servers/jobsrv/",

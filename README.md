@@ -87,7 +87,8 @@ cargo run -p studio          # then open http://127.0.0.1:8787
 | `core/engine` | Placeholder for the strategy execution engine. |
 | `servers/com` | Shared library: wire protocol, data types, database access (MySQL, PostgreSQL, SQLite or your own backend), market-data providers' interfaces. |
 | `servers/srvman` | Service manager: reads `system.toml`, starts and monitors the other servers, serves the HTTPS API. |
-| `servers/datasrv` | Market-data server (Twelve Data provider). |
+| `core/data` | Generic market-data engine: any data API described by a JSON mapping (Twelve Data and Tradier ship). [docs/data-providers.md](docs/data-providers.md) |
+| `servers/datasrv` | Market-data server: streams prices and keeps bars from a provider mapping. |
 | `servers/jobsrv` | Runs compiled strategies for users, within a capacity limit. |
 | `servers/codesrv` | Builds uploaded SML source into loadable plugins. |
 | `servers/cli` | Interactive command-line client for the servers. |
@@ -103,9 +104,9 @@ The language: [docs/sml-language.md](docs/sml-language.md).
 The servers are started by `srvman` from a `system.toml`:
 
 ```sh
-cp system.example.toml system.toml      # then edit: database, paths, API key
+cp system.example.toml system.toml      # then edit: database, paths, data provider and its key
 secret/generate.sh                      # self-signed dev certificate (needs openssl)
-export TWELVEDATA_API_KEY=...           # https://twelvedata.com (or set apikey in system.toml)
+# add your data provider: import its mapping (system.toml `import`) and set its key in [servers.datasrv.keys]
 cargo build --workspace
 cargo run -p srvman
 ```
@@ -130,7 +131,7 @@ Requirements and caveats you should know about before trying:
 | --- | --- |
 | SML compiler (`compile`) | Builds on current Rust; parses and generates C++ for the examples. Reports syntax errors with line/column and exits non-zero on failure. **Semantic checking is shallow**: member access, call arguments and `goto` targets are not verified. |
 | `ezt-agent` | Unit-tested; the agent loop was exercised end to end against a local stand-in for the API. It has **not** been evaluated against the live API on a benchmark of requests. |
-| Live deployments | Run inside Studio on a simulated account; restart recovery is tested bit for bit. The Twelve Data feed was tested only against a local stand-in, not the real service. Not connected to `srvman`/`jobsrv` ([docs/live.md](docs/live.md)). |
+| Live deployments | Run inside Studio on a simulated account; restart recovery is tested bit for bit. Market-data providers (Twelve Data, Tradier, or your own mapping) were tested only against local stand-ins, not the real services. Not connected to `srvman`/`jobsrv` ([docs/live.md](docs/live.md)). |
 | Brokerage connections | A `Broker` trait, a paper broker, one generic adapter that any brokerage plugs into with a JSON mapping, limits, kill switch and replay-based recovery ([docs/brokers.md](docs/brokers.md)). Tested only against local imitations of brokerage APIs; nothing is built in: mappings and connections live in the configuration store (the database when one is set up), imported from JSON or added in Settings, and the example Alpaca and Tradier mappings (Tradier: stocks, options and spreads, [docs/tradier.md](docs/tradier.md)) are **unverified** against the real services. Real-money use is gated behind `--allow-live`. |
 | Strategy Studio | Unit-tested (parser, analysis, diagram, simulator, tests, API) and driven end to end in a real browser. The simulator is a preview of the C++ runtime, not the runtime itself (see [docs/studio.md](docs/studio.md#what-the-simulator-does-and-does-not-do)). |
 | `srvman`, `datasrv`, `jobsrv`, `codesrv`, `cli` | Run end to end on one machine (upload, compile, load, launch, prices, restart recovery, CLI and Studio) with `db/schema.sql` and a local stand-in for Twelve Data. Not tested on several machines, with the real Twelve Data service, under load or for long. No authentication between clients and servers. See [docs/cluster.md](docs/cluster.md). |

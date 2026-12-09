@@ -173,6 +173,10 @@
       <button id="emergency" class="btn danger" title="Kill switch on, pause every brokerage deployment, cancel its working orders">Emergency stop</button>
     </div>
     <ul id="broker-list" class="broker-list"></ul>
+    <h3 class="side-h">Market data</h3>
+    <ul id="data-list" class="broker-list"></ul>
+    <div class="row"><button id="data-add" class="btn">+ Add provider</button><button id="data-import" class="btn">Import JSON</button></div>
+    <p class="hint">Where live prices come from. None are built in: each provider is a mapping of its API that you write here or import (examples in <code>examples/data-providers/</code>; see docs/data-providers.md). Providers are saved in the database. Keys you enter here are encrypted there with the master key and never shown again.</p>
     <p class="hint">Deployments run on this server, keep running when you close the browser, and are restored after a restart. They trade on a <strong>simulated account</strong> unless you pick a brokerage connection (add them by importing JSON or in the settings; see docs/brokers.md). Test a connection and use its paper environment first.</p>
   </aside>
 
@@ -318,12 +322,14 @@
         <select id="dp-feed">
           <option value="simulated">Simulated live stream</option>
           <option value="replay">Replay history</option>
-          <option value="twelve_data">Live quotes (Twelve Data)</option>
+          <option value="data">Market-data provider</option>
           <option value="broker">Quotes from the brokerage connection</option>
         </select>
       </label>
       <label id="dp-symbol-wrap">Symbol <input id="dp-symbol" value="TEST"></label>
       <label id="dp-symbols-wrap" hidden>Symbols <input id="dp-symbols" value="AAPL"></label>
+      <label id="dp-provider-wrap" hidden>Provider <select id="dp-provider"></select></label>
+      <label id="dp-datasize-wrap" hidden>Bars <select id="dp-datasize"></select></label>
       <label id="dp-tick-wrap">Seconds per bar <input id="dp-tick" type="number" min="0.02" step="any" value="1"></label>
       <label id="dp-interval-wrap" hidden>Poll every (seconds) <input id="dp-interval" type="number" min="5" step="1" value="60"></label>
     </div>
@@ -389,6 +395,17 @@
     <p class="hint">Leave a field empty for no limit. Changes apply from the next bar and are recorded in the activity log.</p>
     <div id="lm-error" class="error-box" hidden></div>
     <div class="row"><button type="submit" class="btn primary">Save</button><button type="button" id="lm-cancel" class="btn">Cancel</button></div>
+  </form>
+</div>
+
+<div id="dm-modal" class="modal" hidden>
+  <form id="dm-form" class="modal-box wide">
+    <h2 id="dm-title">Provider mapping</h2>
+    <p class="hint">The JSON mapping that tells EZTrading how to ask this API for quotes and bars. Name keys as <code>${NAME}</code> and declare them under <code>keys</code>; never paste a key value here. See docs/data-providers.md.</p>
+    <div id="dm-file-row" class="row" hidden><input type="file" id="dm-file" accept=".json,application/json"></div>
+    <textarea id="dm-text" rows="22" spellcheck="false"></textarea>
+    <div id="dm-error" class="error-box" hidden></div>
+    <div class="row"><button type="submit" id="dm-save" class="btn primary">Save</button><button type="button" id="dm-close" class="btn">Cancel</button></div>
   </form>
 </div>
 

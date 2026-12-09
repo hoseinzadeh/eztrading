@@ -1,0 +1,116 @@
+{
+  "format": "eztrading-config",
+  "version": 1,
+  "configs": [
+    {
+      "kind": "data_provider",
+      "name": "tradier",
+      "body": {
+        "name": "tradier",
+        "description": "Tradier market data (sandbox: US stocks and options, delayed 15 minutes). Change base_url to https://api.tradier.com for real-time data with a brokerage account.",
+        "docs_url": "https://documentation.tradier.com/brokerage-api/markets/get-history",
+        "base_url": "https://sandbox.tradier.com",
+        "base_url_env": [
+          "TRADIER_DATA_URL"
+        ],
+        "keys": [
+          {
+            "name": "TRADIER_TOKEN",
+            "label": "Access token",
+            "help": "Tradier dashboard > API Access (the sandbox token for sandbox.tradier.com)."
+          }
+        ],
+        "headers": {
+          "Authorization": "Bearer ${TRADIER_TOKEN}",
+          "Accept": "application/json"
+        },
+        "min_request_interval_ms": 1000,
+        "time_zone": "America/New_York",
+        "symbols": {
+          "case": "upper"
+        },
+        "bar_sizes": {
+          "1min": "1min",
+          "5min": "5min",
+          "15min": "15min",
+          "1day": "daily",
+          "1week": "weekly",
+          "1month": "monthly"
+        },
+        "errors": {
+          "message": "fault.faultstring|errors.error"
+        },
+        "history": [
+          {
+            "bar_sizes": [
+              "1min",
+              "5min",
+              "15min"
+            ],
+            "path": "/v1/markets/timesales",
+            "query": {
+              "symbol": "{symbol}",
+              "interval": "{bar_size}",
+              "start": "{start}",
+              "end": "{end}"
+            },
+            "time_format": "%Y-%m-%d %H:%M",
+            "at": "series.data",
+            "map": {
+              "time": "timestamp|time",
+              "open": "open",
+              "high": "high",
+              "low": "low",
+              "close": "close",
+              "volume": "volume"
+            }
+          },
+          {
+            "bar_sizes": [
+              "1day",
+              "1week",
+              "1month"
+            ],
+            "path": "/v1/markets/history",
+            "query": {
+              "symbol": "{symbol}",
+              "interval": "{bar_size}",
+              "start": "{start}",
+              "end": "{end}"
+            },
+            "time_format": "%Y-%m-%d",
+            "at": "history.day",
+            "map": {
+              "time": "date",
+              "open": "open",
+              "high": "high",
+              "low": "low",
+              "close": "close",
+              "volume": "volume"
+            }
+          }
+        ],
+        "quote": {
+          "path": "/v1/markets/quotes",
+          "query": {
+            "symbols": "{symbol}"
+          },
+          "at": "quotes.quote",
+          "map": {
+            "symbol": "symbol",
+            "last": "last",
+            "bid": "bid",
+            "ask": "ask",
+            "open": "open",
+            "high": "high",
+            "low": "low",
+            "close": "close",
+            "volume": "volume",
+            "time": "trade_date"
+          },
+          "poll_secs": 5
+        }
+      }
+    }
+  ]
+}

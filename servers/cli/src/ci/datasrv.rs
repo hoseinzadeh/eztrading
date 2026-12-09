@@ -87,11 +87,10 @@ impl CommandInterface for DataSrvCI {
                 match arg.name.as_str() {
                     "--interval" => {
                         if let Value::Str(Some(si)) = &arg.value {
-                            if let Some(i) = Interval::from_str(si) {
+                            if let Some(i) = Interval::parse(si) {
                                 filter = filter.interval(i)
                             } else {
-                                return Err(failed!(format!("Unknown interval `{}` (available values ar '1min', '5min', '15min', \
-                                '30min', '45min', '1h', '2h', '4h', 'daily', 'weekly', and 'monthly')", si)));
+                                return Err(failed!(format!("Unknown bar size `{}` (examples: 1min, 5min, 1h, 4h, 1day, 1week, 1month)", si)));
                             }
                         }
                     }
