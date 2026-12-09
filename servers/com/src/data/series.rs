@@ -63,55 +63,47 @@ series, and reconstruct the history. Then, it sends the new history file to the
 #[derive(Debug)]
 pub struct Series {
     data: HashMap<Interval, (CVec<Ticker>, i64)>,
+    /// The bar sizes kept, smallest first.
+    sizes: Vec<Interval>,
     symbol: String,
     exchange: Option<String>,
 }
 
 impl Series {
-    /// Returns the size of vector stored in a file in bytes
+    /// Returns the size in bytes of one symbol's series: `sizes` vectors of `cap` bars
     #[inline]
-    pub fn size_of(cap: usize) -> usize {
-        11 * CVec::<Ticker>::size_of(cap)
+    pub fn size_of(cap: usize, sizes: usize) -> usize {
+        sizes * CVec::<Ticker>::size_of(cap)
     }
 
     /// Returns a new instance of [`Series`] and the new file position
     ///
     /// * `base`: the base address of the memory mapped file
-    /// * `offset`: position of this object in the file
     /// * `trunc`: truncate the memory for all vectors
     /// * `cap`: the maximum number of objects on each vector
+    /// * `sizes`: the bar sizes to keep, in the order they are laid out in the file
     pub fn new<S: ToString>(
         symbol: S,
         mut base: *mut u8,
         trunc: bool,
         cap: usize,
+        sizes: &[Interval],
     ) -> (Self, *mut u8) {
-        use Interval::*;
-        static INTERVALS: [Interval; 11] = [
-            Every1Minute,
-            Every5Minutes,
-            Every15Minutes,
-            Every30Minutes,
-            Every45Minutes,
-            Every1Hour,
-            Every2Hours,
-            Every4Hours,
-            Daily,
-            Weekly,
-            Monthly,
-        ];
         let mut data = HashMap::new();
-        for int in &INTERVALS {
+        for int in sizes {
             unsafe {
                 let cvec = CVec::<Ticker>::new(base, trunc, cap);
                 base = cvec.next_base();
                 data.insert(*int, (cvec, 0));
             }
         }
+        let mut sorted = sizes.to_vec();
+        sorted.sort_by_key(|s| (s.secs(), s.unit));
         (
             Self {
                 symbol: symbol.to_string(),
                 data,
+                sizes: sorted,
                 exchange: None,
             },
             base,
@@ -134,8 +126,13 @@ impl Series {
             }
         }
 
-        let int = filter.interval.unwrap_or(Interval::Every1Minute);
-        let (vec, last_fetch_time) = self.data.get_mut(&int).unwrap();
+        let Some(int) = filter.interval.or_else(|| self.sizes.first().copied()) else {
+            return Err(crate::failed!("No bar sizes are configured"));
+        };
+        let kept = self.sizes.iter().map(|s| s.to_string()).collect::<Vec<_>>().join(", ");
+        let Some((vec, last_fetch_time)) = self.data.get_mut(&int) else {
+            return Err(crate::failed!(format!("{int} bars are not kept here (kept: {kept})")));
+        };
         if let Some(last) = vec.last() {
             // Fetch missing data
             let cur_time = Utc::now().timestamp();
@@ -148,8 +145,8 @@ impl Series {
                 }
             }
             // Use half interval to cover delayed data
-            let last_time_threshold = *last_fetch_time + int.as_secs() / 2;
-            if diff > int.as_secs() + 30 && cur_time > last_time_threshold {
+            let last_time_threshold = *last_fetch_time + int.secs() / 2;
+            if diff > int.secs() + 30 && cur_time > last_time_threshold {
                 let mut filter = filter.clone().start(last.time() + 1).end(cur_time + 360);
                 if let Some(exch) = &self.exchange {
                     filter = filter.exchange(exch.clone());

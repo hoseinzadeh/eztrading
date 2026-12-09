@@ -133,6 +133,10 @@ settings) is a configuration record: a `kind` (such as `data` or `broker`), a `n
 last changed. Nothing about providers or brokers is built in: each adapter reads its records, and
 users set them up in Studio's Settings or from a JSON file.
 
+Market-data providers use the kinds `data_provider` (the mapping) and `data_provider_keys` (where
+each key comes from), with key values kept as secrets named `data_provider/<provider>/<KEY>`; see
+[data-providers.md](data-providers.md).
+
 A record never holds a secret. Where it needs one, it holds a reference, `{"$secret": "name"}`, and
 the secret is stored apart, encrypted:
 

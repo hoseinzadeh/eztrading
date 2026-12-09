@@ -1,7 +1,7 @@
 use super::market::Market;
 use super::TimeSeries;
-use super::{search::Filter, series::Series, Ticker};
-use crate::net::{Packet, Symbol, WebSocketClient};
+use super::{search::{Filter, Interval}, series::Series, Ticker};
+use crate::net::{Packet, Symbol};
 use crate::status::{ErrorCode, Status};
 use crate::{convert, failed};
 use crossbeam_channel::{RecvTimeoutError, Sender};
@@ -16,17 +16,20 @@ use std::{
     time::Duration,
 };
 
-// TODO: Make it multi tiered
+/// Default number of bars kept per symbol and bar size.
 pub const HISTORY_SIZE: usize = 20000;
+
+/// Delivers live prices for the given symbols on the channel until the flag turns false
+/// (returns `Ok`) or the connection fails (returns `Err`; the caller reconnects).
+pub type LiveFeed = Box<dyn Fn(Vec<String>, crossbeam_channel::Sender<(String, Ticker)>, Arc<AtomicBool>) -> Result<(), Status> + Send>;
 
 /// Data Provider Trait
 ///
 /// The struct implementing this trait is the code object that performs the following tasks:
-///   1. Connects to a data provider websocket like twelvedata.com
+///   1. Connects to a market-data provider (see the `ezt_data` crate for the generic one)
 ///   2. Creates a [`Series`] object by fetching the history of the given symbols
 ///   3. Manage the cache
 pub trait Provider {
-    type WS: WebSocketClient;
     type WSData: Send + Sync + From<Ticker> + 'static;
 
     /// Return the workspace path
@@ -59,14 +62,28 @@ pub trait Provider {
     /// Returns true if the provider is running
     fn is_working(&self) -> &Arc<AtomicBool>;
 
-    /// Creates a default instance of the provider
-    fn create<S1: ToString, S2: ToString>(workspace: S1, apikey: S2) -> Self;
-
     /// Stop working
     fn stop(&self);
 
-    /// Self Initialization
-    fn init(&mut self, api_key: &str) -> Result<(), Status>;
+    /// Self Initialization (e.g. loads market hours)
+    fn init(&mut self) -> Result<(), Status>;
+
+    /// The bar sizes kept for every symbol
+    fn bar_sizes(&self) -> Vec<Interval>;
+
+    /// How many bars are kept per symbol and bar size
+    fn history_size(&self) -> usize {
+        HISTORY_SIZE
+    }
+
+    /// The live price feed (a WebSocket stream or polling, as the provider allows)
+    fn live_feed(&self) -> LiveFeed;
+
+    /// How long to wait before reconnecting after the live feed fails. The feed keeps
+    /// reconnecting until the provider stops.
+    fn reconnect_delay(&self) -> Duration {
+        Duration::from_secs(5)
+    }
 
     /// Return an immutable reference to the markets map
     fn markets(&self) -> &Arc<HashMap<String, Market<Self>>>;
@@ -88,26 +105,29 @@ pub trait Provider {
     /// Process the ticker and prepare a packet to send to the listener
     fn send_to_listener(sym: &String, t: Ticker) -> Packet;
 
-    /// Creates and launch a new provider
-    fn launch<'a, S: AsRef<Path> + Display>(
-        workspace: S,
+    /// Launches a provider made by `make` (which sets its workspace and settings)
+    fn launch<S: AsRef<Path> + Display>(
+        make: &dyn Fn() -> Result<Self, Status>,
         symbols: Vec<S>,
-        api_key: String,
         cert: &str,
         key: &str,
         addr: impl Into<SocketAddr>,
     ) -> Result<Self, Status>
     where
-        Self: Sized + Default + Send + 'static,
+        Self: Sized + Send + 'static,
     {
-        convert!(std::fs::create_dir_all(&workspace), ErrorCode::FS)?;
         use std::fs::OpenOptions;
 
-        let mut this = Self::default(); // = convert!(bincode::deserialize(slice), ErrorCode::IO)?;
+        let mut this = make()?;
+        convert!(std::fs::create_dir_all(this.workspace()), ErrorCode::FS)?;
         *this.symbols().lock().unwrap() = symbols.iter().map(|s| s.to_string()).collect();
-        this.set_workspace(workspace);
         this.is_working().store(true, Relaxed);
-        this.init(api_key.as_str())?;
+        this.init()?;
+        let sizes = this.bar_sizes();
+        let cap = this.history_size();
+        if sizes.is_empty() {
+            return Err(failed!("No bar sizes to keep", ErrorCode::Data));
+        }
 
         let dataset_filename = format!("{}/dataset.dat", this.workspace());
         let dataset = convert!(
@@ -118,13 +138,20 @@ pub trait Provider {
                 .open(dataset_filename),
             ErrorCode::FS
         )?;
-        let mut len = dataset.metadata().unwrap().len() as usize;
-        let mut initialize = false;
-        let sector_size = Series::size_of(HISTORY_SIZE);
-        if len < 8 {
-            initialize = true;
-            len = this.symbols().lock().unwrap().len() * sector_size;
-            dataset.set_len(len as u64).unwrap();
+        // The file layout depends on the symbols, bar sizes and capacity; start over when they change.
+        let layout = format!(
+            "{}\n{}\n{cap}\n",
+            this.symbols().lock().unwrap().join(","),
+            sizes.iter().map(|s| s.to_string()).collect::<Vec<_>>().join(",")
+        );
+        let layout_filename = format!("{}/dataset.layout", this.workspace());
+        let len = this.symbols().lock().unwrap().len() * Series::size_of(cap, sizes.len());
+        let same_layout = std::fs::read_to_string(&layout_filename).map(|l| l == layout).unwrap_or(false);
+        let initialize = !same_layout || dataset.metadata().map(|m| m.len() as usize != len).unwrap_or(true);
+        if initialize {
+            convert!(dataset.set_len(0), ErrorCode::FS)?;
+            convert!(dataset.set_len(len as u64), ErrorCode::FS)?;
+            convert!(std::fs::write(&layout_filename, &layout), ErrorCode::FS)?;
         }
         let mut memmap =
             unsafe { convert!(memmap2::MmapOptions::new().map_mut(&dataset), ErrorCode::FS)? };
@@ -137,7 +164,7 @@ pub trait Provider {
         let syms = binding.lock().unwrap();
         for sym in &*syms {
             let stream;
-            (stream, base) = Series::new(sym.clone(), base, initialize, HISTORY_SIZE);
+            (stream, base) = Series::new(sym.clone(), base, initialize, cap, &sizes);
             streams.insert(sym.clone(), Mutex::new(stream));
         }
 
@@ -212,18 +239,18 @@ pub trait Provider {
         );
 
         let working = this.is_working().clone();
-        let builder = thread::Builder::new().name("realtime-websocket".into());
+        let builder = thread::Builder::new().name("realtime-feed".into());
         let symbols = this.symbols().clone();
+        let feed = this.live_feed();
+        let delay = this.reconnect_delay();
         builder
             .spawn(move || {
                 while working.load(Relaxed) {
-                    match Self::WS::create(symbols.clone(), tx.clone(), &api_key) {
-                        Ok(_) => (),
-                        Err(e) => {
-                            eprintln!("{e}");
-                            eprintln!("Attempting to reconnect ...");
-                            thread::sleep(Duration::from_secs(5));
-                        }
+                    let syms = symbols.lock().unwrap().clone();
+                    if let Err(e) = feed(syms, tx.clone(), working.clone()) {
+                        eprintln!("{e}");
+                        eprintln!("Reconnecting in {}s ...", delay.as_secs_f32());
+                        thread::sleep(delay);
                     }
                 }
             })

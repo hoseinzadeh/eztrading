@@ -180,7 +180,15 @@ async fn main() -> std::io::Result<()> {
     // The limits are set before anything is restored so that the saved ones apply from the start.
     let dir = args.dir.clone();
     let limits = config::live_limits(&settings);
-    let live_manager = web::block(move || studio::live::Manager::open_with_limits(&dir, brokers, limits))
+    // Market-data providers are records in the database: the platform's with --db-url, otherwise
+    // a SQLite database in the workspace. Nothing is built in.
+    let data_db = match &args.db_url {
+        Some(url) => com::db::DbConfig::from_url(url).and_then(|c| c.normalized()).map_err(other)?,
+        None => studio::data_store::workspace_db(&args.dir).map_err(other)?,
+    };
+    let data = Arc::new(studio::data_store::database(&data_db).map_err(other)?);
+    println!("Market-data providers are kept in {}", data.config().describe());
+    let live_manager = web::block(move || studio::live::Manager::open_full(&dir, brokers, limits, data))
         .await
         .map_err(other)?
         .map_err(other)?;

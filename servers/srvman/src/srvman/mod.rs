@@ -153,16 +153,50 @@ pub struct Servers {
     pub codesrv: HashMap<String, CodeServer>,
 }
 
+/// Where the data server finds one API key.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum KeyRef {
+    /// A file on the data server's machine.
+    File { file: String },
+    /// An environment variable on the data server's machine.
+    Env { env: String },
+    /// The value itself (passed in the data server's environment).
+    Value(String),
+}
+
 #[derive(Deserialize, Debug)]
 pub struct DataServer {
     pub host: String,
     pub exec: String,
     pub port: u16,
     pub user: String,
+    /// Replaced by `keys`; kept only to explain the change.
     pub apikey: Option<String>,
     pub workspace: Option<String>,
-    /// Symbols streamed in real time (default: AAPL, BTC/USD)
+    /// Symbols streamed in real time (required)
     pub symbols: Option<Vec<String>>,
+    /// Market-data provider: the name of one set up in the database (required;
+    /// nothing is built in)
+    pub provider: Option<String>,
+    /// Import files (or mapping files) on the data server's machine to load into the database at start
+    #[serde(default)]
+    pub import: Vec<String>,
+    /// API keys the provider needs, by the names its mapping declares: where the data server
+    /// reads each one (`{ file = "/path" }` or `{ env = "VARIABLE" }` on its machine), or the
+    /// value itself.
+    #[serde(default)]
+    pub keys: std::collections::BTreeMap<String, KeyRef>,
+    /// Bar sizes to keep (default: every size the provider serves)
+    pub bar_sizes: Option<Vec<String>>,
+    /// Bars kept per symbol and bar size
+    pub history_bars: Option<usize>,
+    /// Seconds between price polls for providers without a stream
+    pub poll_secs: Option<u64>,
+    /// Address the data server's own websocket listens on (default 127.0.0.1:9231)
+    pub ws_addr: Option<String>,
+    /// Seconds to wait before reconnecting after the provider's live feed fails (default 5)
+    pub reconnect_secs: Option<u64>,
     pub cert: Option<String>,
     pub key: Option<String>,
     /// Environment variables for this server only
@@ -281,12 +315,43 @@ impl SrvMan {
 
         let datasrv = &this.servers.datasrv;
         let datasrv_addr = format!("{}:{}", datasrv.host, datasrv.port);
-        let apikey = match &datasrv.apikey {
-            Some(k) => Some(expand(k, &env).map_err(|e| bad_env("datasrv", e))?),
-            None => None,
-        };
-        let datasrv_env = server_env(&this.env, &datasrv.env, &[db_secret.clone(), key_secret.clone(), ("TWELVEDATA_API_KEY", apikey)], &env)
-            .map_err(|e| bad_env("datasrv", e))?;
+        if datasrv.apikey.is_some() {
+            return Err(failed!("system.toml: `apikey` under [servers.datasrv] was replaced by a keys table. Write where the data server reads the key, e.g.\n[servers.datasrv.keys]\nMY_API_KEY = { file = \"/etc/eztrading/my-api-key\" }\n(see docs/data-providers.md)"));
+        }
+        if datasrv.provider.as_deref().map(str::trim).unwrap_or_default().is_empty() {
+            return Err(failed!("system.toml: [servers.datasrv] needs `provider`, the name of a market-data provider you set up (nothing is built in; see docs/data-providers.md)"));
+        }
+        if datasrv.symbols.as_ref().map(|s| s.iter().all(|x| x.trim().is_empty())).unwrap_or(true) {
+            return Err(failed!("system.toml: [servers.datasrv] needs `symbols`, e.g. symbols = [\"AAPL\", \"MSFT\"]"));
+        }
+        let quote = |v: &str| format!("'{}'", v.replace('\'', "'\\''"));
+        let (mut key_values, mut key_args): (Vec<(String, String)>, Vec<String>) = (vec![], vec![]);
+        for (name, r) in &datasrv.keys {
+            if !ezt_data::spec::valid_key_name(name) {
+                return Err(failed!(format!("system.toml: `{name}` under [servers.datasrv.keys] must be upper-case letters, digits and _")));
+            }
+            match r {
+                KeyRef::File { file } => key_args.push(format!("--key-file {}", quote(&format!("{name}={file}")))),
+                KeyRef::Env { env: var } => {
+                    if !ezt_data::spec::valid_key_name(var) {
+                        return Err(failed!(format!("system.toml: [servers.datasrv.keys] {name}: `{var}` is not an environment variable name")));
+                    }
+                    key_args.push(format!("--key-env {name}={var}"));
+                }
+                KeyRef::Value(value) => key_values.push((name.clone(), expand(value, &env).map_err(|e| bad_env("datasrv", e))?)),
+            }
+        }
+        // Key values written in system.toml travel like the other secrets, over ssh's input. The
+        // user listed these keys for the data server, so its provider may read them.
+        let mut secrets: Vec<(&str, Option<String>)> = vec![db_secret.clone(), key_secret.clone()];
+        let allowed = key_values.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(",");
+        if !key_values.is_empty() {
+            secrets.push(("EZT_DATA_KEYS", Some(allowed)));
+        }
+        for (n, v) in &key_values {
+            secrets.push((n.as_str(), Some(v.clone())));
+        }
+        let datasrv_env = server_env(&this.env, &datasrv.env, &secrets, &env).map_err(|e| bad_env("datasrv", e))?;
         let workspace = datasrv
             .workspace
             .as_ref()
@@ -300,8 +365,17 @@ impl SrvMan {
                 datasrv.exec.clone(),
                 "--ip".to_owned(),
                 datasrv_addr.clone(),
+                db.clone(),
                 workspace,
-                datasrv.symbols.as_ref().map(|s| format!("--symbols {}", s.join(","))).unwrap_or_default(),
+                datasrv.symbols.as_ref().map(|s| format!("--symbols {}", quote(&s.join(",")))).unwrap_or_default(),
+                datasrv.provider.as_ref().map(|s| format!("--provider {}", quote(s))).unwrap_or_default(),
+                datasrv.import.iter().map(|f| format!("--import {}", quote(f))).collect::<Vec<_>>().join(" "),
+                datasrv.bar_sizes.as_ref().map(|s| format!("--bar-sizes {}", quote(&s.join(",")))).unwrap_or_default(),
+                datasrv.history_bars.map(|n| format!("--history-bars {n}")).unwrap_or_default(),
+                datasrv.poll_secs.map(|n| format!("--poll-secs {n}")).unwrap_or_default(),
+                datasrv.ws_addr.as_ref().map(|s| format!("--ws-addr {}", quote(s))).unwrap_or_default(),
+                datasrv.reconnect_secs.map(|n| format!("--reconnect-secs {n}")).unwrap_or_default(),
+                key_args.join(" "),
                 datasrv.cert.as_ref().map(|s| format!("--cert {s}")).unwrap_or_default(),
                 datasrv.key.as_ref().map(|s| format!("--key {s}")).unwrap_or_default(),
             ],

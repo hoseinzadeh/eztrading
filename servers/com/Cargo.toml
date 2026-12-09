@@ -15,6 +15,7 @@ postgres = ["dep:postgres", "dep:postgres-native-tls"]
 sqlite = ["dep:rusqlite"]
 
 [dependencies]
+data = { path = "../../core/data" }
 bincode = { workspace = true }
 chrono = { workspace = true }
 colored = { workspace = true }

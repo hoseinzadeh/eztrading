@@ -1572,8 +1572,8 @@ async function emergencyStop() {
 }
 
 let testingBroker = null;
-function openBrokerTest(name) {
-  testingBroker = name;
+function openBrokerTest(name, kind) {
+  testingBroker = { name, kind: kind || 'broker' };
   $('bt-title').textContent = 'Test ' + name;
   $('bt-steps').textContent = '';
   $('bt-modal').hidden = false;
@@ -1585,7 +1585,21 @@ async function runBrokerTest() {
   ul.append(el('li', { className: 'muted', textContent: 'Contacting the brokerage…' }));
   $('bt-run').disabled = true;
   try {
-    const r = await api('POST', `/api/brokers/${encodeURIComponent(testingBroker)}/test`, { symbol: $('bt-symbol').value.trim() || null });
+    const symbol = $('bt-symbol').value.trim() || null;
+    if (testingBroker.kind === 'data') {
+      if (!symbol) {
+        ul.textContent = '';
+        ul.append(el('li', { className: 'no', textContent: 'Type a symbol this provider serves, then Run.' }));
+        return;
+      }
+      const r = await api('POST', `/api/data-providers/${encodeURIComponent(testingBroker.name)}/test`, { symbol });
+      ul.textContent = '';
+      const li = el('li');
+      li.append(el('b', { className: r.ok ? 'ok' : 'no', textContent: r.ok ? '✓' : '✖' }), el('span', { textContent: r.message }));
+      ul.append(li);
+      return;
+    }
+    const r = await api('POST', `/api/brokers/${encodeURIComponent(testingBroker.name)}/test`, { symbol });
     ul.textContent = '';
     for (const st of r.steps) {
       const li = el('li');
@@ -1600,11 +1614,158 @@ async function runBrokerTest() {
   }
 }
 
+// ---- market-data providers --------------------------------------------------
+
+async function refreshData() {
+  const r = await api('GET', '/api/data-providers');
+  live.data = r.providers;
+  if (live.meta) live.meta.data_providers = r.providers;
+  renderData();
+}
+
+const KEY_ORIGIN = { settings: 'saved here', environment: 'from the server\'s environment', file: 'from a file on the server', explicit: 'given to the server' };
+
+function renderData() {
+  const ul = $('data-list');
+  ul.textContent = '';
+  for (const p of live.data || []) {
+    const li = el('li');
+    const head = el('div', { className: 'bn' });
+    head.append(el('span', { textContent: p.name }), el('span', { className: 'env ' + (p.ready ? 'paper' : 'invalid'), textContent: p.ready ? 'ready' : 'not ready' }));
+    const test = el('button', { type: 'button', className: 'btn', textContent: 'Test' });
+    test.addEventListener('click', () => openBrokerTest(p.name, 'data'));
+    const edit = el('button', { type: 'button', className: 'btn', textContent: 'Edit' });
+    edit.addEventListener('click', () => openMapping(p.name));
+    const rm = el('button', { type: 'button', className: 'btn', textContent: 'Remove' });
+    rm.addEventListener('click', () => removeProvider(p.name));
+    head.append(test, edit, rm);
+    li.append(head);
+    if (p.description) li.append(el('div', { className: 'bd', textContent: p.description }));
+    const caps = [p.bar_sizes.length ? 'bars: ' + p.bar_sizes.join(', ') : '', p.quotes ? 'quotes' : '', p.streaming ? 'streaming' : ''].filter(Boolean);
+    li.append(el('div', { className: 'bd', textContent: [p.hosts.join(', '), caps.join(' · ')].filter(Boolean).join(' · ') }));
+    if (p.error && !p.keys.length) li.append(el('div', { className: 'bw', textContent: p.error }));
+    for (const k of p.keys) {
+      const row = el('form', { className: 'key-row' });
+      const how = el('select');
+      for (const [v, t] of [['value', 'Paste the key'], ['env', 'Environment variable'], ['file', 'File on the server']]) how.append(el('option', { value: v, textContent: t }));
+      const input = el('input', { autocomplete: 'off', spellcheck: false });
+      const sync = () => {
+        input.type = how.value === 'value' ? 'password' : 'text';
+        input.placeholder = how.value === 'value' ? (k.origin ? 'enter to replace' : 'the key') : how.value === 'env' ? k.name : '/etc/eztrading/' + p.name + '-key';
+      };
+      how.addEventListener('change', sync);
+      sync();
+      const status = k.origin ? `${KEY_ORIGIN[k.origin]}${k.source ? ' (' + k.source + ')' : ''}` : 'missing';
+      row.append(el('span', { textContent: `${k.label || 'Key'} (${k.name}): ${status}` }), how, input, el('button', { className: 'btn', textContent: 'Save' }));
+      row.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        if (!input.value.trim()) return;
+        try {
+          await api('PUT', `/api/data-providers/${encodeURIComponent(p.name)}/keys/${encodeURIComponent(k.name)}`, { [how.value]: input.value.trim() });
+          input.value = '';
+          say(`Saved the key setting for ${p.name}`, 'ok');
+          await refreshData();
+        } catch (e) { say(e.message, 'err'); }
+      });
+      if (k.origin === 'settings' || k.source) {
+        const clear = el('button', { type: 'button', className: 'btn', textContent: 'Clear' });
+        clear.addEventListener('click', async () => {
+          try { await api('DELETE', `/api/data-providers/${encodeURIComponent(p.name)}/keys/${encodeURIComponent(k.name)}`); await refreshData(); } catch (e) { say(e.message, 'err'); }
+        });
+        row.append(clear);
+      }
+      li.append(row);
+      if (k.note) li.append(el('div', { className: 'bw', textContent: k.note }));
+    }
+    ul.append(li);
+  }
+  if (!(live.data || []).length) ul.append(el('li', { className: 'muted', textContent: 'None yet. Add or import a provider to use live prices.' }));
+}
+
+const NEW_MAPPING = {
+  name: 'myprovider',
+  description: 'What this API offers',
+  base_url: 'https://api.example.com',
+  keys: [{ name: 'MYPROVIDER_KEY', label: 'API key', help: 'Where to find it' }],
+  headers: { Authorization: 'Bearer ${MYPROVIDER_KEY}' },
+  quote: { path: '/quote', query: { symbol: '{symbol}' }, map: { last: 'price' } },
+};
+
+let editingProvider = null;
+let importingProviders = false;
+async function openMapping(name) {
+  editingProvider = name;
+  importingProviders = false;
+  $('dm-error').hidden = true;
+  $('dm-file-row').hidden = true;
+  $('dm-title').textContent = name ? `Edit ${name}` : 'Add a market-data provider';
+  try {
+    const m = name ? (await api('GET', `/api/data-providers/${encodeURIComponent(name)}`)).mapping : NEW_MAPPING;
+    $('dm-text').value = JSON.stringify(m, null, 2);
+  } catch (e) { say(e.message, 'err'); return; }
+  $('dm-modal').hidden = false;
+}
+
+function openImport() {
+  editingProvider = null;
+  importingProviders = true;
+  $('dm-error').hidden = true;
+  $('dm-file-row').hidden = false;
+  $('dm-file').value = '';
+  $('dm-title').textContent = 'Import market-data providers';
+  $('dm-text').value = '';
+  $('dm-text').placeholder = 'Paste an import file ("format": "eztrading-config"), one mapping or a list of them, or choose a file above.';
+  $('dm-modal').hidden = false;
+}
+
+async function loadImportFile() {
+  const f = $('dm-file').files[0];
+  if (!f) return;
+  if (f.size > 1024 * 1024) { say('That file is larger than 1 MB', 'err'); return; }
+  $('dm-text').value = await f.text();
+}
+
+async function saveMapping(ev) {
+  ev.preventDefault();
+  let m;
+  try { m = JSON.parse($('dm-text').value); } catch (e) {
+    $('dm-error').hidden = false;
+    $('dm-error').textContent = 'Not valid JSON: ' + e.message;
+    return;
+  }
+  try {
+    if (importingProviders) {
+      const r = await api('POST', '/api/data-providers/import', m);
+      $('dm-modal').hidden = true;
+      say(`Imported ${r.imported.join(', ')}`, 'ok');
+    } else {
+      await api('PUT', `/api/data-providers/${encodeURIComponent(m.name || '')}`, m);
+      $('dm-modal').hidden = true;
+      say(`Saved ${m.name}`, 'ok');
+    }
+    await refreshData();
+  } catch (e) {
+    $('dm-error').hidden = false;
+    $('dm-error').textContent = e.message;
+  }
+}
+
+async function removeProvider(name) {
+  const ok = await choose({
+    title: `Remove ${name}?`,
+    text: 'Deletes its mapping and any key saved for it here. Running deployments keep their connection until they restart.',
+    options: [{ id: 'yes', label: 'Remove', cls: 'danger' }],
+  });
+  if (!ok) return;
+  try { await api('DELETE', `/api/data-providers/${encodeURIComponent(name)}`); await refreshData(); } catch (e) { say(e.message, 'err'); }
+}
+
 async function refreshList() {
   const r = await api('GET', '/api/live');
   live.list = r.deployments;
   live.meta = r;
   if (live.brokerTick++ % 5 === 0 || live.brokers.kill !== r.kill_switch) refreshBrokers().catch(() => {});
+  if (!live.data) refreshData().catch(() => {});
   if (live.selected && !live.list.some((d) => d.id === live.selected)) {
     live.selected = null;
     live.cur = null;
@@ -2019,7 +2180,7 @@ function updateDeployFields() {
   fillExecOptions();
   updateExecFields();
   const kind = $('dp-feed').value;
-  const synthetic = kind !== 'twelve_data' && kind !== 'broker';
+  const synthetic = kind !== 'data' && kind !== 'broker';
   $('dp-symbol-wrap').hidden = !synthetic;
   $('dp-symbols-wrap').hidden = synthetic;
   $('dp-tick-wrap').hidden = !synthetic;
@@ -2029,6 +2190,8 @@ function updateDeployFields() {
   $('dp-csv-wrap').hidden = kind !== 'replay';
   $('dp-barsize-wrap').hidden = !synthetic;
   const note = $('dp-feed-note');
+  $('dp-provider-wrap').hidden = kind !== 'data';
+  $('dp-datasize-wrap').hidden = kind !== 'data';
   $('dp-interval').min = kind === 'broker' ? '0.25' : '5';
   $('dp-interval').step = kind === 'broker' ? 'any' : '1';
   if (kind === 'broker') {
@@ -2037,9 +2200,29 @@ function updateDeployFields() {
     note.textContent = 'Samples the last price from the brokerage connection chosen under Execution (or the first ready one) at each interval; every sample is one bar. Orders always go to the connection under Execution.';
   } else if (kind === 'simulated') note.textContent = 'An endless synthetic price stream, one bar per interval. Deterministic for a seed, so it can be resumed exactly after a restart.';
   else if (kind === 'replay') note.textContent = 'Plays a price history back one bar per interval and finishes when it ends. A quick way to watch a strategy run through a past market.';
-  else note.textContent = live.meta && live.meta.twelvedata
-    ? 'Polls the latest price once per interval using the server\'s Twelve Data key. Bars are the polled prices.'
-    : 'Needs TWELVEDATA_API_KEY in the server\'s environment, which is not set: the deployment will be refused.';
+  else updateDataFields();
+}
+
+/** The provider and bar-size pickers of the market-data feed. */
+function updateDataFields() {
+  const providers = (live.meta && live.meta.data_providers) || [];
+  const sel = $('dp-provider');
+  const keep = sel.value;
+  sel.textContent = '';
+  for (const p of providers) sel.append(el('option', { value: p.name, textContent: p.name + (p.ready ? '' : ' (not ready)') }));
+  if (providers.some((p) => p.name === keep)) sel.value = keep;
+  const p = providers.find((x) => x.name === sel.value);
+  const size = $('dp-datasize');
+  const keepSize = size.value;
+  size.textContent = '';
+  if (!p || p.quotes) size.append(el('option', { value: '', textContent: 'Latest quote at each poll' }));
+  for (const b of (p && p.history ? p.bar_sizes : [])) size.append(el('option', { value: b, textContent: `Finished ${b} bars` }));
+  if ([...size.options].some((o) => o.value === keepSize)) size.value = keepSize;
+  const note = $('dp-feed-note');
+  if (!p) note.textContent = 'No market-data provider is set up. Add one under Market data in the Live view.';
+  else if (!p.ready) note.textContent = `${p.name} is not ready: ${p.error || 'enter its key under Market data'}. The deployment will be refused.`;
+  else if (size.value) note.textContent = `Asks ${p.name} once per interval and applies each ${size.value} bar once it has finished. Other sizes can be typed into the mapping or built from smaller ones.`;
+  else note.textContent = `Polls the latest price from ${p.name} once per interval. Bars are the polled prices.`;
 }
 
 async function openDeploy() {
@@ -2048,7 +2231,7 @@ async function openDeploy() {
   if (!a || !a.ok) { say('Fix the syntax error before deploying.', 'err'); return; }
   const errors = (a.diagnostics || []).filter((d) => d.severity === 'error');
   if (errors.length) { say(`Fix ${errors.length} error(s) before deploying: ${errors[0].message}`, 'err'); return; }
-  try { await refreshList(); await refreshBrokers(); } catch { /* the dialog still works */ }
+  try { await refreshList(); await refreshBrokers(); await refreshData(); } catch { /* the dialog still works */ }
   const base = state.file ? baseName(state.file) : 'strategy';
   $('dp-name').value = base + (state.machine ? ` · ${state.machine}` : '');
   $('dp-source').textContent = `${state.file || 'unsaved buffer'}${state.machine ? ' · machine ' + state.machine : ''}${state.dirty ? ' (includes unsaved changes)' : ''}`;
@@ -2081,7 +2264,9 @@ function deployFeed() {
     const c = selectedConnection() || live.brokers.list.find((x) => x.ready);
     return { kind, broker: c ? c.name : '', symbols, tick_ms: Math.round(Number($('dp-interval').value) * 1000) };
   }
-  return { kind, symbols, interval_secs: Number($('dp-interval').value) };
+  const feed = { kind, provider: $('dp-provider').value, symbols, interval_secs: Number($('dp-interval').value) };
+  if ($('dp-datasize').value) feed.bar_size = $('dp-datasize').value;
+  return feed;
 }
 
 async function submitDeploy(ev) {
@@ -2171,6 +2356,13 @@ function wire() {
   $('cl-cancel').addEventListener('click', () => { $('cluster-modal').hidden = true; if (live.view === 'cluster') refreshCluster().catch(() => {}); });
   $('live-new').addEventListener('click', () => { setView('editor'); openDeploy(); });
   $('dp-feed').addEventListener('change', updateDeployFields);
+  $('dp-provider').addEventListener('change', updateDataFields);
+  $('dp-datasize').addEventListener('change', updateDataFields);
+  $('data-add').addEventListener('click', () => openMapping(null));
+  $('data-import').addEventListener('click', openImport);
+  $('dm-file').addEventListener('change', () => loadImportFile().catch((e) => say(e.message, 'err')));
+  $('dm-form').addEventListener('submit', saveMapping);
+  $('dm-close').addEventListener('click', () => { $('dm-modal').hidden = true; });
   $('dp-exec').addEventListener('change', () => { updateExecFields(); if ($('dp-feed').value === 'broker') updateDeployFields(); });
   $('kill-toggle').addEventListener('click', toggleKill);
   $('emergency').addEventListener('click', emergencyStop);

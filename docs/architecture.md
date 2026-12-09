@@ -17,7 +17,7 @@ binary protocol (`servers/com`), plus a compiler for the strategy language.
    └────┬────┘    │ strategies│    │ plugins  │          │
         │         └────┬─────┘     └────┬─────┘          │
         ▼              ▼                ▼                ▼
-   Twelve Data      plugins (.so/.dylib)      database (MySQL, PostgreSQL, SQLite, ...)
+   data providers   plugins (.so/.dylib)      database (MySQL, PostgreSQL, SQLite, ...)
 ```
 
 ## Components
@@ -39,8 +39,13 @@ binary protocol (`servers/com`), plus a compiler for the strategy language.
   `codesrv` instances (through `ssh`, using the `user`/`host` entries, even on localhost), watches
   their heartbeats, routes requests (upload, build, load plugin, launch, stop,
   subscribe) and exposes the HTTPS API to clients.
-* **`servers/datasrv`** — fetches market data through a provider (currently
-  Twelve Data over REST and WebSocket) and streams updates to listeners.
+* **`core/data`** — the generic market-data engine: runs provider mappings
+  (JSON descriptions of a data API: bars, quotes, streams, symbols, time zones,
+  keys) and builds bar sizes the API does not serve. See
+  [data-providers.md](data-providers.md).
+* **`servers/datasrv`** — fetches market data through a provider mapping
+  (Twelve Data and Tradier ship) over REST and WebSocket, keeps the bar sizes
+  you choose, and streams updates to listeners.
 * **`servers/codesrv`** — receives SML source, runs the build script (`pack.sh`)
   and stores the resulting plugin; can publish it with a price.
 * **`servers/jobsrv`** — loads plugins, launches *machines* for users with their

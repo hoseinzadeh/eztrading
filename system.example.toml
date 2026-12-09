@@ -84,13 +84,33 @@ host = "127.0.0.1"
 port = 2021
 user = "your-user"
 exec = "/path/to/eztrading/target/debug/datasrv"
-# Your Twelve Data key (https://twelvedata.com). Omit this line to use the
-# TWELVEDATA_API_KEY environment variable of the data server's machine, or write
-# apikey = "${TWELVEDATA_API_KEY}" to pass on srvman's own.
-apikey = "YOUR_TWELVEDATA_API_KEY"
 workspace = "/tmp/eztrading/data"
-# Symbols streamed in real time (the data server subscribes to these; bots can only listen to them)
+# Symbols streamed in real time (required; the data server subscribes to these, bots can only
+# listen to them)
 symbols = ["AAPL", "BTC/USD"]
+# Market-data provider (required): the name of one saved in the database. Nothing is built in:
+# set one up in Studio's Market data settings, with `ezt-db import`, or list import files here
+# that the data server loads into the database at start (examples to copy or adapt are in
+# examples/data-providers/; see docs/data-providers.md).
+provider = "my-provider"
+import = ["/path/to/my-provider.json"]
+# Bar sizes to keep (default: every size the provider serves). Sizes the provider does not
+# serve are built from smaller ones, e.g. 3min from 1min.
+# bar_sizes = ["1min", "5min", "1h", "1day"]
+# history_bars = 20000
+# Seconds to wait before reconnecting after the provider's live feed fails
+# reconnect_secs = 5
+# Where the data server's own websocket listens for clients (default 127.0.0.1:9231, this
+# machine only). Use "0.0.0.0:9231" to accept other machines, behind TLS (cert and key).
+# ws_addr = "127.0.0.1:9231"
+
+# API keys the provider needs, by the names its mapping declares, and where the data server
+# reads each one on its own machine: a file ({ file = "/absolute/path" }, readable only by the
+# data server's user) or an environment variable ({ env = "VARIABLE" }). Keep key values out of
+# this file. Without this table the data server uses the key saved in the database (set in
+# Studio's settings or with `ezt-db`), or a variable of the same name listed in EZT_DATA_KEYS.
+[servers.datasrv.keys]
+MY_PROVIDER_API_KEY = { file = "/etc/eztrading/my-provider-key" }
 
 [servers.jobsrv.1]
 host = "127.0.0.1"

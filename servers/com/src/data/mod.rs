@@ -150,8 +150,7 @@ impl Timed for Ticker {
     }
 
     fn update(&mut self, val: &Self, int: &Interval) {
-        let t = int.as_secs();
-        self.datetime = (val.datetime / t) * t;
+        self.datetime = int.floor(val.datetime);
         self.close = val.close;
         self.low = self.low.min(val.close);
         self.high = self.high.max(val.close);

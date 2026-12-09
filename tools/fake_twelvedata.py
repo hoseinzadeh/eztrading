@@ -71,6 +71,8 @@ def http_reply(connection, request):
                  "time_to_open": "00:00:00", "time_to_close": "05:00:00"} for n, c in (("NASDAQ", "XNAS"), ("NYSE", "XNYS"))]
     elif u.path == "/time_series":
         body = series(syms[0], q) if len(syms) == 1 else {s: series(s, q) for s in syms}
+    elif u.path == "/price":
+        body = {"price": f"{walk(syms[0], 1, 60, int(time.time()))[0][4]:.4f}"} if syms else {"code": 400, "message": "symbol is required", "status": "error"}
     elif u.path == "/earliest_timestamp":
         e = {"datetime": "2000-01-03", "unix_time": 946857600}
         body = e if len(syms) == 1 else {s: e for s in syms}

@@ -1,1 +1,1 @@
-pub mod twelvedata;
+pub mod generic;

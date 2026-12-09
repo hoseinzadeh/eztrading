@@ -31,7 +31,7 @@ to work on the compiler or the agent.
   agent to call (Studio's simulator is a good base), better prompts.
 * **Deployments**: an execution backend behind the deployment lifecycle that talks
   to `srvman`/`jobsrv` or to a real broker;
-  alerts and notifications; a real-service test of the Twelve Data feed.
+  alerts and notifications; real-service tests of the example market-data mappings (Twelve Data, Tradier) and more mappings.
 * **Strategy Studio**: more of SML in the simulator (`history()`, `record`),
   multi-symbol backtests, an offline bundle of the CDN libraries.
 * Tests for the servers; Windows support; the Studio web UI (more tests, accessibility).
