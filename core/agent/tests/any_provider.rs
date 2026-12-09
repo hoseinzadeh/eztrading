@@ -75,7 +75,7 @@ fn workspace(provider: &str, url: &str) -> (tempfile::TempDir, Registry) {
 fn run(reg: &Registry, s: &Settings, task: Task) -> Result<agent::Outcome, String> {
     let llm = settings::model(reg, s)?;
     let prompts = Prompts::builtin();
-    let ctx = Context { llm: &*llm, validator: &Fake, stdlib: "", prompts: &prompts };
+    let ctx = Context { llm: &*llm, validator: &Fake, stdlib: "", prompts: &prompts, on_text: None };
     agent::run(&ctx, task, &s.config(false, false))
 }
 

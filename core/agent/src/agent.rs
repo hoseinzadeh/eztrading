@@ -79,6 +79,8 @@ pub struct Context<'a> {
     /// Contents of the standard library file the strategy will compile against.
     pub stdlib: &'a str,
     pub prompts: &'a Prompts,
+    /// Receives the model's text as it arrives; returns false to stop the run (the reader went away).
+    pub on_text: Option<&'a dyn Fn(&str) -> bool>,
 }
 
 pub fn run(ctx: &Context, task: Task, cfg: &Config) -> Result<Outcome, String> {
@@ -89,10 +91,12 @@ pub fn run(ctx: &Context, task: Task, cfg: &Config) -> Result<Outcome, String> {
 
     for turn in 1..=cfg.max_turns {
         outcome.turns = turn;
-        let reply = ctx
-            .llm
-            .chat(&ChatRequest { system: &system, messages: &messages, tools: tool_defs })
-            .map_err(|e| e.to_string())?;
+        let request = ChatRequest { system: &system, messages: &messages, tools: tool_defs };
+        let reply = match ctx.on_text {
+            Some(send) => ctx.llm.chat_stream(&request, &mut |t| send(t)),
+            None => ctx.llm.chat(&request),
+        }
+        .map_err(|e| e.to_string())?;
         outcome.input_tokens += reply.input_tokens;
         outcome.output_tokens += reply.output_tokens;
 
@@ -110,6 +114,11 @@ pub fn run(ctx: &Context, task: Task, cfg: &Config) -> Result<Outcome, String> {
         if reply.calls.is_empty() {
             outcome.summary = reply.text;
             return Ok(outcome);
+        }
+
+        // The text of a turn that went on to use tools is not the answer: set the next turn off from it.
+        if let (Some(send), false) = (ctx.on_text, reply.text.is_empty()) {
+            send("\n\n");
         }
 
         // All results of one turn go back together.
@@ -237,7 +246,7 @@ mod tests {
     }
 
     fn ctx<'a>(llm: &'a Script) -> Context<'a> {
-        Context { llm, validator: &Fake, stdlib: "", prompts: prompts() }
+        Context { llm, validator: &Fake, stdlib: "", prompts: prompts(), on_text: None }
     }
 
     fn last_results(seen: &[ChatMessage]) -> Vec<ToolOutput> {

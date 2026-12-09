@@ -137,6 +137,28 @@ td:nth-child(2), th:nth-child(2), td:nth-child(3), th:nth-child(3), td:nth-child
 pre { background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius); padding: 10px; overflow: auto; max-height: 220px; font-size: 12px; margin: 0; }
 pre.wrap { white-space: pre-wrap; max-height: 420px; font-family: inherit; font-size: 13px; }
 
+/* Markdown from the AI assistant (rendered by marked, cleaned by DOMPurify) */
+.md { background: var(--panel-2); border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 14px; max-height: 520px; overflow: auto; font-size: 13.5px; line-height: 1.55; overflow-wrap: anywhere; }
+.md.plain { white-space: pre-wrap; }
+.md > :first-child { margin-top: 0; }
+.md > :last-child { margin-bottom: 0; }
+.md h1, .md h2, .md h3, .md h4 { margin: 1.1em 0 .4em; line-height: 1.25; text-transform: none; letter-spacing: normal; color: var(--text); }
+.md h1 { font-size: 1.35em; } .md h2 { font-size: 1.2em; } .md h3 { font-size: 1.07em; } .md h4 { font-size: 1em; color: var(--muted); }
+.md p, .md ul, .md ol, .md blockquote, .md table, .md pre { margin: .6em 0; }
+.md ul, .md ol { padding-left: 1.5em; }
+.md li { margin: .2em 0; }
+.md a { color: var(--info); }
+.md code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .92em; background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: .1em .35em; }
+.md pre { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; overflow: auto; max-height: none; }
+.md pre code { background: none; border: 0; padding: 0; font-size: 12.5px; }
+.md blockquote { border-left: 3px solid var(--accent-2); margin-left: 0; padding: .1em 0 .1em 12px; color: var(--muted); }
+.md table { border-collapse: collapse; display: block; overflow-x: auto; }
+.md th, .md td { border: 1px solid var(--line); padding: 4px 10px; text-align: left; }
+.md th { background: var(--panel); }
+.md hr { border: 0; border-top: 1px solid var(--line); margin: 1em 0; }
+.md.streaming > :last-child::after { content: "\258D"; color: var(--accent); margin-left: 2px; animation: md-caret 1s steps(2) infinite; }
+@keyframes md-caret { 50% { opacity: 0; } }
+
 /* tests */
 .test-results { list-style: none; padding: 0; margin: 10px 0 0; }
 .test-results li { border: 1px solid var(--line); border-radius: var(--radius); padding: 8px 12px; margin-bottom: 8px; background: var(--panel-2); }

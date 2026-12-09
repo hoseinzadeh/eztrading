@@ -107,6 +107,16 @@ pub struct ChatRequest<'a> {
 /// one; tests use stand-ins.
 pub trait ChatModel: Send + Sync {
     fn chat(&self, req: &ChatRequest) -> Result<ChatReply, AiError>;
+    /// Like [`ChatModel::chat`], handing the answer's text to `on_text` as it arrives. `on_text`
+    /// returns false to stop (the reader went away); the call then fails. The default sends the
+    /// whole text once, for models that cannot stream.
+    fn chat_stream(&self, req: &ChatRequest, on_text: &mut dyn FnMut(&str) -> bool) -> Result<ChatReply, AiError> {
+        let reply = self.chat(req)?;
+        if !reply.text.is_empty() {
+            on_text(&reply.text);
+        }
+        Ok(reply)
+    }
     /// A short description for status lines, e.g. `openai-chat / some-model`.
     fn describe(&self) -> String {
         String::new()
@@ -243,6 +253,17 @@ impl ChatModel for HttpChat {
         format!("{} / {}", self.spec.name, self.model)
     }
 
+    fn chat_stream(&self, req: &ChatRequest, on_text: &mut dyn FnMut(&str) -> bool) -> Result<ChatReply, AiError> {
+        if self.format() == ChatFormat::Openai {
+            return self.stream_openai(req, on_text);
+        }
+        let reply = self.chat(req)?;
+        if !reply.text.is_empty() {
+            on_text(&reply.text);
+        }
+        Ok(reply)
+    }
+
     fn chat(&self, req: &ChatRequest) -> Result<ChatReply, AiError> {
         let url = format!("{}{}", self.base_url.trim_end_matches('/'), self.spec.render_chat_path(&self.model));
         let vars = crate::spec::Vars { model: &self.model, key: self.key.as_deref(), ..Default::default() };
@@ -289,6 +310,77 @@ impl ChatModel for HttpChat {
 }
 
 impl HttpChat {
+    /// Streams the answer where the format supports it (the Chat Completions format: OpenAI,
+    /// DeepSeek, Ollama and other compatible servers); other formats answer in one piece.
+    fn stream_openai(&self, req: &ChatRequest, on_text: &mut dyn FnMut(&str) -> bool) -> Result<ChatReply, AiError> {
+        let url = format!("{}{}", self.base_url.trim_end_matches('/'), self.spec.render_chat_path(&self.model));
+        let vars = crate::spec::Vars { model: &self.model, key: self.key.as_deref(), ..Default::default() };
+        let headers = self.spec.render_headers(&vars);
+        let mut body = self.body(req);
+        body["stream"] = json!(true);
+        body["stream_options"] = json!({"include_usage": true});
+        let mut last = AiError::Provider("no attempt was made".into());
+        for attempt in 0..=self.opts.retries {
+            let rx = post_stream(&url, &headers, &body, self.opts.timeout);
+            let (status, retry_after) = match rx.recv() {
+                Ok(Piece::Head(status, retry_after)) => (status, retry_after),
+                Ok(Piece::Failed(AiError::Provider(m))) => {
+                    last = AiError::Provider(self.redact(&m));
+                    self.pause(attempt, None);
+                    continue;
+                }
+                Ok(Piece::Failed(e)) => return Err(e),
+                _ => return Err(AiError::Provider("the request failed".into())),
+            };
+            if !(200..300).contains(&status) {
+                let mut bytes = vec![];
+                while let Ok(Piece::Line(l)) = rx.recv() {
+                    bytes.extend_from_slice(l.as_bytes());
+                }
+                let json: Option<Value> = serde_json::from_slice(&bytes).ok();
+                let msg = json
+                    .as_ref()
+                    .and_then(|j| self.spec.response.error.as_deref().and_then(|p| pick(j, p)))
+                    .map(|v| match v {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    })
+                    .unwrap_or_else(|| String::from_utf8_lossy(&bytes[..bytes.len().min(300)]).into_owned());
+                last = AiError::Provider(format!("HTTP {status}: {}", clip(&self.redact(&msg), 300)));
+                if status == 429 || status >= 500 {
+                    self.pause(attempt, retry_after);
+                    continue;
+                }
+                break;
+            }
+            // From here on text may already have reached the reader, so there is no retry.
+            let mut acc = openai::Stream::default();
+            let mut total = 0u64;
+            loop {
+                match rx.recv() {
+                    Ok(Piece::Line(line)) => {
+                        total += line.len() as u64;
+                        if total > self.opts.max_reply_bytes {
+                            return Err(AiError::BadReply("the reply is too large".into()));
+                        }
+                        match acc.feed(&line, on_text) {
+                            Ok(true) => break,
+                            Ok(false) => {}
+                            Err(AiError::Provider(m)) => return Err(AiError::Provider(self.redact(&m))),
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    Ok(Piece::Failed(AiError::Provider(m))) => return Err(AiError::Provider(self.redact(&m))),
+                    Ok(Piece::Failed(e)) => return Err(e),
+                    Ok(Piece::Head(..)) => {}
+                    Err(_) => break,
+                }
+            }
+            return acc.finish();
+        }
+        Err(last)
+    }
+
     fn pause(&self, attempt: u32, retry_after: Option<u64>) {
         if attempt >= self.opts.retries {
             return;
@@ -325,6 +417,68 @@ fn post(url: &str, headers: &[(String, String)], body: &Value, timeout: Duration
     })
     .join()
     .map_err(|_| AiError::Provider("the request failed".into()))?
+}
+
+/// What the thread behind [`post_stream`] reports.
+enum Piece {
+    /// The status line and `Retry-After`.
+    Head(u16, Option<u64>),
+    /// A line of the body (the whole body, in pieces, for an error status).
+    Line(String),
+    Failed(AiError),
+}
+
+/// A POST whose body is read as it arrives, on a thread of its own (see [`post`]). Dropping the
+/// receiver stops the thread and closes the connection.
+fn post_stream(url: &str, headers: &[(String, String)], body: &Value, timeout: Duration) -> std::sync::mpsc::Receiver<Piece> {
+    let (url, headers, body) = (url.to_owned(), headers.to_vec(), body.clone());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let run = || -> Result<(), AiError> {
+            let client = reqwest::blocking::Client::builder()
+                .timeout(timeout)
+                .connect_timeout(timeout.min(Duration::from_secs(10)))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|e| AiError::Provider(e.to_string()))?;
+            let mut req = client.post(&url).json(&body);
+            for (k, v) in &headers {
+                req = req.header(k.as_str(), v.as_str());
+            }
+            let resp = req.send().map_err(|e| if e.is_timeout() { AiError::Timeout } else { AiError::Provider(without_url(&e)) })?;
+            let status = resp.status().as_u16();
+            let retry_after = resp.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok());
+            if tx.send(Piece::Head(status, retry_after)).is_err() {
+                return Ok(());
+            }
+            let ok = (200..300).contains(&status);
+            let mut reader = std::io::BufReader::new(resp);
+            let mut line = String::new();
+            let mut budget = 64 * 1024u64; // an error body is only read for its message
+            loop {
+                line.clear();
+                let n = std::io::BufRead::read_line(&mut reader, &mut line).map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::TimedOut { AiError::Timeout } else { AiError::Provider(e.to_string()) }
+                })?;
+                if n == 0 {
+                    return Ok(());
+                }
+                if !ok {
+                    budget = budget.saturating_sub(n as u64);
+                    if budget == 0 {
+                        return Ok(());
+                    }
+                }
+                if tx.send(Piece::Line(line.clone())).is_err() {
+                    return Ok(()); // the reader stopped
+                }
+            }
+        };
+        if let Err(e) = run() {
+            let _ = tx.send(Piece::Failed(e));
+        }
+    });
+    rx
 }
 
 fn str_of(v: &Value) -> String {
@@ -487,6 +641,93 @@ mod openai {
             raw: None,
         })
     }
+
+    /// The answer to a streamed request, built up from its server-sent events.
+    #[derive(Default)]
+    pub struct Stream {
+        text: String,
+        refusal: String,
+        /// Tool calls by their index: (id, name, argument text so far).
+        calls: std::collections::BTreeMap<u64, (String, String, String)>,
+        finish: Option<String>,
+        input_tokens: u64,
+        output_tokens: u64,
+    }
+
+    impl Stream {
+        /// Takes one line of the event stream. True once the stream says it is done.
+        pub fn feed(&mut self, line: &str, on_text: &mut dyn FnMut(&str) -> bool) -> Result<bool, AiError> {
+            let line = line.trim();
+            let Some(data) = line.strip_prefix("data:") else {
+                // `event:` lines, comments and blank lines carry nothing here.
+                return Ok(false);
+            };
+            let data = data.trim();
+            if data == "[DONE]" {
+                return Ok(true);
+            }
+            let v: Value = serde_json::from_str(data).map_err(|_| AiError::BadReply("a streamed event is not JSON".into()))?;
+            if let Some(e) = v.get("error").filter(|e| !e.is_null()) {
+                let msg = e["message"].as_str().map(str::to_owned).unwrap_or_else(|| e.to_string());
+                return Err(AiError::Provider(clip(&msg, 300)));
+            }
+            if v["usage"].is_object() {
+                self.input_tokens = v["usage"]["prompt_tokens"].as_u64().unwrap_or(self.input_tokens);
+                self.output_tokens = v["usage"]["completion_tokens"].as_u64().unwrap_or(self.output_tokens);
+            }
+            let Some(choice) = v["choices"].get(0) else { return Ok(false) };
+            let delta = &choice["delta"];
+            if let Some(t) = delta["content"].as_str().filter(|t| !t.is_empty()) {
+                self.text.push_str(t);
+                if !on_text(t) {
+                    return Err(AiError::Provider("the request was cancelled".into()));
+                }
+            }
+            if let Some(r) = delta["refusal"].as_str() {
+                self.refusal.push_str(r);
+            }
+            if let Some(calls) = delta["tool_calls"].as_array() {
+                for (i, c) in calls.iter().enumerate() {
+                    let e = self.calls.entry(c["index"].as_u64().unwrap_or(i as u64)).or_default();
+                    if let Some(id) = c["id"].as_str().filter(|s| !s.is_empty()) {
+                        e.0 = id.to_owned();
+                    }
+                    if let Some(n) = c["function"]["name"].as_str().filter(|s| !s.is_empty()) {
+                        e.1 = n.to_owned();
+                    }
+                    if let Some(a) = c["function"]["arguments"].as_str() {
+                        e.2.push_str(a);
+                    }
+                }
+            }
+            if let Some(f) = choice["finish_reason"].as_str() {
+                self.finish = Some(f.to_owned());
+            }
+            Ok(false)
+        }
+
+        /// The finished answer, read the way a reply that was not streamed is.
+        pub fn finish(self) -> Result<ChatReply, AiError> {
+            if self.finish.is_none() && self.text.is_empty() && self.calls.is_empty() && self.refusal.is_empty() {
+                return Err(AiError::BadReply("the stream ended without an answer".into()));
+            }
+            let mut msg = json!({"content": self.text});
+            if !self.refusal.is_empty() {
+                msg["refusal"] = json!(self.refusal);
+            }
+            if !self.calls.is_empty() {
+                msg["tool_calls"] = json!(self
+                    .calls
+                    .values()
+                    .map(|(id, name, args)| json!({"id": id, "type": "function", "function": {"name": name, "arguments": args}}))
+                    .collect::<Vec<_>>());
+            }
+            decode(&json!({
+                "choices": [{"message": msg, "finish_reason": self.finish}],
+                "usage": {"prompt_tokens": self.input_tokens, "completion_tokens": self.output_tokens},
+            }))
+        }
+    }
 }
 
 /// Google's generateContent format.
@@ -615,6 +856,17 @@ impl ChatModel for Metered {
     }
 
     fn chat(&self, req: &ChatRequest) -> Result<ChatReply, AiError> {
+        self.metered(|| self.inner.chat(req))
+    }
+
+    fn chat_stream(&self, req: &ChatRequest, on_text: &mut dyn FnMut(&str) -> bool) -> Result<ChatReply, AiError> {
+        self.metered(|| self.inner.chat_stream(req, on_text))
+    }
+}
+
+impl Metered {
+    /// Runs one request within the limits and counts it.
+    fn metered(&self, call: impl FnOnce() -> Result<ChatReply, AiError>) -> Result<ChatReply, AiError> {
         let mut waited = 0u64;
         loop {
             let wait = self.usage.lock().unwrap().minute_wait(&self.limits, (self.clock)());
@@ -625,7 +877,7 @@ impl ChatModel for Metered {
             waited += wait;
         }
         self.usage.lock().unwrap().admit(&self.limits, 0, (self.clock)()).map_err(AiError::Limit)?;
-        let result = self.inner.chat(req);
+        let result = call();
         self.usage
             .lock()
             .unwrap()
@@ -920,5 +1172,95 @@ mod tests {
         assert_eq!(reg.chat_model_for(&c, None, &opts).err(), Some(AiError::NoKey("other".into())));
         assert!(reg.chat_model_for(&c, Some("k-123"), &opts).is_ok());
         assert!(matches!(reg.chat_model("missing", &opts), Err(AiError::NoConnection(_))));
+    }
+
+    // ---- streaming -----------------------------------------------------------------
+
+    fn events(chunks: &[Value]) -> String {
+        let mut out = String::new();
+        for c in chunks {
+            out.push_str(&format!("data: {c}\n\n"));
+        }
+        out.push_str("data: [DONE]\n\n");
+        out
+    }
+
+    #[test]
+    fn a_stream_is_read_like_a_whole_reply() {
+        let mut got = vec![];
+        let mut acc = openai::Stream::default();
+        let body = events(&[
+            json!({"choices": [{"delta": {"role": "assistant", "content": ""}}]}),
+            json!({"choices": [{"delta": {"content": "Hel"}}]}),
+            json!({"choices": [{"delta": {"content": "lo **you**"}}]}),
+            json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "check", "arguments": "{\"sour"}}]}}]}),
+            json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": "ce\": \"x\"}"}}]}}]}),
+            json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+            json!({"choices": [], "usage": {"prompt_tokens": 11, "completion_tokens": 7}}),
+        ]);
+        let mut done = false;
+        for line in body.lines() {
+            done |= acc.feed(line, &mut |t| { got.push(t.to_owned()); true }).unwrap();
+        }
+        assert!(done, "[DONE] ends the stream");
+        assert_eq!(got, ["Hel", "lo **you**"]);
+        let r = acc.finish().unwrap();
+        assert_eq!(r.text, "Hello **you**");
+        assert_eq!(r.calls, vec![ToolCall { id: "c1".into(), name: "check".into(), input: json!({"source": "x"}) }]);
+        assert_eq!(r.stop, Stop::ToolUse);
+        assert_eq!((r.input_tokens, r.output_tokens), (11, 7));
+    }
+
+    #[test]
+    fn a_stream_with_an_error_event_or_no_answer_fails() {
+        let mut acc = openai::Stream::default();
+        let e = acc.feed(r#"data: {"error": {"message": "overloaded"}}"#, &mut |_| true).unwrap_err();
+        assert!(e.to_string().contains("overloaded"), "{e}");
+        assert!(openai::Stream::default().finish().is_err(), "nothing came");
+        let mut acc = openai::Stream::default();
+        assert!(acc.feed(": keep-alive", &mut |_| true).is_ok(), "comments are skipped");
+        let stop = acc.feed(r#"data: {"choices": [{"delta": {"content": "x"}}]}"#, &mut |_| false).unwrap_err();
+        assert!(stop.to_string().contains("cancelled"), "{stop}");
+    }
+
+    #[test]
+    fn text_streams_from_a_provider_and_the_request_asks_for_it() {
+        let body: &'static str = Box::leak(
+            events(&[
+                json!({"choices": [{"delta": {"content": "one "}}]}),
+                json!({"choices": [{"delta": {"content": "two"}, "finish_reason": "stop"}]}),
+                json!({"choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 2}}),
+            ])
+            .into_boxed_str(),
+        );
+        let (addr, rx) = stand_in(vec![(200, "", body)]);
+        let c = chat("openai-chat", &addr, Some("sk-test-key"), ChatOptions::default());
+        let msgs = [ChatMessage::User("hi".into())];
+        let mut pieces = vec![];
+        let r = c.chat_stream(&ChatRequest { system: "s", messages: &msgs, tools: &[] }, &mut |t| { pieces.push(t.to_owned()); true }).unwrap();
+        assert_eq!(pieces, ["one ", "two"]);
+        assert_eq!((r.text.as_str(), r.stop.clone(), r.output_tokens), ("one two", Stop::Done, 2));
+        let (_, sent) = rx.recv().unwrap();
+        assert_eq!(sent["stream"], json!(true));
+        assert_eq!(sent["stream_options"]["include_usage"], json!(true));
+    }
+
+    #[test]
+    fn a_provider_error_on_a_stream_reads_like_one_without() {
+        let (addr, _rx) = stand_in(vec![(401, "", r#"{"error": {"message": "bad key sk-test-key"}}"#)]);
+        let c = chat("openai-chat", &addr, Some("sk-test-key"), ChatOptions { retries: 0, ..ChatOptions::default() });
+        let msgs = [ChatMessage::User("hi".into())];
+        let e = c.chat_stream(&ChatRequest { system: "", messages: &msgs, tools: &[] }, &mut |_| true).unwrap_err().to_string();
+        assert!(e.contains("HTTP 401") && e.contains("bad key") && !e.contains("sk-test-key"), "{e}");
+    }
+
+    #[test]
+    fn formats_that_cannot_stream_answer_in_one_piece() {
+        let (addr, _rx) = stand_in(vec![(200, "", r#"{"content": [{"type": "text", "text": "whole"}], "stop_reason": "end_turn", "usage": {}}"#)]);
+        let c = chat("anthropic", &addr, Some("k"), ChatOptions::default());
+        let msgs = [ChatMessage::User("hi".into())];
+        let mut pieces = vec![];
+        let r = c.chat_stream(&ChatRequest { system: "", messages: &msgs, tools: &[] }, &mut |t| { pieces.push(t.to_owned()); true }).unwrap();
+        assert_eq!((pieces, r.text.as_str()), (vec!["whole".to_owned()], "whole"));
     }
 }

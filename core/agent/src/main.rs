@@ -251,7 +251,7 @@ fn run_agent(stdlib: &Path, checker: &Checker, opts: &ModelOpts, task: Task) -> 
         eprintln!("[model: {}]", llm.describe());
     }
     let cfg = s.config(opts.allow_cpp, opts.verbose);
-    let ctx = Context { llm: &*llm, validator: checker, stdlib: &std_sm, prompts: &prompts };
+    let ctx = Context { llm: &*llm, validator: checker, stdlib: &std_sm, prompts: &prompts, on_text: None };
     agent::run(&ctx, task, &cfg)
 }
 

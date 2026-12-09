@@ -145,12 +145,13 @@
         <button id="ai-generate" class="btn primary">Generate</button>
         <button id="ai-fix" class="btn">Fix problems in the editor</button>
         <button id="ai-explain" class="btn">Explain the editor</button>
+        <button id="ai-stop" class="btn" hidden>Stop</button>
         <span id="ai-busy" class="muted"></span>
       </div>
       <div id="ai-error" class="error-box" hidden></div>
       <div id="ai-result" hidden>
         <h3>Result</h3>
-        <pre id="ai-summary" class="wrap"></pre>
+        <div id="ai-summary" class="md"></div>
         <div class="row" id="ai-apply-row">
           <button id="ai-apply" class="btn primary">Replace editor content</button>
           <button id="ai-newfile" class="btn">Save as new file</button>
@@ -439,6 +440,9 @@
 
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js" integrity="sha384-JUh163oCRItcbPme8pYnROHQMC6fNKTBWtRG3I3I0erJkzNgL7uxKlNwcrcFKeqF" crossorigin="anonymous"></script>
 <script src="https://cdn.jsdelivr.net/npm/mermaid@10.9.1/dist/mermaid.min.js" integrity="sha384-WmdflGW9aGfoBdHc4rRyWzYuAjEmDwMdGdiPNacbwfGKxBW/SO6guzuQ76qjnSlr" crossorigin="anonymous"></script>
+<!-- These two are UMD scripts: they must come before Monaco's AMD loader, which would otherwise swallow them. -->
+<script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js" integrity="sha384-/TQbtLCAerC3jgaim+N78RZSDYV7ryeoBCVqTuzRrFec2akfBkHS7ACQ3PQhvMVi" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/dompurify@3.1.6/dist/purify.min.js" integrity="sha384-+VfUPEb0PdtChMwmBcBmykRMDd+v6D/oFmB3rZM/puCMDYcIvF968OimRh4KQY9a" crossorigin="anonymous"></script>
 <script src="https://cdn.jsdelivr.net/npm/monaco-editor@0.50.0/min/vs/loader.js" integrity="sha384-6dL6PzuB2Ah5xpeMPnVze1iuvqyP3DOLQwLqglKlj9vHFfC2k3hOLIU01CbLAtH+" crossorigin="anonymous"></script>
 <script src="/sml-language.js"></script>
 <script src="/app.js"></script>

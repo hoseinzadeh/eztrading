@@ -202,6 +202,7 @@ pub fn configure(cfg: &mut web::ServiceConfig, state: web::Data<AppState>) {
                 .route("/api/settings/{section}/connections/{name}", web::delete().to(settings_remove))
                 .route("/api/settings/{section}/connections/{name}/test", web::post().to(settings_test_saved))
                 .route("/api/ai/status", web::get().to(ai_status))
+                .route("/api/ai/{task}/stream", web::post().to(ai_task_stream))
                 .route("/api/ai/{task}", web::post().to(ai_task)),
         );
 }
@@ -555,55 +556,94 @@ struct AiReq {
     source: String,
 }
 
+/// Runs one assistant task. `on_text` gets the model's text as it arrives (false from it stops the run).
+fn run_ai(st: &AppState, task: &str, req: &AiReq, max_file_bytes: usize, on_text: Option<&dyn Fn(&str) -> bool>) -> Result<Value, ApiError> {
+    let (s, llm) = match assistant_model(st) {
+        Ok(v) => v,
+        Err((_, e)) => return Ok(json!({ "ok": false, "error": e })),
+    };
+    if req.prompt.chars().count() > s.max_request_chars || req.source.len() > max_file_bytes {
+        return Err(ApiError::bad("the request is too large"));
+    }
+    let prompts = match prompts_for(st, &s) {
+        Ok(p) => p,
+        Err(e) => return Ok(json!({ "ok": false, "error": e })),
+    };
+    let checker = st.checker.clone();
+    let mut cfg = s.config(false, false);
+    cfg.max_source_bytes = cfg.max_source_bytes.min(max_file_bytes);
+    let ctx = Context { llm: &*llm, validator: &*checker, stdlib: &st.stdlib, prompts: &prompts, on_text };
+    let diagnostics;
+    let t = match task {
+        "generate" => {
+            if req.prompt.trim().is_empty() {
+                return Err(ApiError::bad("describe the strategy you want"));
+            }
+            Task::Generate(&req.prompt)
+        }
+        "fix" => {
+            diagnostics = checker.check(&req.source).render();
+            Task::Fix { source: &req.source, diagnostics: &diagnostics }
+        }
+        "explain" => Task::Explain(&req.source),
+        other => return Err(ApiError::not_found(format!("unknown AI task `{other}`"))),
+    };
+    Ok(match agent::run(&ctx, t, &cfg) {
+        Ok(o) => json!({
+            "ok": true,
+            "source": o.source,
+            "summary": o.summary,
+            "usage": { "turns": o.turns, "checks": o.checks, "input_tokens": o.input_tokens, "output_tokens": o.output_tokens },
+        }),
+        Err(e) => json!({ "ok": false, "error": e }),
+    })
+}
+
 async fn ai_task(state: web::Data<AppState>, task: web::Path<String>, body: web::Json<AiReq>) -> ApiResult {
     let task = task.into_inner();
     let req = body.into_inner();
     let st = state.clone();
     let max_file_bytes = state.max_file_bytes();
-    let resp = web::block(move || -> Result<Value, ApiError> {
-        let (s, llm) = match assistant_model(&st) {
-            Ok(v) => v,
-            Err((_, e)) => return Ok(json!({ "ok": false, "error": e })),
-        };
-        if req.prompt.chars().count() > s.max_request_chars || req.source.len() > max_file_bytes {
-            return Err(ApiError::bad("the request is too large"));
-        }
-        let prompts = match prompts_for(&st, &s) {
-            Ok(p) => p,
-            Err(e) => return Ok(json!({ "ok": false, "error": e })),
-        };
-        let checker = st.checker.clone();
-        let mut cfg = s.config(false, false);
-        cfg.max_source_bytes = cfg.max_source_bytes.min(max_file_bytes);
-        let ctx = Context { llm: &*llm, validator: &*checker, stdlib: &st.stdlib, prompts: &prompts };
-        let diagnostics;
-        let t = match task.as_str() {
-            "generate" => {
-                if req.prompt.trim().is_empty() {
-                    return Err(ApiError::bad("describe the strategy you want"));
-                }
-                Task::Generate(&req.prompt)
-            }
-            "fix" => {
-                diagnostics = checker.check(&req.source).render();
-                Task::Fix { source: &req.source, diagnostics: &diagnostics }
-            }
-            "explain" => Task::Explain(&req.source),
-            other => return Err(ApiError::not_found(format!("unknown AI task `{other}`"))),
-        };
-        Ok(match agent::run(&ctx, t, &cfg) {
-            Ok(o) => json!({
-                "ok": true,
-                "source": o.source,
-                "summary": o.summary,
-                "usage": { "turns": o.turns, "checks": o.checks, "input_tokens": o.input_tokens, "output_tokens": o.output_tokens },
-            }),
-            Err(e) => json!({ "ok": false, "error": e }),
-        })
-    })
-    .await
-    .map_err(|e| ApiError::internal(e.to_string()))??;
+    let resp = web::block(move || run_ai(&st, &task, &req, max_file_bytes, None))
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))??;
     Ok(HttpResponse::Ok().json(resp))
+}
+
+/// One server-sent event.
+fn sse(event: &str, data: &Value) -> web::Bytes {
+    web::Bytes::from(format!("event: {event}\ndata: {data}\n\n"))
+}
+
+/// The same task as `ai_task`, answered as a stream of events: `delta` ({"text"}) for each piece
+/// of the model's text, then one `done` with what `ai_task` would have returned, or `error`
+/// ({"error"}). Closing the connection stops the run.
+async fn ai_task_stream(state: web::Data<AppState>, task: web::Path<String>, body: web::Json<AiReq>) -> HttpResponse {
+    let task = task.into_inner();
+    let req = body.into_inner();
+    let st = state.clone();
+    let max_file_bytes = state.max_file_bytes();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<web::Bytes, std::convert::Infallible>>();
+    actix_web::rt::spawn(async move {
+        let sender = tx.clone();
+        let result = web::block(move || {
+            let send = |t: &str| sender.send(Ok(sse("delta", &json!({ "text": t })))).is_ok();
+            run_ai(&st, &task, &req, max_file_bytes, Some(&send))
+        })
+        .await;
+        let last = match result {
+            Ok(Ok(v)) => sse("done", &v),
+            Ok(Err(e)) => sse("error", &json!({ "error": e.to_string() })),
+            Err(e) => sse("error", &json!({ "error": e.to_string() })),
+        };
+        let _ = tx.send(Ok(last));
+    });
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|b| (b, rx)) });
+    HttpResponse::Ok()
+        .content_type("text/event-stream")
+        .insert_header((header::CACHE_CONTROL, "no-cache"))
+        .insert_header(("X-Accel-Buffering", "no"))
+        .streaming(stream)
 }
 
 // ---- settings ----------------------------------------------------------------
@@ -1707,6 +1747,34 @@ mod tests {
         assert_eq!(r.status(), StatusCode::BAD_REQUEST);
         let r = atest::call_service(&app, post("/api/ai/frobnicate", json!({})).to_request()).await;
         assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[actix_web::test]
+    async fn the_assistant_can_answer_as_a_stream_of_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path());
+        let app = app!(st);
+        connect_script(&st, vec![says("It does nothing.")]);
+        let resp = atest::call_service(&app, post("/api/ai/explain/stream", json!({"source": "machine M {}"})).to_request()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get(header::CONTENT_TYPE).unwrap(), "text/event-stream");
+        let body = String::from_utf8(atest::read_body(resp).await.to_vec()).unwrap();
+        let events: Vec<(&str, Value)> = body
+            .split("\n\n")
+            .filter(|e| !e.trim().is_empty())
+            .map(|e| {
+                let (ev, data) = e.split_once("\ndata: ").unwrap();
+                (ev.strip_prefix("event: ").unwrap(), serde_json::from_str(data).unwrap())
+            })
+            .collect();
+        assert_eq!(events.len(), 2, "{body}");
+        assert_eq!((events[0].0, events[0].1["text"].clone()), ("delta", json!("It does nothing.")));
+        assert_eq!((events[1].0, events[1].1["ok"].clone(), events[1].1["summary"].clone()), ("done", json!(true), json!("It does nothing.")));
+
+        // A request that cannot run ends the stream with an error event, not a broken connection.
+        let resp = atest::call_service(&app, post("/api/ai/generate/stream", json!({"prompt": "  "})).to_request()).await;
+        let body = String::from_utf8(atest::read_body(resp).await.to_vec()).unwrap();
+        assert!(body.starts_with("event: error\n") && body.contains("describe the strategy"), "{body}");
     }
 
     #[actix_web::test]

@@ -835,33 +835,114 @@ async function loadAiStatus() {
   }
 }
 
+/** Shows markdown as safe HTML: marked renders it and DOMPurify cleans it. Plain text if the libraries could not load. */
+function renderMarkdown(node, text) {
+  if (window.marked && window.DOMPurify) {
+    node.classList.remove('plain');
+    node.innerHTML = DOMPurify.sanitize(marked.parse(text, { gfm: true, async: false }), { USE_PROFILES: { html: true } });
+    node.querySelectorAll('a[href]').forEach((a) => { a.target = '_blank'; a.rel = 'noopener noreferrer'; });
+  } else {
+    node.classList.add('plain');
+    node.textContent = text;
+  }
+}
+
+/** Runs an assistant task as a stream of server-sent events. Calls `onText` with each piece of text and returns what the plain endpoint returns. */
+async function aiStream(task, body, onText, signal) {
+  const res = await fetch('/api/ai/' + task + '/stream', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal });
+  if (!res.ok || !res.body) {
+    let data = null;
+    try { data = await res.json(); } catch { /* not JSON */ }
+    throw new Error((data && data.error) || `${res.status} ${res.statusText}`);
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let result = null;
+  const handle = (block) => {
+    let event = 'message';
+    const data = [];
+    for (const line of block.split('\n')) {
+      if (line.startsWith('event:')) event = line.slice(6).trim();
+      else if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''));
+    }
+    if (!data.length) return;
+    const payload = JSON.parse(data.join('\n'));
+    if (event === 'delta') onText(payload.text);
+    else if (event === 'done') result = payload;
+    else if (event === 'error') throw new Error(payload.error);
+  };
+  for (;;) {
+    const { value, done } = await reader.read();
+    buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
+    let at;
+    while ((at = buffer.indexOf('\n\n')) >= 0) {
+      handle(buffer.slice(0, at));
+      buffer = buffer.slice(at + 2);
+    }
+    if (done) break;
+  }
+  if (buffer.trim()) handle(buffer);
+  if (!result) throw new Error('the answer stopped before it was complete');
+  return result;
+}
+
 async function aiRun(task) {
   const body = { prompt: $('ai-prompt').value, source: editor.getValue() };
   const busy = $('ai-busy');
+  const stop = $('ai-stop');
+  const out = $('ai-summary');
   const buttons = ['ai-generate', 'ai-fix', 'ai-explain'].map($);
   buttons.forEach((b) => { b.disabled = true; });
   $('ai-error').hidden = true;
+  $('ai-apply-row').hidden = true;
+  $('ai-usage').textContent = '';
+  const abort = new AbortController();
+  stop.hidden = false;
+  stop.onclick = () => abort.abort();
   const started = Date.now();
   const timer = setInterval(() => { busy.textContent = `working… ${Math.round((Date.now() - started) / 1000)}s`; }, 500);
+  let text = '';
+  let frame = 0;
+  const paint = () => {
+    frame = 0;
+    // Stay at the bottom while text arrives, unless the reader scrolled up.
+    const atBottom = out.scrollHeight - out.scrollTop - out.clientHeight < 40;
+    renderMarkdown(out, text);
+    if (atBottom) out.scrollTop = out.scrollHeight;
+  };
   try {
-    const r = await api('POST', '/api/ai/' + task, body);
+    const r = await aiStream(task, body, (piece) => {
+      if (!text) {
+        $('ai-result').hidden = false;
+        out.classList.add('streaming');
+      }
+      text += piece;
+      if (!frame) frame = requestAnimationFrame(paint);
+    }, abort.signal);
+    cancelAnimationFrame(frame);
+    out.classList.remove('streaming');
     if (!r.ok) {
-      $('ai-result').hidden = true;
+      if (!text) $('ai-result').hidden = true;
       $('ai-error').hidden = false;
       $('ai-error').textContent = r.error;
       return;
     }
     state.ai.source = r.source;
     $('ai-result').hidden = false;
-    $('ai-summary').textContent = r.summary || '(no summary)';
+    renderMarkdown(out, r.summary || text || '(no summary)');
     $('ai-apply-row').hidden = !r.source;
     $('ai-usage').textContent = `${r.usage.turns} turn(s), ${r.usage.checks} compiler check(s), ${r.usage.input_tokens} input / ${r.usage.output_tokens} output tokens`;
   } catch (e) {
+    cancelAnimationFrame(frame);
+    out.classList.remove('streaming');
+    if (text) renderMarkdown(out, text);
     $('ai-error').hidden = false;
-    $('ai-error').textContent = e.message;
+    $('ai-error').textContent = e.name === 'AbortError' ? 'Stopped.' : e.message;
   } finally {
     clearInterval(timer);
     busy.textContent = '';
+    stop.hidden = true;
     buttons.forEach((b) => { b.disabled = !state.ai.enabled; });
   }
 }
