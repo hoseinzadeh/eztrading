@@ -1,0 +1,171 @@
+# EZTrading's SQL for MySQL and MariaDB.
+#
+# Every statement EZTrading runs is here, so you can see and change what it does without touching
+# code. To change some of them, copy just those keys into your own file and point the database
+# config at it (`statements = "/path/to/my.toml"`); the rest keep coming from this file.
+#
+# Parameters are written `:name`. `{users}`, `{plugins}`, ... are table names, set with
+# `tables.<key>` in the config. Queries must return the columns listed in
+# servers/com/src/db/sql.rs (REQUIRED_STATEMENTS), by name.
+
+ping = "SELECT 1"
+begin = "START TRANSACTION"
+commit = "COMMIT"
+rollback = "ROLLBACK"
+
+# Run by `init_schema = true` (db/schema.sql is the same, for loading by hand).
+schema = [
+"""CREATE TABLE IF NOT EXISTS {users} (
+  id          INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  name        VARCHAR(100) NOT NULL,
+  lastname    VARCHAR(100) NOT NULL DEFAULT '',
+  email       VARCHAR(255) NOT NULL UNIQUE,
+  phonenumber VARCHAR(40)  NOT NULL DEFAULT '',
+  joined      DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP
+)""",
+"""CREATE TABLE IF NOT EXISTS {permissions} (
+  user_id  INT UNSIGNED NOT NULL PRIMARY KEY,
+  follow   TINYINT UNSIGNED NOT NULL DEFAULT 1,
+  simulate TINYINT UNSIGNED NOT NULL DEFAULT 1,
+  develop  TINYINT UNSIGNED NOT NULL DEFAULT 1,
+  earn     TINYINT UNSIGNED NOT NULL DEFAULT 0,
+  FOREIGN KEY (user_id) REFERENCES {users}(id) ON DELETE CASCADE
+)""",
+"""CREATE TABLE IF NOT EXISTS {plugins} (
+  id        INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  user_id   INT UNSIGNED NOT NULL,
+  name      VARCHAR(100) NOT NULL,
+  source    MEDIUMTEXT   NOT NULL,
+  machines  MEDIUMTEXT   NULL,
+  lib       LONGBLOB     NULL,
+  version   VARCHAR(40)  NOT NULL DEFAULT '0.1.0',
+  price     FLOAT        NULL,
+  date      DATE         NOT NULL DEFAULT (CURRENT_DATE),
+  published TINYINT(1)   NOT NULL DEFAULT 0,
+  UNIQUE KEY user_plugin (user_id, name),
+  FOREIGN KEY (user_id) REFERENCES {users}(id) ON DELETE CASCADE
+)""",
+"""CREATE TABLE IF NOT EXISTS {subscriptions} (
+  user_id   INT UNSIGNED NOT NULL,
+  plugin_id INT UNSIGNED NOT NULL,
+  renew     TINYINT(1)   NOT NULL DEFAULT 0,
+  expire    DATE         NOT NULL,
+  PRIMARY KEY (user_id, plugin_id),
+  FOREIGN KEY (user_id) REFERENCES {users}(id) ON DELETE CASCADE,
+  FOREIGN KEY (plugin_id) REFERENCES {plugins}(id) ON DELETE CASCADE
+)""",
+"""CREATE TABLE IF NOT EXISTS {bots} (
+  id        INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  user_id   INT UNSIGNED NOT NULL,
+  plugin_id INT UNSIGNED NOT NULL,
+  machine   MEDIUMTEXT   NOT NULL,
+  server_id INT          NULL,
+  FOREIGN KEY (user_id) REFERENCES {users}(id) ON DELETE CASCADE,
+  FOREIGN KEY (plugin_id) REFERENCES {plugins}(id) ON DELETE CASCADE
+)""",
+]
+
+[users]
+list = """SELECT u.id, u.name, u.lastname, u.email, u.phonenumber, u.joined,
+                 p.follow, p.simulate, p.develop, p.earn
+          FROM {users} u INNER JOIN {permissions} p ON u.id = p.user_id"""
+insert = """INSERT INTO {users} (name, lastname, email, phonenumber)
+            VALUES (:name, COALESCE(:lastname, ''), :email, :phonenumber)"""
+insert_permissions = """INSERT INTO {permissions} (user_id, follow, simulate, develop, earn)
+                        VALUES (:user_id, :follow, :simulate, :develop, :earn)"""
+
+[plugins]
+insert = """INSERT INTO {plugins} (user_id, name, source, machines, lib, version, price, published)
+            VALUES (:user_id, :name, :source, :machines, :lib, :version, :price, :published)"""
+by_id = """SELECT id, user_id, name, source, machines, lib, version, price, date, published
+           FROM {plugins} WHERE id = :id"""
+by_name = """SELECT id, user_id, name, source, machines, lib, version, price, date, published
+             FROM {plugins} WHERE user_id = :user_id AND name = :name"""
+all = """SELECT id, user_id, name, source, machines, lib, version, price, date, published FROM {plugins}"""
+save = """UPDATE {plugins} SET user_id = :user_id, name = :name, source = :source, machines = :machines,
+              lib = :lib, version = :version, price = :price, date = COALESCE(:date, date), published = :published
+          WHERE id = :id"""
+name = "SELECT name FROM {plugins} WHERE id = :id"
+lib = "SELECT name, lib FROM {plugins} WHERE id = :id"
+listings = """SELECT p.id, p.user_id AS owner_id, u.name AS owner_name, u.lastname AS owner_lastname,
+                     u.email AS owner_email, p.name, p.machines, p.version, p.price, p.date, p.published
+              FROM {plugins} p INNER JOIN {users} u ON u.id = p.user_id"""
+
+[subscriptions]
+insert = """INSERT INTO {subscriptions} (user_id, plugin_id, renew, expire)
+            VALUES (:user_id, :plugin_id, :renew, :expire)"""
+delete = "DELETE FROM {subscriptions} WHERE user_id = :user_id AND plugin_id = :plugin_id"
+by_plugin = "SELECT user_id, expire FROM {subscriptions} WHERE plugin_id = :plugin_id"
+
+[bots]
+insert = """INSERT INTO {bots} (user_id, plugin_id, machine, server_id)
+            VALUES (:user_id, :plugin_id, :machine, :server_id)"""
+delete = "DELETE FROM {bots} WHERE id = :id"
+by_id = "SELECT id, user_id, plugin_id, machine, server_id FROM {bots} WHERE id = :id"
+plugins_for_server = "SELECT DISTINCT plugin_id FROM {bots} WHERE server_id <=> :server_id"
+for_plugin_server = """SELECT id, user_id, plugin_id, machine, server_id FROM {bots}
+                       WHERE plugin_id = :plugin_id AND server_id <=> :server_id"""
+all = """SELECT b.id, b.user_id, b.plugin_id, p.name AS plugin_name, b.machine, b.server_id
+         FROM {bots} b INNER JOIN {plugins} p ON p.id = b.plugin_id ORDER BY b.id"""
+
+[schema_migrations]
+create = """CREATE TABLE IF NOT EXISTS {schema_migrations} (
+  id         INT          NOT NULL PRIMARY KEY,
+  name       VARCHAR(255) NOT NULL,
+  applied_at DATETIME     NOT NULL
+)"""
+applied = "SELECT id FROM {schema_migrations} ORDER BY id"
+record = "INSERT INTO {schema_migrations} (id, name, applied_at) VALUES (:id, :name, :applied_at)"
+
+[configs]
+get = """SELECT kind, name, version, body, created_at, updated_at FROM {configs}
+         WHERE kind = :kind AND name = :name"""
+list = "SELECT kind, name, version, body, created_at, updated_at FROM {configs} ORDER BY kind, name"
+by_kind = """SELECT kind, name, version, body, created_at, updated_at FROM {configs}
+             WHERE kind = :kind ORDER BY name"""
+insert = """INSERT INTO {configs} (kind, name, version, body, created_at, updated_at)
+            VALUES (:kind, :name, 1, :body, :now, :now)"""
+update = """UPDATE {configs} SET body = :body, version = version + 1, updated_at = :now
+            WHERE kind = :kind AND name = :name AND version = :version"""
+delete = "DELETE FROM {configs} WHERE kind = :kind AND name = :name"
+
+[secrets]
+get = """SELECT name, key_id, nonce, ciphertext, version, created_at, updated_at FROM {secrets}
+         WHERE name = :name"""
+list = "SELECT name, key_id, version, created_at, updated_at FROM {secrets} ORDER BY name"
+insert = """INSERT INTO {secrets} (name, key_id, nonce, ciphertext, version, created_at, updated_at)
+            VALUES (:name, :key_id, :nonce, :ciphertext, 1, :now, :now)"""
+update = """UPDATE {secrets} SET key_id = :key_id, nonce = :nonce, ciphertext = :ciphertext,
+                   version = version + 1, updated_at = :now
+            WHERE name = :name"""
+version = "SELECT version FROM {secrets} WHERE name = :name"
+delete = "DELETE FROM {secrets} WHERE name = :name"
+
+# Schema changes, applied in order by `migrate` (on start unless `migrate = false`). Each one runs
+# once; the ids applied so far are kept in {schema_migrations}. Never change a migration that has
+# shipped: add a new one.
+[[migrations]]
+id = 1
+name = "configuration records and secrets"
+up = [
+"""CREATE TABLE IF NOT EXISTS {configs} (
+  id         INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  kind       VARCHAR(64)  NOT NULL,
+  name       VARCHAR(120) NOT NULL,
+  version    INT          NOT NULL DEFAULT 1,
+  body       MEDIUMTEXT   NOT NULL,
+  created_at DATETIME     NOT NULL,
+  updated_at DATETIME     NOT NULL,
+  UNIQUE KEY kind_name (kind, name)
+) CHARACTER SET utf8mb4""",
+"""CREATE TABLE IF NOT EXISTS {secrets} (
+  id         INT UNSIGNED  NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  name       VARCHAR(190)  NOT NULL UNIQUE,
+  key_id     VARCHAR(32)   NOT NULL,
+  nonce      VARBINARY(32) NOT NULL,
+  ciphertext MEDIUMBLOB    NOT NULL,
+  version    INT           NOT NULL DEFAULT 1,
+  created_at DATETIME      NOT NULL,
+  updated_at DATETIME      NOT NULL
+) CHARACTER SET utf8mb4""",
+]

@@ -267,3 +267,32 @@ td.st-filled { color: var(--good); } td.st-rejected, td.st-canceled, td.st-expir
 @media (max-width: 900px) { .cluster-grid { grid-template-columns: 1fr; } }
 .broker-list .up { color: var(--good); } .broker-list .down { color: var(--bad); }
 .step-ok { color: var(--good); } .step-failed { color: var(--bad); } .step-running { color: var(--warn); }
+
+/* ---- settings ---- */
+.settings { flex: 1; min-height: 0; display: grid; grid-template-columns: 260px minmax(0, 1fr); }
+.set-nav { border-right: 1px solid var(--line); padding: 4px 14px 14px; overflow: auto; }
+.set-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
+.set-list button { width: 100%; text-align: left; background: none; border: 0; color: var(--text); padding: 6px 10px; border-radius: 6px; font: inherit; cursor: pointer; display: flex; gap: 6px; align-items: center; }
+.set-list button:hover { background: var(--panel-2); }
+.set-list button.active { background: var(--panel-2); color: var(--accent); font-weight: 600; }
+.set-list .count { margin-left: auto; color: var(--muted); font-size: 11px; font-weight: 400; }
+.set-main { padding: 14px 22px; overflow: auto; max-width: 900px; }
+.set-main h2 { font-size: 16px; text-transform: none; letter-spacing: 0; color: var(--text); margin: 6px 0 2px; }
+.set-fields { display: grid; gap: 12px; margin-top: 12px; }
+.set-field { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 4px 14px; align-items: start; }
+.set-field > .fl { color: var(--text); font-size: 12.5px; padding-top: 5px; }
+.set-field > .fl .req { color: var(--accent); }
+.set-field .fi { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.set-field .fi input:not([type=checkbox]), .set-field .fi select, .set-field .fi textarea { flex: 1; min-width: 180px; }
+.set-field .fh { grid-column: 2; color: var(--muted); font-size: 11.5px; }
+.badge { font-size: 10.5px; border: 1px solid var(--line); border-radius: 10px; padding: 0 7px; color: var(--muted); white-space: nowrap; }
+.badge.locked { color: var(--warn); border-color: #5a4a18; }
+.badge.restart { color: var(--info); border-color: #24406a; }
+.badge.set { color: var(--good); border-color: #1d5a39; }
+.set-field .linkish { background: none; border: 0; color: var(--info); font: inherit; font-size: 11.5px; cursor: pointer; padding: 0; }
+.conn-list { list-style: none; padding: 0; margin: 12px 0; display: grid; gap: 8px; }
+.conn-list li { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 9px 12px; }
+.conn-list .cn { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+.conn-list .cn .btn { font-size: 11px; padding: 1px 9px; }
+.conn-list .cn .grow { flex: 1; }
+.conn-list .cd { color: var(--muted); font-size: 11.5px; margin-top: 3px; overflow-wrap: anywhere; }

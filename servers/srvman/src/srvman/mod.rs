@@ -1,6 +1,5 @@
 use com::chrono::NaiveDate;
-use com::mysql::prelude::Queryable;
-use com::mysql::{params, PooledConn};
+use com::db::{DbConfig, Store, Subscription};
 use com::net::{BotInfo,
     CodeSrvRep, CodeSrvReq, Connection, Handshake, JobId, JobSrvListReq, JobSrvRep, JobSrvReq,
     Packet, PluginId, Server, ServerConnection, SrvManError, SrvManListReq, SrvManRep, SrvManReq,
@@ -10,7 +9,7 @@ use com::status::Status;
 use com::{convert, failed};
 use crossbeam_channel::Sender;
 use serde::Deserialize;
-use server::{RemoteServer, ServiceManager};
+use server::{RemoteOptions, RemoteServer, ServiceManager};
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,8 +24,12 @@ mod server;
 pub struct SrvMan {
     pub name: Option<String>,
     pub system: System,
-    pub database: Database,
+    pub database: DbConfig,
     pub servers: Servers,
+    /// Environment variables for every server (see `Servers` for per-server ones). A value of
+    /// `${NAME}` is copied from srvman's own environment. Sent over ssh's stdin, not the command line.
+    #[serde(default)]
+    pub env: HashMap<String, String>,
 
     #[serde(skip)]
     srvman: Option<Arc<ServiceManager>>,
@@ -44,10 +47,7 @@ pub struct SrvMan {
     tasks: TaskManager,
 
     #[serde(skip)]
-    db_conn_str: String,
-
-    #[serde(skip)]
-    db: Option<PooledConn>,
+    db: Option<Box<dyn Store>>,
 
     /// The index a job server got when it was added (it is what the server reports as its `--id`)
     /// and its name in `system.toml`. Sorted by name, so it is the same after a restart.
@@ -63,14 +63,87 @@ pub struct System {
     pub http_port: u16,
     pub interval: u64,
     pub timeout: u64,
+    /// Folder on each server machine for logs and pid files (default `~/.eztrading`)
+    pub log_dir: Option<String>,
+    /// Seconds a newly started server gets to send its first heartbeat (default 300)
+    pub startup_grace: Option<u64>,
+    /// Seconds a server restarted after a timeout gets before it can be restarted again (default 30)
+    pub restart_grace: Option<u64>,
+    /// The ssh program (default `ssh`) and extra arguments for it, e.g. ["-i", "/path/key"]
+    pub ssh: Option<String>,
+    #[serde(default)]
+    pub ssh_options: Vec<String>,
+    /// TLS certificate and key of the HTTPS API (default secret/cert.pem and secret/key.pem)
+    pub tls_cert: Option<String>,
+    pub tls_key: Option<String>,
 }
 
-#[derive(Deserialize, Debug)]
-pub struct Database {
-    pub host: String,
-    pub port: u16,
-    pub user: String,
-    pub pswd: String,
+impl System {
+    pub fn remote_options(&self) -> Result<RemoteOptions, String> {
+        let d = RemoteOptions::default();
+        let log_dir = self.log_dir.clone().unwrap_or(d.log_dir);
+        if !server::valid_log_dir(&log_dir) {
+            return Err(format!("system.log_dir `{log_dir}` may only use letters, digits, ~ / . _ and -"));
+        }
+        Ok(RemoteOptions {
+            ssh: self.ssh.clone().filter(|s| !s.trim().is_empty()).unwrap_or(d.ssh),
+            ssh_options: self.ssh_options.clone(),
+            log_dir,
+            startup_grace: self.startup_grace.map(Duration::from_secs).unwrap_or(d.startup_grace),
+            restart_grace: self.restart_grace.map(Duration::from_secs).unwrap_or(d.restart_grace),
+        })
+    }
+
+    pub fn tls_files(&self) -> (String, String) {
+        (
+            self.tls_cert.clone().unwrap_or_else(|| "secret/cert.pem".into()),
+            self.tls_key.clone().unwrap_or_else(|| "secret/key.pem".into()),
+        )
+    }
+}
+
+/// Where srvman reads its configuration: the first argument, else `EZT_SYSTEM_CONFIG`, else
+/// `system.toml` in the current directory.
+pub fn config_path(arg: Option<String>, env: Option<String>) -> String {
+    arg.or(env).filter(|p| !p.trim().is_empty()).unwrap_or_else(|| "system.toml".into())
+}
+
+/// A value from system.toml: `${NAME}` reads srvman's own environment variable NAME.
+fn expand(value: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<String, String> {
+    match value.strip_prefix("${").and_then(|v| v.strip_suffix('}')) {
+        Some(name) => env(name).ok_or_else(|| format!("the environment variable {name} is not set")),
+        None => Ok(value.to_owned()),
+    }
+}
+
+/// The environment for one server: the shared `env`, then its own, then the secrets.
+fn server_env(
+    shared: &HashMap<String, String>,
+    own: &HashMap<String, String>,
+    secrets: &[(&str, Option<String>)],
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<Vec<(String, String)>, String> {
+    let mut out: Vec<(String, String)> = vec![];
+    let mut set = |k: &str, v: String| {
+        out.retain(|(n, _)| n != k);
+        out.push((k.to_owned(), v));
+    };
+    let mut keys: Vec<_> = shared.iter().collect();
+    keys.sort();
+    for (k, v) in keys {
+        set(k, expand(v, env)?);
+    }
+    let mut keys: Vec<_> = own.iter().collect();
+    keys.sort();
+    for (k, v) in keys {
+        set(k, expand(v, env)?);
+    }
+    for (k, v) in secrets {
+        if let Some(v) = v {
+            set(k, v.clone());
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Deserialize, Debug)]
@@ -92,6 +165,9 @@ pub struct DataServer {
     pub symbols: Option<Vec<String>>,
     pub cert: Option<String>,
     pub key: Option<String>,
+    /// Environment variables for this server only
+    #[serde(default)]
+    pub env: HashMap<String, String>,
 
     #[serde(skip)]
     conn: Arc<Mutex<Option<Connection>>>,
@@ -106,6 +182,8 @@ pub struct CodeServer {
     pub workspace: String,
     pub template: String,
     pub build_script: String,
+    #[serde(default)]
+    pub env: HashMap<String, String>,
 
     #[serde(skip)]
     conn: Arc<Mutex<Option<Connection>>>,
@@ -119,6 +197,8 @@ pub struct JobServer {
     pub cap: Option<u32>,
     pub workspace: Option<String>,
     pub schlib: Option<String>,
+    #[serde(default)]
+    pub env: HashMap<String, String>,
 
     #[serde(skip)]
     conn: Arc<Mutex<Option<Connection>>>,
@@ -155,15 +235,14 @@ impl ServiceProvider {
 
 impl SrvMan {
     pub fn new() -> Result<Self, Status> {
-        use com::db::Database;
+        let path = config_path(std::env::args().nth(1), std::env::var("EZT_SYSTEM_CONFIG").ok());
         let mut this: Self = convert!(toml::from_str(
-            convert!(std::fs::read_to_string("system.toml"))?.as_str()
+            convert!(std::fs::read_to_string(&path))?.as_str()
         ))?;
-        this.db_conn_str = format!(
-            "mysql://{}:{}@{}:{}/eztrading",
-            this.database.user, this.database.pswd, this.database.host, this.database.port
-        );
-        this.db = Some(Self::new_pool(&this.db_conn_str)?);
+        let env = |n: &str| std::env::var(n).ok();
+        this.database = std::mem::take(&mut this.database).normalized()?;
+        this.db = Some(com::db::open(&this.database)?);
+        println!("Database: {}", this.database);
         let listener = com::listen!(&format!("{}:{}", this.system.host, this.system.port))?;
         this.ready.store(false, Ordering::Relaxed);
         this.conn = Some(Self::connect(
@@ -175,24 +254,39 @@ impl SrvMan {
             println!("Starting up {}", name);
         }
 
+        let remote = this.system.remote_options().map_err(|e| failed!(format!("{path}: {e}")))?;
         let mut srvman = ServiceManager::new(
             Duration::from_secs(this.system.interval),
             Duration::from_secs(this.system.timeout),
+            remote,
         );
 
-        let dbsrv = &this.database;
-        let db = format!(
-            "--db {}:{} --db-user {} --db-password {}",
-            dbsrv.host, dbsrv.port, dbsrv.user, dbsrv.pswd
-        );
+        // The servers get the database as a URL without the password. Secrets reach them as
+        // environment variables over ssh's input, never as arguments: the database password if it
+        // is written in system.toml, and the master key that encrypts stored secrets if srvman has
+        // one in its own environment. Otherwise each server reads them from its own environment or
+        // from the files named in [database].
+        let db = format!("--db-url {}", shell_quote(&this.database.to_url()));
+        let db_secret = (com::db::config::DEFAULT_PASSWORD_ENV, this.database.password.clone());
+        let key_env = this.database.master_key_env.clone().unwrap_or_else(|| com::db::vault::DEFAULT_MASTER_KEY_ENV.to_owned());
+        let key_secret = (key_env.as_str(), env(&key_env));
+        if this.database.password.is_none() && this.database.password_file.is_none() {
+            eprintln!(
+                "Note: the database password is not in system.toml, so each server reads it from its own {} \
+                 environment variable (set `password_file` in [database] to read it from a file instead)",
+                this.database.password_env.as_deref().unwrap_or(com::db::config::DEFAULT_PASSWORD_ENV)
+            );
+        }
+        let bad_env = |name: &str, e: String| failed!(format!("{path}: environment for {name}: {e}"));
 
         let datasrv = &this.servers.datasrv;
         let datasrv_addr = format!("{}:{}", datasrv.host, datasrv.port);
-        let apikey = datasrv
-            .apikey
-            .as_ref()
-            .map(|t| format!("--apikey {t}"))
-            .unwrap_or("".to_owned());
+        let apikey = match &datasrv.apikey {
+            Some(k) => Some(expand(k, &env).map_err(|e| bad_env("datasrv", e))?),
+            None => None,
+        };
+        let datasrv_env = server_env(&this.env, &datasrv.env, &[db_secret.clone(), key_secret.clone(), ("TWELVEDATA_API_KEY", apikey)], &env)
+            .map_err(|e| bad_env("datasrv", e))?;
         let workspace = datasrv
             .workspace
             .as_ref()
@@ -206,13 +300,12 @@ impl SrvMan {
                 datasrv.exec.clone(),
                 "--ip".to_owned(),
                 datasrv_addr.clone(),
-                db.clone(),
-                apikey,
                 workspace,
                 datasrv.symbols.as_ref().map(|s| format!("--symbols {}", s.join(","))).unwrap_or_default(),
                 datasrv.cert.as_ref().map(|s| format!("--cert {s}")).unwrap_or_default(),
                 datasrv.key.as_ref().map(|s| format!("--key {s}")).unwrap_or_default(),
             ],
+            datasrv_env,
             datasrv.conn.clone(),
         ));
 
@@ -238,6 +331,7 @@ impl SrvMan {
                     "--build-script".into(),
                     codesrv.build_script.clone(),
                 ],
+                server_env(&this.env, &codesrv.env, &[db_secret.clone(), key_secret.clone()], &env).map_err(|e| bad_env(&format!("codesrv.{id}"), e))?,
                 codesrv.conn.clone(),
             ));
         }
@@ -268,6 +362,7 @@ impl SrvMan {
                 jobsrv.user.clone(),
                 jobsrv.host.clone(),
                 args,
+                server_env(&this.env, &jobsrv.env, &[db_secret.clone(), key_secret.clone()], &env).map_err(|e| bad_env(&format!("jobsrv.{id}"), e))?,
                 jobsrv.conn.clone(),
             ));
         }
@@ -530,23 +625,10 @@ impl SrvMan {
         renew: bool,
         expire: NaiveDate,
     ) -> Result<SrvManRep, SrvManError> {
-        if let Some(db_conn) = &mut self.db {
-            db_conn
-                .exec_drop(
-                    r"INSERT INTO subscriptions (user_id, plugin_id, renew, expire)
-                VALUES (:user_id, :plugin_id, :renew, :expire)",
-                    params! {
-                        "user_id" => &user_id,
-                        "plugin_id" => &plugin_id,
-                        "renew" => &renew,
-                        "expire" => &expire,
-                    },
-                )
-                .map_err(|e| SrvManError::Err(failed!(e)))?;
-            Ok(SrvManRep::Successful)
-        } else {
-            Err(SrvManError::Err(failed!("No DB Connection")))
-        }
+        self.store()?
+            .subscribe(&Subscription { user_id, plugin_id, renew, expire })
+            .map_err(SrvManError::Err)?;
+        Ok(SrvManRep::Successful)
     }
 
     fn unsubscribe(
@@ -554,32 +636,23 @@ impl SrvMan {
         user_id: UserId,
         plugin_id: PluginId,
     ) -> Result<SrvManRep, SrvManError> {
-        if let Some(db_conn) = &mut self.db {
-            db_conn
-                .exec_drop(
-                    r"DELETE FROM subscriptions WHERE user_id=:user_id AND plugin_id=:plugin_id",
-                    params! {
-                        "user_id" => &user_id,
-                        "plugin_id" => &plugin_id,
-                    },
-                )
-                .map_err(|e| SrvManError::Err(failed!(e)))?;
-            Ok(SrvManRep::Successful)
-        } else {
-            Err(SrvManError::Err(failed!("No DB Connection")))
+        self.store()?.unsubscribe(user_id, plugin_id).map_err(SrvManError::Err)?;
+        Ok(SrvManRep::Successful)
+    }
+
+    fn store(&mut self) -> Result<&mut dyn Store, SrvManError> {
+        match self.db.as_mut() {
+            Some(db) => Ok(db.as_mut()),
+            None => Err(SrvManError::Err(failed!("No DB Connection"))),
         }
     }
 }
 
-impl com::db::Database for SrvMan {
-    fn db_conn(&mut self) -> &mut Option<PooledConn> {
-        &mut self.db
-    }
-
-    fn db_conn_str(&self) -> &str {
-        &self.db_conn_str
-    }
+/// Quote a value for the remote shell that runs a server's command line.
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
+
 
 impl SrvMan {
     /// The connection of any job server that is up (they all load the same plugins).
@@ -596,10 +669,7 @@ impl SrvMan {
         use com::db::User;
         match req {
             SrvManListReq::Users => {
-                let Some(conn) = self.db.as_mut() else {
-                    return Err(SrvManError::Err(failed!("No DB Connection")));
-                };
-                let mut users: Vec<User> = User::download_all(conn).map_err(SrvManError::Err)?.into_values().collect();
+                let mut users: Vec<User> = User::download_all(self.store()?).map_err(SrvManError::Err)?.into_values().collect();
                 users.sort_by_key(|u| u.id());
                 Ok(SrvManRep::Users(users))
             }
@@ -620,21 +690,16 @@ impl SrvMan {
                 Ok(SrvManRep::Clients(out))
             }
             SrvManListReq::Bots => {
-                let Some(conn) = self.db.as_mut() else {
-                    return Err(SrvManError::Err(failed!("No DB Connection")));
-                };
-                let rows: Vec<(u32, u32, u32, String, String, Option<u32>)> = conn
-                    .query("SELECT bots.id, bots.user_id, bots.plugin_id, plugins.name, bots.machine, bots.server_id FROM bots INNER JOIN plugins ON plugins.id = bots.plugin_id ORDER BY bots.id")
-                    .map_err(|e| SrvManError::Err(failed!(e)))?;
+                let bots = self.store()?.bots().map_err(SrvManError::Err)?;
                 Ok(SrvManRep::Bots(
-                    rows.into_iter()
-                        .map(|(id, user_id, plugin_id, plugin_name, json, server)| BotInfo {
-                            id,
-                            user_id,
-                            plugin_id,
-                            plugin_name,
-                            machine: serde_json::from_str::<com::data::Machine>(&json).map(|m| m.name).unwrap_or_default(),
-                            server,
+                    bots.into_iter()
+                        .map(|b| BotInfo {
+                            id: b.id,
+                            user_id: b.user_id,
+                            plugin_id: b.plugin_id,
+                            plugin_name: b.plugin_name.unwrap_or_default(),
+                            machine: serde_json::from_str::<com::data::Machine>(&b.machine).map(|m| m.name).unwrap_or_default(),
+                            server: b.server_id.and_then(|s| u32::try_from(s).ok()),
                         })
                         .collect(),
                 ))
@@ -689,13 +754,8 @@ impl Server for SrvMan {
             }
             SrvManReq::List(list) => self.list(list),
             SrvManReq::Stop(run_id) => {
-                let Some(conn) = self.db.as_mut() else {
-                    return Err(SrvManError::Err(failed!("No DB Connection")));
-                };
-                let server: Option<Option<u32>> = conn
-                    .exec_first("SELECT server_id FROM bots WHERE id = :id", params! { "id" => run_id })
-                    .map_err(|e| SrvManError::Err(failed!(e)))?;
-                let Some(server) = server else {
+                let bot = self.store()?.bot(*run_id).map_err(SrvManError::Err)?;
+                let Some(server) = bot.map(|b| b.server_id.and_then(|s| u32::try_from(s).ok())) else {
                     return Err(SrvManError::Err(failed!(format!("No bot {run_id} is running"))));
                 };
                 let target = match server {
@@ -760,5 +820,70 @@ impl Server for SrvMan {
 
     fn conn(&self) -> &com::net::Connection {
         self.conn.as_ref().unwrap()
+    }
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+
+    const MIN: &str = r#"
+[system]
+host = "127.0.0.1"
+port = 2022
+hb_port = 2023
+http_port = 8080
+interval = 30
+timeout = 300
+
+[database]
+host = "127.0.0.1"
+port = 3306
+user = "root"
+pswd = ""
+
+[servers.datasrv]
+host = "127.0.0.1"
+port = 2021
+user = "u"
+exec = "/bin/datasrv"
+
+[servers.jobsrv.1]
+host = "127.0.0.1"
+user = "u"
+exec = "/bin/jobsrv"
+
+[servers.codesrv]
+"#;
+
+    #[test]
+    fn old_files_keep_working_with_the_old_defaults() {
+        let s: SrvMan = toml::from_str(MIN).unwrap();
+        let r = s.system.remote_options().unwrap();
+        assert_eq!((r.ssh.as_str(), r.log_dir.as_str()), ("ssh", "~/.eztrading"));
+        assert_eq!((r.startup_grace.as_secs(), r.restart_grace.as_secs()), (300, 30));
+        assert_eq!(s.system.tls_files(), ("secret/cert.pem".to_owned(), "secret/key.pem".to_owned()));
+        assert_eq!(config_path(None, None), "system.toml");
+        assert_eq!(config_path(None, Some("/etc/ezt.toml".into())), "/etc/ezt.toml");
+        assert_eq!(config_path(Some("a.toml".into()), Some("b.toml".into())), "a.toml");
+    }
+
+    #[test]
+    fn options_env_and_secret_references() {
+        let text = MIN.replace("timeout = 300", "timeout = 300\nlog_dir = \"/var/log/ezt\"\nssh_options = [\"-i\", \"/k\"]\nstartup_grace = 60")
+            + "\n[env]\nEZT_LISTEN_BACKLOG = \"256\"\nSHARED = \"a\"\n";
+        let s: SrvMan = toml::from_str(&text).unwrap();
+        let r = s.system.remote_options().unwrap();
+        assert_eq!((r.log_dir.as_str(), r.ssh_options.len(), r.startup_grace.as_secs()), ("/var/log/ezt", 2, 60));
+        let env = |n: &str| (n == "DBPW").then(|| "pw".to_owned());
+
+        let mut own = HashMap::new();
+        own.insert("SHARED".to_owned(), "b".to_owned());
+        let e = server_env(&s.env, &own, &[("EZTRADING_DB_PASSWORD", Some("pw".into())), ("TWELVEDATA_API_KEY", None)], &env).unwrap();
+        assert_eq!(e, vec![("EZT_LISTEN_BACKLOG".to_owned(), "256".to_owned()), ("SHARED".to_owned(), "b".to_owned()), ("EZTRADING_DB_PASSWORD".to_owned(), "pw".to_owned())]);
+
+        let bad = MIN.replace("timeout = 300", "timeout = 300\nlog_dir = \"/tmp/$(id)\"");
+        let s: SrvMan = toml::from_str(&bad).unwrap();
+        assert!(s.system.remote_options().is_err());
     }
 }

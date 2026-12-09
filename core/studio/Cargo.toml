@@ -22,6 +22,7 @@ reqwest = { workspace = true }
 clap = { workspace = true }
 actix-web = { workspace = true }
 tokio = { workspace = true }
+toml = { workspace = true }
 ezt_agent = { package = "agent", path = "../agent" }
 ezt_broker = { package = "broker", path = "../broker" }
 com = { path = "../../servers/com" }

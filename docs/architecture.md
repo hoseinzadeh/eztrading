@@ -17,7 +17,7 @@ binary protocol (`servers/com`), plus a compiler for the strategy language.
    └────┬────┘    │ strategies│    │ plugins  │          │
         │         └────┬─────┘     └────┬─────┘          │
         ▼              ▼                ▼                ▼
-   Twelve Data      plugins (.so/.dylib)      MySQL `eztrading` database
+   Twelve Data      plugins (.so/.dylib)      database (MySQL, PostgreSQL, SQLite, ...)
 ```
 
 ## Components
@@ -32,8 +32,9 @@ binary protocol (`servers/com`), plus a compiler for the strategy language.
   to produce a shared library.
 * **`servers/com`** — everything shared: the packet/handshake protocol and the
   request/reply enums of each server (`net/`), data types such as time series
-  and the memory-mapped `CVec` (`data/`), the data-provider trait, and MySQL
-  access (`db/`).
+  and the memory-mapped `CVec` (`data/`), the data-provider trait, and database
+  access (`db/`: a `Store` trait with MySQL, PostgreSQL and SQLite backends, see
+  [database.md](database.md)).
 * **`servers/srvman`** — reads `system.toml`, launches `datasrv`, `jobsrv` and
   `codesrv` instances (through `ssh`, using the `user`/`host` entries, even on localhost), watches
   their heartbeats, routes requests (upload, build, load plugin, launch, stop,
@@ -71,8 +72,6 @@ binary protocol (`servers/com`), plus a compiler for the strategy language.
 
 ## Not in this repository (yet)
 
-* The MySQL schema (`users`, `permissions`, `plugins`, ... are referenced from
-  `servers/com/src/db`).
 * A real execution engine in `core/engine` (it is a stub).
 * Verified broker integrations. `core/broker` has one adapter that drives any
   HTTP brokerage from a JSON mapping, but it was only tested against local

@@ -16,6 +16,21 @@ pub trait Llm {
     fn complete(&self, req: &Request) -> Result<Value, String>;
 }
 
+/// Connection settings of [`Anthropic`].
+#[derive(Debug, Clone)]
+pub struct Options {
+    pub base_url: String,
+    pub max_tokens: u32,
+    /// Timeout of one API request.
+    pub timeout: Duration,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self { base_url: "https://api.anthropic.com".into(), max_tokens: 16_000, timeout: Duration::from_secs(600) }
+    }
+}
+
 pub struct Anthropic {
     api_key: String,
     base_url: String,
@@ -33,17 +48,28 @@ impl Anthropic {
             .filter(|k| !k.trim().is_empty())
             .ok_or("ANTHROPIC_API_KEY is not set. Export your API key to use the agent \
                     (`ezt-agent check` works without one).")?;
-        let base_url = std::env::var("ANTHROPIC_BASE_URL").unwrap_or_else(|_| "https://api.anthropic.com".into());
+        let mut opts = Options::default();
+        if let Ok(url) = std::env::var("ANTHROPIC_BASE_URL") {
+            opts.base_url = url;
+        }
+        Self::new(&api_key, model, effort, opts)
+    }
+
+    /// A client with explicit settings (Studio passes what is configured in its Settings).
+    pub fn new(api_key: &str, model: &str, effort: Option<String>, opts: Options) -> Result<Self, String> {
+        if api_key.trim().is_empty() {
+            return Err("no Anthropic API key is configured".into());
+        }
         let http = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(600))
+            .timeout(opts.timeout)
             .build()
             .map_err(|e| e.to_string())?;
         Ok(Self {
-            api_key,
-            base_url: base_url.trim_end_matches('/').to_owned(),
+            api_key: api_key.trim().to_owned(),
+            base_url: opts.base_url.trim_end_matches('/').to_owned(),
             model: model.to_owned(),
             effort,
-            max_tokens: 16_000,
+            max_tokens: opts.max_tokens,
             http,
         })
     }

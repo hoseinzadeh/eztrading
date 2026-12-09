@@ -85,7 +85,7 @@ cargo run -p studio          # then open http://127.0.0.1:8787
 | `core/broker` | Brokerage abstraction: `Broker` trait, paper broker, one generic adapter driven by JSON mappings kept in the configuration store (examples in `examples/brokers/`), limits and kill switch, record/replay, fake brokerages (`ezt-fakebroker`). |
 | `core/studio` | Strategy Studio (`ezt-studio`): the browser editor with diagnostics, diagrams, backtests, tests and AI. |
 | `core/engine` | Placeholder for the strategy execution engine. |
-| `servers/com` | Shared library: wire protocol, data types, MySQL access, market-data providers' interfaces. |
+| `servers/com` | Shared library: wire protocol, data types, database access (MySQL, PostgreSQL, SQLite or your own backend), market-data providers' interfaces. |
 | `servers/srvman` | Service manager: reads `system.toml`, starts and monitors the other servers, serves the HTTPS API. |
 | `servers/datasrv` | Market-data server (Twelve Data provider). |
 | `servers/jobsrv` | Runs compiled strategies for users, within a capacity limit. |
@@ -112,8 +112,10 @@ cargo run -p srvman
 
 Requirements and caveats you should know about before trying:
 
-* **MySQL.** The servers use a MySQL/MariaDB database named `eztrading`. Load
-  `db/schema.sql` (reconstructed from the queries in the code) before starting.
+* **Database.** The servers use MySQL/MariaDB by default, or PostgreSQL or SQLite,
+  set in `[database]` in `system.toml`. SQLite needs no server and creates its tables
+  itself; for MySQL load `db/schema.sql` or set `init_schema = true`. See
+  [docs/database.md](docs/database.md).
 * **C++ toolchain.** Building strategy plugins runs `pack.sh` and `make`, which
   need `clang` and a C++20 `g++`. The paths in `package/Makefile` and `pack.sh`
   assume a Unix system; `compile` itself is portable.
@@ -133,8 +135,7 @@ Requirements and caveats you should know about before trying:
 | Strategy Studio | Unit-tested (parser, analysis, diagram, simulator, tests, API) and driven end to end in a real browser. The simulator is a preview of the C++ runtime, not the runtime itself (see [docs/studio.md](docs/studio.md#what-the-simulator-does-and-does-not-do)). |
 | `srvman`, `datasrv`, `jobsrv`, `codesrv`, `cli` | Run end to end on one machine (upload, compile, load, launch, prices, restart recovery, CLI and Studio) with `db/schema.sql` and a local stand-in for Twelve Data. Not tested on several machines, with the real Twelve Data service, under load or for long. No authentication between clients and servers. See [docs/cluster.md](docs/cluster.md). |
 
-Known limitations and a good place to start contributing: the missing database
-schema, semantic checks in the compiler, a larger SML standard library
+Known limitations and a good place to start contributing: semantic checks in the compiler, a larger SML standard library
 (indicators, order types), Windows support, and tests for the servers.
 
 ## Security

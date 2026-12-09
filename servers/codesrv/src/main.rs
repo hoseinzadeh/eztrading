@@ -11,17 +11,8 @@ struct Args {
     #[arg(long, default_value_t = String::from("127.0.0.1:2022"))]
     ip: String,
 
-    /// The IP address of Database Server
-    #[arg(long, default_value_t = String::from("127.0.0.1:3306"))]
-    db: String,
-
-    /// The username of Database Server
-    #[arg(long, default_value_t = String::from("root"))]
-    db_user: String,
-
-    /// The password of Database Server
-    #[arg(long, default_value_t = String::from("12345678"))]
-    db_password: String,
+    #[command(flatten)]
+    db: com::db::DbArgs,
 
     /// Path to the workspace directory
     #[arg(long, short('w'))]
@@ -60,9 +51,7 @@ fn main() {
         ws,
         tmp,
         build,
-        args.db,
-        args.db_user,
-        args.db_password,
+        args.db.config().expect("Invalid database settings"),
         args.srvman.map(|a| (a, args.id.expect("id is required"))),
     )
     .expect("CodeSrv failed to bind");

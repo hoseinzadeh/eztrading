@@ -14,15 +14,14 @@ cargo run -p agent -- check examples/threshold.sm
 cargo run -p studio          # Strategy Studio on http://127.0.0.1:8787
 ```
 
-You need a recent stable Rust toolchain. The servers additionally need MySQL
-and a C++ toolchain to run end to end (see the README); you do not need either
+You need a recent stable Rust toolchain. The servers additionally need a database
+(SQLite is enough, see docs/database.md) and a C++ toolchain to run end to end (see the README); you do not need either
 to work on the compiler or the agent.
 
 ## Where to help
 
-* **Database schema**: the MySQL schema is referenced from `servers/com/src/db`
-  but is not in the repository. Reconstructing it (and a `docker-compose` for
-  local development) would unblock running the whole platform.
+* **Database backends** (`servers/com/src/db`): more backends behind the `Store`
+  trait, and a `docker-compose` for local development. See docs/database.md.
 * **Compiler semantics** (`core/transpiler`): member access, call arguments and
   `goto` targets are not verified. Real errors for these make both users and
   `ezt-agent` better.
@@ -31,7 +30,7 @@ to work on the compiler or the agent.
 * **`ezt-agent`**: an evaluation set of requests, a backtesting tool for the
   agent to call (Studio's simulator is a good base), better prompts.
 * **Deployments**: an execution backend behind the deployment lifecycle that talks
-  to `srvman`/`jobsrv` (needs the missing MySQL schema) or to a real broker;
+  to `srvman`/`jobsrv` or to a real broker;
   alerts and notifications; a real-service test of the Twelve Data feed.
 * **Strategy Studio**: more of SML in the simulator (`history()`, `record`),
   multi-symbol backtests, an offline bundle of the CDN libraries.

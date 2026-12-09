@@ -11,7 +11,6 @@ extern crate dlopen_derive;
 
 pub const PACKET_SIZE: usize = 60;
 
-pub use mysql;
 pub use colored;
 pub use chrono;
 pub use regex;
