@@ -130,7 +130,7 @@ mod tests {
         let url = format!("sqlite://{}/ez.db", dir.path().display());
         let cfg = DbConfig::from_url(&url).unwrap().normalized().unwrap();
         let s = open_in_database(&cfg, Arc::new(|_: &str| None)).unwrap();
-        crate::config::register(&s, "test-model");
+        crate::config::register(&s);
         assert!(s.storage().contains("the database"), "{}", s.storage());
         let mut change = Map::new();
         change.insert("max_body_kib".into(), json!(4096));
@@ -138,7 +138,7 @@ mod tests {
 
         // Another Studio (or a restart) on the same database sees the change.
         let again = open_in_database(&cfg, Arc::new(|_: &str| None)).unwrap();
-        crate::config::register(&again, "test-model");
+        crate::config::register(&again);
         assert_eq!(again.int(crate::config::SERVER, "max_body_kib"), 4096);
         let mut db = com::db::open(&cfg).unwrap();
         let rec = db.config_get("settings", crate::config::SERVER).unwrap().unwrap();

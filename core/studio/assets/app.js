@@ -828,7 +828,7 @@ async function loadAiStatus() {
   try {
     const s = await api('GET', '/api/ai/status');
     state.ai.enabled = s.enabled;
-    $('ai-status').textContent = s.enabled ? `Connected: model ${s.model}. Requests use your API key and cost money.` : (s.note || 'AI is not available.');
+    $('ai-status').textContent = s.enabled ? `Using ${s.connection ? 'AI connection ' + s.connection : 'the default AI connection'} (${s.model}). Requests may cost money. Change it in Settings, AI assistant.` : (s.note || 'AI is not available.');
     for (const id of ['ai-generate', 'ai-fix', 'ai-explain']) $(id).disabled = !s.enabled;
   } catch (e) {
     $('ai-status').textContent = e.message;

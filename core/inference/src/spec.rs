@@ -49,6 +49,73 @@ pub struct ProviderSpec {
     pub headers: BTreeMap<String, String>,
     pub body: Value,
     pub response: ResponseSpec,
+    /// How to hold a conversation with tool use (the strategy-writing
+    /// assistant needs it). Without it the mapping serves single questions only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<ChatSpec>,
+}
+
+/// The wire format of a conversation with tool calls. These differ in shape,
+/// not only in field names, so each is a small piece of code; which one a
+/// provider speaks, and everything else about it, is data in its mapping.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ChatFormat {
+    /// Messages with `tool_use` / `tool_result` content blocks.
+    Anthropic,
+    /// Chat Completions with `tool_calls` and `tool` messages (OpenAI and the
+    /// many servers that copy its API).
+    Openai,
+    /// `generateContent` with `functionCall` / `functionResponse` parts.
+    Gemini,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ChatSpec {
+    pub format: ChatFormat,
+    /// The request path for conversations; the mapping's `path` if empty.
+    /// May use `{{model}}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Dot path in the body for the answer length (the format's usual field if empty).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<String>,
+    /// Dot path for the temperature, sent only when one is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<String>,
+    /// Dot path for a reasoning-effort setting, sent only when one is
+    /// configured. Without it, an effort setting is an error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// Extra fields added to every conversation request (no placeholders).
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub body: Map<String, Value>,
+}
+
+impl ChatSpec {
+    fn validate(&self) -> Result<(), String> {
+        if let Some(p) = &self.path {
+            if !p.starts_with('/') {
+                return Err("`chat.path` must start with /".into());
+            }
+            let mut used = vec![];
+            placeholders_in(p, &mut used);
+            if let Some(bad) = used.iter().find(|u| u.as_str() != "model") {
+                return Err(format!("`chat.path` may only use `{{{{model}}}}`, not `{{{{{bad}}}}}`"));
+            }
+        }
+        for (name, path) in [("max_tokens", &self.max_tokens), ("temperature", &self.temperature), ("effort", &self.effort)] {
+            if let Some(p) = path {
+                if p.is_empty() || p.split('.').any(|s| s.is_empty() || s.parse::<usize>().is_ok()) {
+                    return Err(format!("`chat.{name}` must be a dot path of field names, like `generationConfig.maxOutputTokens`"));
+                }
+            }
+        }
+        if Value::Object(self.body.clone()).to_string().contains("{{") {
+            return Err("`chat.body` may not use placeholders".into());
+        }
+        Ok(())
+    }
 }
 
 fn no_key() -> KeySpec {
@@ -118,6 +185,9 @@ impl ProviderSpec {
         if self.path.contains("{{key}}") {
             return Err("`{{key}}` may only be used in headers, never in the URL".into());
         }
+        if let Some(chat) = &self.chat {
+            chat.validate()?;
+        }
         Ok(())
     }
 
@@ -141,6 +211,46 @@ impl ProviderSpec {
 
     pub fn render_body(&self, vars: &Vars) -> Value {
         render(&self.body, vars)
+    }
+
+    /// The path for conversations, with `{{model}}` filled in.
+    pub fn render_chat_path(&self, model: &str) -> String {
+        let path = self.chat.as_ref().and_then(|c| c.path.as_deref()).unwrap_or(&self.path);
+        splice(path, &|name| (name == "model").then(|| encode_segment(model)))
+    }
+}
+
+/// Sets `value` at a dot path, creating objects on the way.
+pub fn put(target: &mut Value, path: &str, value: Value) {
+    let mut cur = target;
+    let parts: Vec<&str> = path.split('.').filter(|p| !p.is_empty()).collect();
+    for (i, part) in parts.iter().enumerate() {
+        if !cur.is_object() {
+            *cur = Value::Object(Map::new());
+        }
+        let m = cur.as_object_mut().unwrap();
+        if i + 1 == parts.len() {
+            m.insert((*part).to_owned(), value);
+            return;
+        }
+        cur = m.entry((*part).to_owned()).or_insert_with(|| Value::Object(Map::new()));
+    }
+}
+
+/// Adds `extra` into `target`, merging objects and replacing everything else.
+pub fn merge(target: &mut Value, extra: &Value) {
+    match (target, extra) {
+        (Value::Object(t), Value::Object(e)) => {
+            for (k, v) in e {
+                match t.get_mut(k) {
+                    Some(old) if old.is_object() && v.is_object() => merge(old, v),
+                    _ => {
+                        t.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        (t, e) => *t = e.clone(),
     }
 }
 
@@ -297,6 +407,27 @@ mod tests {
         let files = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/inference-providers")).unwrap();
         let json = files.flatten().filter(|e| e.path().extension().map_or(false, |x| x == "json")).count();
         assert_eq!(json, crate::EXAMPLE_FILES.len(), "list every example file in EXAMPLE_FILES");
+    }
+
+    #[test]
+    fn chat_sections_are_checked() {
+        let base = |chat: &str| format!(r#"{{"name":"t","base_url":"https://a.b","path":"/x","body":{{"p":"{{{{prompt}}}}"}},"response":{{"text":"a"}},"chat":{chat}}}"#);
+        let ok = ProviderSpec::parse(&base(r#"{"format":"gemini","path":"/m/{{model}}:go","max_tokens":"cfg.max"}"#)).unwrap();
+        assert_eq!(ok.render_chat_path("a/b"), "/m/a%2Fb:go");
+        assert!(ProviderSpec::parse(&base(r#"{"format":"gemini","path":"/m/{{key}}"}"#)).unwrap_err().contains("only use"));
+        assert!(ProviderSpec::parse(&base(r#"{"format":"openai","effort":"a..b"}"#)).unwrap_err().contains("dot path"));
+        assert!(ProviderSpec::parse(&base(r#"{"format":"openai","body":{"x":"{{prompt}}"}}"#)).unwrap_err().contains("placeholders"));
+        assert!(ProviderSpec::parse(&base(r#"{"format":"cobol"}"#)).is_err());
+        let plain = ProviderSpec::parse(&base(r#"{"format":"openai"}"#)).unwrap();
+        assert_eq!(plain.render_chat_path("m"), "/x");
+    }
+
+    #[test]
+    fn put_and_merge_build_nested_bodies() {
+        let mut v = json!({"a": {"b": 1}});
+        put(&mut v, "a.c.d", json!(2));
+        merge(&mut v, &json!({"a": {"b": 3}, "e": true}));
+        assert_eq!(v, json!({"a": {"b": 3, "c": {"d": 2}}, "e": true}));
     }
 
     #[test]

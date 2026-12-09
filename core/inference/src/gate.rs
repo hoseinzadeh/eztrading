@@ -81,6 +81,15 @@ impl Usage {
         }
     }
 
+    /// Seconds until the per-minute limit has room for another call (0 = now).
+    pub fn minute_wait(&mut self, limits: &Limits, now: u64) -> u64 {
+        self.roll(now);
+        if (self.recent.len() as u32) < limits.calls_per_minute {
+            return 0;
+        }
+        self.recent.front().map_or(0, |&t| (t + 60).saturating_sub(now).max(1))
+    }
+
     /// Takes a slot for one call at `now` (seconds since 1970), or says why not.
     pub fn admit(&mut self, limits: &Limits, prompt_chars: usize, now: u64) -> Result<(), String> {
         self.roll(now);

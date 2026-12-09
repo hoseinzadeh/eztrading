@@ -1,12 +1,16 @@
 //! `ezt-agent`: write, repair and explain SML trading strategies with an LLM
-//! that is held to the real compiler.
+//! that is held to the real compiler. Works with any AI provider: a saved AI
+//! connection, or a provider mapping named on the command line.
 
 use clap::{Args, Parser, Subcommand};
-use ezt_agent::agent::{self, Config, Context, Task};
+use ezt_agent::agent::{self, Context, Task};
 use ezt_agent::compiler::{Checker, Validator};
-use ezt_agent::llm;
+use ezt_agent::prompts::Prompts;
+use ezt_agent::settings::{self, Settings};
+use ezt_inference::{ChatModel, ConnectionConfig, Registry};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 #[derive(Parser)]
 #[command(name = "ezt-agent", version, about, long_about = None)]
@@ -25,21 +29,61 @@ struct Cli {
 
 #[derive(Args)]
 struct ModelOpts {
-    /// The provider's id of the model to use
+    /// Workspace whose AI connections and keys to use, when Studio keeps them as files there
+    #[arg(long, env = "EZT_WORKSPACE", default_value = "strategies")]
+    workspace: PathBuf,
+
+    /// The AI connection to use (as set up in Studio). Default: the
+    /// default connection.
+    #[arg(long, env = "EZT_AGENT_CONNECTION", conflicts_with = "provider")]
+    connection: Option<String>,
+
+    /// Use this provider mapping directly instead of a saved connection
+    /// (one saved in the workspace's AI connections, for example imported from examples/inference-providers/)
+    #[arg(long, env = "EZT_AGENT_PROVIDER")]
+    provider: Option<String>,
+
+    /// With --provider: another server for the same API (a proxy or a compatible server)
+    #[arg(long, env = "EZT_AGENT_BASE_URL", requires = "provider")]
+    base_url: Option<String>,
+
+    /// With --provider: a file holding the API key. Without it, the mapping's
+    /// environment variable is used, and only for the mapping's own server.
+    #[arg(long, env = "EZT_AGENT_API_KEY_FILE", requires = "provider")]
+    api_key_file: Option<PathBuf>,
+
+    /// The provider's id of the model (required with --provider; otherwise it
+    /// replaces the connection's model)
     #[arg(long, env = "EZT_AGENT_MODEL")]
     model: Option<String>,
 
-    /// Reasoning effort: low, medium, high, xhigh or max (omit for the model default)
+    /// Reasoning effort, for providers whose mapping has an effort setting (e.g. low, medium, high)
     #[arg(long, env = "EZT_AGENT_EFFORT")]
     effort: Option<String>,
 
+    /// Sampling temperature (omit for the model's own)
+    #[arg(long, env = "EZT_AGENT_TEMPERATURE")]
+    temperature: Option<f64>,
+
+    /// Longest answer per turn, in tokens
+    #[arg(long, env = "EZT_AGENT_MAX_TOKENS")]
+    max_tokens: Option<u32>,
+
+    /// Timeout of one request to the provider, in seconds
+    #[arg(long, env = "EZT_AGENT_TIMEOUT_SECS")]
+    timeout_secs: Option<u64>,
+
     /// Maximum model turns before giving up
-    #[arg(long, default_value_t = 12)]
-    max_turns: usize,
+    #[arg(long, env = "EZT_AGENT_MAX_TURNS")]
+    max_turns: Option<usize>,
 
     /// The largest strategy, in bytes, the agent may accept
-    #[arg(long, env = "EZT_AGENT_MAX_SOURCE_BYTES", default_value_t = agent::DEFAULT_MAX_SOURCE_BYTES)]
-    max_source_bytes: usize,
+    #[arg(long, env = "EZT_AGENT_MAX_SOURCE_BYTES")]
+    max_source_bytes: Option<usize>,
+
+    /// A folder whose files replace the built-in prompts (system.md, generate.md, tools.json, ...)
+    #[arg(long, env = "EZT_AGENT_PROMPTS")]
+    prompts: Option<PathBuf>,
 
     /// Allow inline C++ ({% %}) in the result. Such strategies run as native code: review them.
     #[arg(long)]
@@ -48,6 +92,61 @@ struct ModelOpts {
     /// Show each tool call as it happens
     #[arg(short, long)]
     verbose: bool,
+}
+
+impl ModelOpts {
+    /// The assistant's settings: this command line's values on the defaults.
+    fn settings(&self) -> Result<Settings, String> {
+        let mut o = serde_json::Map::new();
+        let mut set = |k: &str, v: Option<serde_json::Value>| {
+            if let Some(v) = v {
+                o.insert(k.to_owned(), v);
+            }
+        };
+        set("connection", self.connection.clone().map(Into::into));
+        set("model", self.model.clone().map(Into::into));
+        set("effort", self.effort.clone().map(Into::into));
+        set("temperature", self.temperature.map(Into::into));
+        set("max_tokens", self.max_tokens.map(Into::into));
+        set("timeout_secs", self.timeout_secs.map(Into::into));
+        set("max_turns", self.max_turns.map(Into::into));
+        set("max_source_bytes", self.max_source_bytes.map(Into::into));
+        // A folder given here is relative to where the command runs; a saved one is relative to the workspace.
+        let prompts = match &self.prompts {
+            Some(p) => Some(std::path::absolute(p).map_err(|e| format!("{}: {e}", p.display()))?),
+            None => None,
+        };
+        set("prompts_dir", prompts.map(|p| p.display().to_string().into()));
+        Settings::default().with(&serde_json::Value::Object(o))
+    }
+
+    fn model(&self, s: &Settings) -> Result<Arc<dyn ChatModel>, String> {
+        let reg = Registry::from_process_env(&self.workspace);
+        let Some(provider) = &self.provider else {
+            return settings::model(&reg, s);
+        };
+        if s.model.trim().is_empty() {
+            return Err("name the model to use with --model or EZT_AGENT_MODEL".into());
+        }
+        let key = match &self.api_key_file {
+            Some(path) => {
+                let k = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+                let k = k.trim().to_owned();
+                if k.is_empty() {
+                    return Err(format!("{} is empty", path.display()));
+                }
+                Some(k)
+            }
+            None => None,
+        };
+        let c: ConnectionConfig = serde_json::from_value(serde_json::json!({
+            "name": "command-line", "provider": provider, "model": s.model, "base_url": self.base_url,
+            // The assistant's own turn limit bounds the calls; these only keep a runaway in check.
+            "calls_per_minute": 60, "calls_per_day": 10_000,
+        }))
+        .map_err(|e| e.to_string())?;
+        reg.chat_model_for(&c, key.as_deref(), &s.chat_options()).map_err(|e| e.to_string())
+    }
 }
 
 #[derive(Subcommand)]
@@ -83,7 +182,7 @@ enum Command {
         #[command(flatten)]
         model: ModelOpts,
     },
-    /// Compile a strategy and run the lints (no API key needed)
+    /// Compile a strategy and run the lints (no AI provider needed)
     Check { file: PathBuf },
 }
 
@@ -110,6 +209,10 @@ fn real_main() -> Result<ExitCode, String> {
         }
         Command::Generate { description, output, force, model } => {
             guard_output(&output, force)?;
+            let limit = model.settings()?.max_request_chars;
+            if description.chars().count() > limit {
+                return Err(format!("the description is longer than {limit} characters"));
+            }
             let outcome = run_agent(&cli.stdlib, &checker, &model, Task::Generate(&description))?;
             finish(outcome, Some(&output))
         }
@@ -141,10 +244,14 @@ fn real_main() -> Result<ExitCode, String> {
 
 fn run_agent(stdlib: &Path, checker: &Checker, opts: &ModelOpts, task: Task) -> Result<agent::Outcome, String> {
     let std_sm = read(&stdlib.join("std.sm"))?;
-    let model = opts.model.as_deref().filter(|m| !m.trim().is_empty()).ok_or("name the model to use with --model or EZT_AGENT_MODEL")?;
-    let llm = llm::Anthropic::from_env(model, opts.effort.clone())?;
-    let cfg = Config { max_turns: opts.max_turns, allow_cpp: opts.allow_cpp, verbose: opts.verbose, max_source_bytes: opts.max_source_bytes };
-    let ctx = Context { llm: &llm, validator: checker, stdlib: &std_sm };
+    let s = opts.settings()?;
+    let prompts = Prompts::load(s.prompts_path(&opts.workspace).as_deref())?;
+    let llm = opts.model(&s)?;
+    if opts.verbose {
+        eprintln!("[model: {}]", llm.describe());
+    }
+    let cfg = s.config(opts.allow_cpp, opts.verbose);
+    let ctx = Context { llm: &*llm, validator: checker, stdlib: &std_sm, prompts: &prompts };
     agent::run(&ctx, task, &cfg)
 }
 

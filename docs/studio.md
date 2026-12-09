@@ -40,11 +40,11 @@ saved there, and an environment variable is used when nothing is saved.
 | `--allow-host` | | | Extra `Host` name to accept (behind a reverse proxy). Repeatable. |
 | `--compiler` | `EZT_COMPILER` | `compile` next to `ezt-studio`, then `PATH` | SML compiler binary |
 | `--stdlib` | `EZT_STDLIB` | `package/libs` | Standard library folder |
-| `--model`, `--effort` | `EZT_AGENT_MODEL`, `EZT_AGENT_EFFORT` | `claude-opus-5-5` | Model for the AI tab |
-| `--no-ai` | | | Disable the AI tab even if a key is set |
+| `--assistant-connection` | | the one chosen in Settings | AI connection for the AI tab |
+| `--model`, `--effort` | | the ones chosen in Settings | Model and reasoning effort for the AI tab |
+| `--no-ai` | | | Disable the AI tab even if an AI connection is set up |
 | `--srvman` | `EZT_SRVMAN` | | Address of the server cluster's srvman: adds the Cluster tab and deploy button ([cluster.md](cluster.md)) |
 | `--allow-live` | | | Allow brokerage connections that trade real money ([brokers.md](brokers.md)) |
-| | `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL` | | API key (enables the AI tab) and API address |
 | | `EZT_SETTINGS_TOKEN` | | Lets the Settings page make changes when Studio listens beyond loopback ([settings.md](settings.md#who-can-change-settings)) |
 
 The page loads three libraries from the jsDelivr CDN at pinned versions, so
@@ -156,12 +156,22 @@ The same files are checked in CI for the shipped examples
 
 ## AI tab
 
-With an API key set (in Settings, or `ANTHROPIC_API_KEY`), the tab can **generate** a strategy from a
-description, **fix** the problems in the editor, or **explain** the strategy and
-its risks. It is the [`ezt-agent`](agent.md) loop: the model proposes, the real
-compiler checks, the model repairs, and only an accepted strategy comes back.
-Review the result, run the tests and paper-trade before using real money. Each
-request makes several paid API calls; the token use is shown with the result.
+Once an [AI connection](inference.md) is set up (any provider whose mapping
+has a `chat` section), the tab can **generate** a strategy from a description,
+**fix** the problems in the editor, or **explain** the strategy and its risks.
+It is the [`ezt-agent`](agent.md) loop: the model proposes, the real compiler
+checks, the model repairs, and only an accepted strategy comes back. Review the
+result, run the tests and paper-trade before using real money. Each request
+makes several calls to the provider, counted against the connection's limits;
+the token use is shown with the result.
+
+The **AI assistant** section of the Settings page chooses the connection (empty
+uses the default one) and model, the per-turn answer size, temperature and
+reasoning effort, timeouts and retries, the turn limit, the largest strategy and
+description, and an optional prompts folder inside the workspace whose files
+replace the built-in prompts. It is stored with the other settings (in the
+database when Studio has one) and read again for every request, so changes apply
+at once. Nothing names a provider or a model by default.
 
 ## Security
 
@@ -181,7 +191,7 @@ Studio is a local development tool with no login.
   ([settings.md](settings.md#secrets)).
 * Diagram labels are escaped and rendered by Mermaid in strict mode; all other
   text is inserted into the page as text.
-* The AI tab uses your API key on your behalf, so do not expose Studio to other
+* The AI tab uses your AI connection's key on your behalf, so do not expose Studio to other
   people (`--host 0.0.0.0` prints a warning). The compiler is only ever asked to
   translate SML to C++; nothing is built or executed.
 

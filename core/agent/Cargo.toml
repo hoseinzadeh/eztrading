@@ -16,6 +16,7 @@ path = "src/main.rs"
 [dependencies]
 clap = { workspace = true }
 regex = { workspace = true }
-reqwest = { workspace = true }
+ezt_inference = { package = "inference", path = "../inference" }
+serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = "3"

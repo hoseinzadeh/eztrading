@@ -37,7 +37,8 @@
           "input_tokens": "usage.prompt_tokens",
           "output_tokens": "usage.completion_tokens",
           "error": "error.message"
-        }
+        },
+        "chat": { "format": "openai", "effort": "reasoning_effort" }
       }
     }
   ]

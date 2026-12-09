@@ -151,12 +151,14 @@ pub struct Registry {
     usage: Mutex<HashMap<String, Arc<Mutex<Usage>>>>,
     /// Stand-in models for tests, by connection name.
     fakes: Mutex<HashMap<String, Arc<dyn Model>>>,
+    /// Stand-in conversation models for tests, by connection name.
+    pub(crate) chat_fakes: Mutex<HashMap<String, Arc<dyn crate::chat::ChatModel>>>,
 }
 
 impl Registry {
     pub fn new(store: Arc<dyn ConfigStore>, secrets: Arc<dyn SecretStore>, env: EnvFn) -> Self {
         let clock: ClockFn = Arc::new(|| SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
-        Registry { store, secrets, env, clock, usage: Mutex::default(), fakes: Mutex::default() }
+        Registry { store, secrets, env, clock, usage: Mutex::default(), fakes: Mutex::default(), chat_fakes: Mutex::default() }
     }
 
     /// Records in `<workspace>/.config-store/`, keys in `<workspace>/.secrets/`
@@ -172,6 +174,10 @@ impl Registry {
     /// Everything in memory (tests, embedding).
     pub fn in_memory(env: EnvFn) -> Self {
         Self::new(Arc::new(MemoryStore::default()), Arc::new(MemorySecrets::default()), env)
+    }
+
+    pub(crate) fn clock(&self) -> ClockFn {
+        self.clock.clone()
     }
 
     pub fn with_clock(mut self, clock: ClockFn) -> Self {
@@ -420,7 +426,7 @@ impl Registry {
         Ok(json!({ "format": CONFIG_FILE_FORMAT, "version": 1, "configs": configs, "secrets": names }))
     }
 
-    fn effective_base(&self, c: &ConnectionConfig, spec: &ProviderSpec) -> String {
+    pub(crate) fn effective_base(&self, c: &ConnectionConfig, spec: &ProviderSpec) -> String {
         c.base_url.clone().filter(|u| !u.trim().is_empty()).unwrap_or_else(|| spec.base_url.clone())
     }
 
@@ -490,7 +496,7 @@ impl Registry {
     /// The key to send, and where it came from (`saved`, `environment`).
     /// A stored key goes only to the host its record names (`key_host`), or,
     /// if it names none, to the mapping's own host.
-    fn key_for(&self, c: &ConnectionConfig, spec: &ProviderSpec) -> Option<(String, &'static str)> {
+    pub(crate) fn key_for(&self, c: &ConnectionConfig, spec: &ProviderSpec) -> Option<(String, &'static str)> {
         let host = host_of(&self.effective_base(c, spec))?;
         let own = host_of(&spec.base_url)?;
         if let Some(rec) = self.record(&c.name) {
@@ -510,7 +516,7 @@ impl Registry {
         (self.env)(env).filter(|k| !k.trim().is_empty()).map(|k| (k, "environment"))
     }
 
-    fn usage_of(&self, name: &str) -> Arc<Mutex<Usage>> {
+    pub(crate) fn usage_of(&self, name: &str) -> Arc<Mutex<Usage>> {
         self.usage.lock().unwrap().entry(name.to_owned()).or_default().clone()
     }
 

@@ -21,6 +21,8 @@ use actix_web::{guard, web, HttpResponse, ResponseError};
 use ezt_agent::agent::{self, Context, Task};
 use ezt_agent::compiler::{Checker, Validator};
 use ezt_agent::llm::Llm;
+use ezt_agent::prompts::Prompts;
+use ezt_agent::settings::{self as assistant, Settings as AssistantSettings};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -33,14 +35,11 @@ pub const APP_CSS: &str = include_str!("../assets/app.css");
 pub const SML_JS: &str = include_str!("../assets/sml-language.js");
 
 
-pub type SharedLlm = Arc<dyn Llm + Send + Sync>;
+pub type SharedLlm = Arc<dyn Llm>;
 
 pub struct AppState {
     pub dir: PathBuf,
     pub checker: Arc<Checker>,
-    pub llm: Option<SharedLlm>,
-    pub llm_note: String,
-    pub model: String,
     pub stdlib: String,
     pub allowed_hosts: Vec<String>,
     pub live: Arc<live::Manager>,
@@ -199,7 +198,10 @@ fn page(content_type: &'static str, body: &'static str) -> HttpResponse {
 }
 
 async fn health(state: web::Data<AppState>) -> HttpResponse {
-    HttpResponse::Ok().json(json!({ "ok": true, "ai": state.llm.is_some() }))
+    // Whether the assistant has a connection that can hold a conversation (without calling it).
+    let reg = state.live.inference();
+    let ai = config::assistant_settings(&state.settings).ok().and_then(|s| reg.get(s.connection.trim())).map_or(false, |c| reg.can_chat(&c));
+    HttpResponse::Ok().json(json!({ "ok": true, "ai": ai }))
 }
 
 // ---- files ---------------------------------------------------------------
@@ -500,8 +502,32 @@ async fn run_tests(state: web::Data<AppState>, body: web::Json<TestReq>) -> ApiR
 
 // ---- AI --------------------------------------------------------------------
 
-async fn ai_status(state: web::Data<AppState>) -> HttpResponse {
-    HttpResponse::Ok().json(json!({ "enabled": state.llm.is_some(), "model": state.model, "note": state.llm_note }))
+/// The prompts the assistant uses: the built-in ones, or those in a folder of the workspace.
+fn prompts_for(state: &AppState, s: &AssistantSettings) -> Result<Prompts, String> {
+    if let Some(d) = s.prompts_dir() {
+        if d.is_absolute() || d.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+            return Err("the assistant's prompts folder must be a folder inside the workspace, like `prompts`".into());
+        }
+    }
+    Prompts::load(s.prompts_path(&state.dir).as_deref())
+}
+
+/// The assistant's settings, read again for every request, and the model they point at.
+fn assistant_model(state: &AppState) -> Result<(AssistantSettings, SharedLlm), (String, String)> {
+    let s = config::assistant_settings(&state.settings).map_err(|e| (String::new(), e))?;
+    let m = assistant::model(state.live.inference(), &s).map_err(|e| (s.connection.clone(), e))?;
+    Ok((s, m))
+}
+
+async fn ai_status(state: web::Data<AppState>) -> ApiResult {
+    let st = state.clone();
+    let v = web::block(move || match assistant_model(&st) {
+        Ok((s, m)) => json!({ "enabled": true, "model": m.describe(), "connection": s.connection, "note": "" }),
+        Err((connection, note)) => json!({ "enabled": false, "model": "", "connection": connection, "note": note }),
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(HttpResponse::Ok().json(v))
 }
 
 #[derive(Deserialize, Default)]
@@ -513,21 +539,26 @@ struct AiReq {
 }
 
 async fn ai_task(state: web::Data<AppState>, task: web::Path<String>, body: web::Json<AiReq>) -> ApiResult {
-    let Some(llm) = state.llm.clone() else {
-        return Ok(HttpResponse::Ok().json(json!({ "ok": false, "error": state.llm_note.clone() })));
-    };
     let task = task.into_inner();
     let req = body.into_inner();
-    let max_prompt = state.settings.usize(config::LIMITS, "max_prompt_chars").max(100);
-    if req.prompt.chars().count() > max_prompt || req.source.len() > state.max_file_bytes() {
-        return Err(ApiError::bad("the request is too large"));
-    }
-    let checker = state.checker.clone();
-    let stdlib = state.stdlib.clone();
-    let max_source_bytes = state.max_file_bytes();
+    let st = state.clone();
+    let max_file_bytes = state.max_file_bytes();
     let resp = web::block(move || -> Result<Value, ApiError> {
-        let cfg = agent::Config { max_source_bytes, ..Default::default() };
-        let ctx = Context { llm: &*llm, validator: &*checker, stdlib: &stdlib };
+        let (s, llm) = match assistant_model(&st) {
+            Ok(v) => v,
+            Err((_, e)) => return Ok(json!({ "ok": false, "error": e })),
+        };
+        if req.prompt.chars().count() > s.max_request_chars || req.source.len() > max_file_bytes {
+            return Err(ApiError::bad("the request is too large"));
+        }
+        let prompts = match prompts_for(&st, &s) {
+            Ok(p) => p,
+            Err(e) => return Ok(json!({ "ok": false, "error": e })),
+        };
+        let checker = st.checker.clone();
+        let mut cfg = s.config(false, false);
+        cfg.max_source_bytes = cfg.max_source_bytes.min(max_file_bytes);
+        let ctx = Context { llm: &*llm, validator: &*checker, stdlib: &st.stdlib, prompts: &prompts };
         let diagnostics;
         let t = match task.as_str() {
             "generate" => {
@@ -1031,33 +1062,53 @@ pub fn prepare_workspace(dir: &std::path::Path) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use actix_web::{http::StatusCode, test as atest, App};
-    use ezt_agent::llm::Request;
+    use ezt_agent::llm::{ChatReply, ChatRequest, Stop};
+    use ezt_inference::AiError;
     use std::sync::Mutex;
 
-    /// Replays canned model replies.
-    struct Script(Mutex<Vec<Value>>);
+    /// Replays canned model replies and keeps the system prompts it was sent.
+    struct Script {
+        replies: Mutex<Vec<ChatReply>>,
+        seen: Mutex<Vec<String>>,
+    }
     impl Llm for Script {
-        fn complete(&self, _req: &Request) -> Result<Value, String> {
-            self.0.lock().unwrap().pop().ok_or_else(|| "script exhausted".to_owned())
+        fn chat(&self, req: &ChatRequest) -> Result<ChatReply, AiError> {
+            self.seen.lock().unwrap().push(req.system.to_owned());
+            self.replies.lock().unwrap().pop().ok_or_else(|| AiError::Provider("script exhausted".into()))
         }
+        fn describe(&self) -> String {
+            "test-model".into()
+        }
+    }
+
+    fn says(text: &str) -> ChatReply {
+        ChatReply { text: text.into(), calls: vec![], stop: Stop::Done, input_tokens: 3, output_tokens: 4, raw: None }
+    }
+
+    /// Sets up an AI connection named `ai` (on the example OpenAI-style mapping) that answers from `replies`.
+    fn connect_script(st: &web::Data<AppState>, replies: Vec<ChatReply>) -> Arc<Script> {
+        let reg = st.live.inference();
+        reg.import(&serde_json::from_str(include_str!("../../../examples/inference-providers/openai-chat.json")).unwrap()).unwrap();
+        let c: ezt_inference::ConnectionConfig = serde_json::from_value(json!({"name": "ai", "provider": "openai-chat", "model": "some-model"})).unwrap();
+        reg.save(&c, None, false).unwrap();
+        let script = Arc::new(Script { replies: Mutex::new(replies), seen: Mutex::new(vec![]) });
+        reg.fake_chat("ai", script.clone());
+        script
     }
 
     fn test_settings() -> Arc<Settings> {
         let s = Settings::in_memory(Arc::new(|_| None));
-        config::register(&s, "test-model");
+        config::register(&s);
         s
     }
 
-    fn state(dir: &std::path::Path, llm: Option<SharedLlm>) -> web::Data<AppState> {
+    fn state(dir: &std::path::Path) -> web::Data<AppState> {
         prepare_workspace(dir).unwrap();
         // The compiler binary is not needed by these tests (compile is exercised in the CLI tests).
         let checker = Arc::new(Checker::new(PathBuf::from("/nonexistent/compile"), PathBuf::from("/nonexistent/libs")));
         let st = web::Data::new(AppState {
             dir: dir.to_path_buf(),
             checker,
-            llm,
-            llm_note: "no key".into(),
-            model: "test-model".into(),
             stdlib: String::new(),
             allowed_hosts: vec!["studio.example".into()],
             live: live::Manager::open(dir).unwrap(),
@@ -1107,7 +1158,7 @@ mod tests {
     #[actix_web::test]
     async fn serves_the_ui_and_rejects_foreign_hosts() {
         let dir = tempfile::tempdir().unwrap();
-        let st = state(dir.path(), None);
+        let st = state(dir.path());
         let app = app!(st);
         let r = atest::call_service(&app, get("/").to_request()).await;
         assert_eq!(r.status(), StatusCode::OK);
@@ -1124,7 +1175,7 @@ mod tests {
     #[actix_web::test]
     async fn settings_change_limits_and_never_return_secrets() {
         let dir = tempfile::tempdir().unwrap();
-        let st = state(dir.path(), None);
+        let st = state(dir.path());
         st.settings.set_write_policy(true, None);
         let app = app!(st);
         let v: Value = atest::call_and_read_body_json(&app, get("/api/settings").to_request()).await;
@@ -1145,13 +1196,15 @@ mod tests {
         let r = atest::call_service(&app, put("/api/settings/nope", json!({"values": {}})).to_request()).await;
         assert_eq!(r.status(), StatusCode::NOT_FOUND);
 
-        let r = atest::call_service(&app, put("/api/settings/assistant", json!({"values": {"api_key": "sk-very-secret"}})).to_request()).await;
+        // A section with a secret (the AI assistant's keys live with its AI connections now).
+        st.settings.register(crate::settings::Section::single("demo", "Demo", vec![crate::settings::Field::secret("api_key", "Key")]));
+        let r = atest::call_service(&app, put("/api/settings/demo", json!({"values": {"api_key": "sk-very-secret"}})).to_request()).await;
         assert_eq!(r.status(), StatusCode::OK);
         let body = atest::read_body(atest::call_service(&app, get("/api/settings").to_request()).await).await;
         let text = String::from_utf8_lossy(&body);
         assert!(!text.contains("sk-very-secret"));
         let v: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(v["sections"]["assistant"]["values"]["api_key"]["set"], true);
+        assert_eq!(v["sections"]["demo"]["values"]["api_key"]["set"], true);
 
         // saved secrets: write-only, listed by id
         let r = atest::call_service(&app, put("/api/settings/saved-secrets/broker-token", json!({"value": "tok-very-secret"})).to_request()).await;
@@ -1181,7 +1234,7 @@ mod tests {
     #[actix_web::test]
     async fn settings_writes_need_loopback_or_the_token() {
         let dir = tempfile::tempdir().unwrap();
-        let st = state(dir.path(), None);
+        let st = state(dir.path());
         st.settings.set_write_policy(false, None);
         let app = app!(st);
         let change = || put("/api/settings/limits", json!({"values": {"max_running": 2}}));
@@ -1204,7 +1257,7 @@ mod tests {
     #[actix_web::test]
     async fn files_round_trip_and_reject_traversal() {
         let dir = tempfile::tempdir().unwrap();
-        let st = state(dir.path(), None);
+        let st = state(dir.path());
         let app = app!(st);
         let body: Value = atest::call_and_read_body_json(&app, get("/api/files").to_request()).await;
         let names: Vec<_> = body["files"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap().to_owned()).collect();
@@ -1233,7 +1286,7 @@ mod tests {
     #[actix_web::test]
     async fn analyze_returns_diagram_params_and_positioned_diagnostics() {
         let dir = tempfile::tempdir().unwrap();
-        let st = state(dir.path(), None);
+        let st = state(dir.path());
         let app = app!(st);
         let src = include_str!("../../../examples/threshold.sm");
         let r: Value = atest::call_and_read_body_json(&app, post("/api/analyze", json!({"source": src})).to_request()).await;
@@ -1264,7 +1317,7 @@ mod tests {
     #[actix_web::test]
     async fn backtest_with_generated_and_csv_data() {
         let dir = tempfile::tempdir().unwrap();
-        let st = state(dir.path(), None);
+        let st = state(dir.path());
         let app = app!(st);
         let src = include_str!("../../../examples/threshold.sm");
         let req = json!({
@@ -1297,7 +1350,7 @@ mod tests {
     #[actix_web::test]
     async fn backtest_reports_domain_errors_with_ok_false() {
         let dir = tempfile::tempdir().unwrap();
-        let st = state(dir.path(), None);
+        let st = state(dir.path());
         let app = app!(st);
         let gen = json!({"kind": "generate", "generator": {"bars": 10}});
         let r: Value = atest::call_and_read_body_json(&app, post("/api/backtest", json!({"source": "machine M {", "data": gen.clone()})).to_request()).await;
@@ -1321,7 +1374,7 @@ mod tests {
     #[actix_web::test]
     async fn ai_connections_are_set_in_settings_and_keys_never_come_back() {
         let dir = tempfile::tempdir().unwrap();
-        let st = state(dir.path(), None);
+        let st = state(dir.path());
         let app = app!(st);
         let schema: Value = atest::call_and_read_body_json(&app, get("/api/inference/schema").to_request()).await;
         assert_eq!((schema["section"].clone(), schema["key"].clone()), (json!("inference"), json!("provider")));
@@ -1398,7 +1451,7 @@ mod tests {
     #[actix_web::test]
     async fn tests_endpoint_runs_the_shipped_examples() {
         let dir = tempfile::tempdir().unwrap();
-        let st = state(dir.path(), None);
+        let st = state(dir.path());
         let app = app!(st);
         let req = json!({"source": include_str!("../../../examples/momentum.sm"), "tests": include_str!("../../../examples/momentum.test.json")});
         let t: Value = atest::call_and_read_body_json(&app, post("/api/test", req).to_request()).await;
@@ -1408,28 +1461,78 @@ mod tests {
     }
 
     #[actix_web::test]
-    async fn ai_is_disabled_without_a_model_and_runs_the_agent_with_one() {
+    async fn ai_is_off_without_a_connection_and_runs_the_agent_with_one() {
         let dir = tempfile::tempdir().unwrap();
-        let app = app!(state(dir.path(), None));
+        let st = state(dir.path());
+        let app = app!(st);
         let s: Value = atest::call_and_read_body_json(&app, get("/api/ai/status").to_request()).await;
         assert_eq!(s["enabled"], false);
+        assert!(s["note"].as_str().unwrap().contains("AI connections"), "{s}");
         let r: Value = atest::call_and_read_body_json(&app, post("/api/ai/explain", json!({"source": "machine M {}"})).to_request()).await;
-        assert_eq!((r["ok"].clone(), r["error"].clone()), (json!(false), json!("no key")));
+        assert_eq!(r["ok"], false);
 
-        // With a (scripted) model: explain returns text and no tools are involved.
-        let llm: SharedLlm = Arc::new(Script(Mutex::new(vec![json!({"stop_reason": "end_turn", "content": [{"type": "text", "text": "It does nothing."}], "usage": {"input_tokens": 3, "output_tokens": 4}})])));
-        let dir2 = tempfile::tempdir().unwrap(); // a second app needs its own workspace (deployments are locked per folder)
-        let app = app!(state(dir2.path(), Some(llm)));
+        // With a connection: explain returns text and no tools are involved.
+        let _script = connect_script(&st, vec![says("It does nothing.")]);
         let s: Value = atest::call_and_read_body_json(&app, get("/api/ai/status").to_request()).await;
-        assert_eq!((s["enabled"].clone(), s["model"].clone()), (json!(true), json!("test-model")));
+        assert_eq!((s["enabled"].clone(), s["model"].clone()), (json!(true), json!("test-model")), "{s}");
         let r: Value = atest::call_and_read_body_json(&app, post("/api/ai/explain", json!({"source": "machine M {}"})).to_request()).await;
-        assert_eq!(r["summary"], "It does nothing.");
+        assert_eq!(r["summary"], "It does nothing.", "{r}");
         assert_eq!(r["usage"]["output_tokens"], 4);
 
         let r = atest::call_service(&app, post("/api/ai/generate", json!({"prompt": "  "})).to_request()).await;
         assert_eq!(r.status(), StatusCode::BAD_REQUEST);
         let r = atest::call_service(&app, post("/api/ai/frobnicate", json!({})).to_request()).await;
         assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[actix_web::test]
+    async fn the_ai_switch_in_settings_turns_the_assistant_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path());
+        let app = app!(st);
+        connect_script(&st, vec![says("unused")]);
+        st.settings.set_override(config::ASSISTANT, "enabled", json!(false), "command line");
+        let s: Value = atest::call_and_read_body_json(&app, get("/api/ai/status").to_request()).await;
+        assert_eq!(s["enabled"], false);
+        assert!(s["note"].as_str().unwrap().contains("turned off"), "{s}");
+    }
+
+    #[actix_web::test]
+    async fn assistant_settings_come_from_the_settings_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path());
+        let app = app!(st);
+        let script = connect_script(&st, vec![says("first")]);
+
+        // The section is the agent's own description, plus the on/off switch.
+        let sec = config::assistant_section();
+        let keys: Vec<_> = sec["fields"].as_array().unwrap().iter().map(|f| f["key"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(keys[0], "enabled");
+        assert!(keys.contains(&"connection".to_owned()) && keys.contains(&"prompts_dir".to_owned()), "{keys:?}");
+
+        // A prompts folder outside the workspace is refused when it is used.
+        let mut m = serde_json::Map::new();
+        m.insert("prompts_dir".into(), json!("../elsewhere"));
+        st.settings.update(config::ASSISTANT, &m).unwrap();
+        let r: Value = atest::call_and_read_body_json(&app, post("/api/ai/explain", json!({"source": "machine M {}"})).to_request()).await;
+        assert_eq!(r["ok"], false, "{r}");
+        assert!(r["error"].as_str().unwrap().contains("inside the workspace"), "{r}");
+
+        // A prompts folder in the workspace replaces the built-in prompt it names; changes apply to the next request.
+        std::fs::create_dir_all(dir.path().join("my-prompts")).unwrap();
+        std::fs::write(dir.path().join("my-prompts/system.md"), "Be brief.").unwrap();
+        let mut m = serde_json::Map::new();
+        for (k, v) in [("connection", json!("ai")), ("max_tokens", json!(900)), ("prompts_dir", json!("my-prompts")), ("max_request_chars", json!(100))] {
+            m.insert(k.into(), v);
+        }
+        st.settings.update(config::ASSISTANT, &m).unwrap();
+        let r: Value = atest::call_and_read_body_json(&app, post("/api/ai/explain", json!({"source": "machine M {}"})).to_request()).await;
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(script.seen.lock().unwrap()[0], "Be brief.");
+
+        // The request-size limit comes from the settings too.
+        let r = atest::call_service(&app, post("/api/ai/generate", json!({"prompt": "x".repeat(101)})).to_request()).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
     }
 
     #[test]
@@ -1454,9 +1557,6 @@ mod tests {
         let st = web::Data::new(AppState {
             dir: dir.path().to_path_buf(),
             checker,
-            llm: None,
-            llm_note: String::new(),
-            model: "m".into(),
             stdlib: String::new(),
             allowed_hosts: vec![],
             live: live::Manager::open_with(dir.path(), Arc::new(brokers)).unwrap(),
@@ -1517,7 +1617,7 @@ mod tests {
     #[actix_web::test]
     async fn live_lifecycle_over_http() {
         let dir = tempfile::tempdir().unwrap();
-        let st = state(dir.path(), None);
+        let st = state(dir.path());
         let app = app!(st);
         let l: Value = atest::call_and_read_body_json(&app, get("/api/live").to_request()).await;
         assert_eq!(l["deployments"], json!([]));
@@ -1569,7 +1669,7 @@ mod tests {
     #[actix_web::test]
     async fn live_rejects_bad_requests_and_cross_site_writes() {
         let dir = tempfile::tempdir().unwrap();
-        let st = state(dir.path(), None);
+        let st = state(dir.path());
         let app = app!(st);
         // invalid strategy -> 400 with the message
         let mut body = deploy_body(json!({"kind": "simulated"}));
