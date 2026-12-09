@@ -173,6 +173,7 @@ impl Broker for PaperBroker {
             avg_price: 0.0,
             fees: 0.0,
             message: String::new(),
+            legs: Vec::new(),
         });
         let idx = self.orders.len() - 1;
         self.by_client.insert(req.client_id.clone(), idx);

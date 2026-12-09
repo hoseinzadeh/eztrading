@@ -5,20 +5,28 @@
 //! * [`RestBroker`] drives any HTTP brokerage from a JSON description (see `docs/brokers.md`).
 //! * [`Guarded`] wraps any broker with hard limits and a kill switch.
 //! * [`Recording`] / [`Replay`] make a broker-backed run recoverable after a restart.
+//! * [`TradierBroker`] is a native adapter for Tradier: shares, single options and spreads.
+//! * [`ConnectionSpec`] reads a `brokers/<name>.json` file of either kind.
 
+mod connection;
 pub mod fake;
 mod fills;
 mod guard;
+pub mod options;
 mod paper;
 mod record;
 mod rest;
+pub mod tradier;
 mod types;
 
+pub use connection::ConnectionSpec;
 pub use fills::{Fill, FillTracker};
 pub use guard::{Guarded, KillSwitch, Limits};
 pub use paper::PaperBroker;
 pub use record::{Call, Recording, Replay, Sink};
+pub use options::{Leg, MultiLegRequest, NetPrice};
 pub use rest::{RestBroker, Spec};
+pub use tradier::{TradierBroker, TradierSpec};
 pub use types::*;
 
 use std::collections::BTreeMap;
@@ -36,6 +44,12 @@ pub trait Broker: Send {
     fn cancel_order(&mut self, id: &str) -> Result<Order>;
     fn order(&mut self, id: &str) -> Result<Order>;
     fn open_orders(&mut self) -> Result<Vec<Order>>;
+
+    /// A multi-leg option order (a spread), filled all together or not at all.
+    /// Brokers without option support refuse it.
+    fn place_multileg(&mut self, req: &MultiLegRequest) -> Result<Order> {
+        Err(BrokerError::unsupported(format!("{} does not support multi-leg option orders (client id {})", self.name(), req.client_id)))
+    }
 
     /// A new bar closed. Simulated brokers use it to work resting orders;
     /// real brokerages ignore it.
@@ -74,6 +88,9 @@ impl Broker for Box<dyn Broker> {
     }
     fn open_orders(&mut self) -> Result<Vec<Order>> {
         (**self).open_orders()
+    }
+    fn place_multileg(&mut self, req: &MultiLegRequest) -> Result<Order> {
+        (**self).place_multileg(req)
     }
     fn on_bar(&mut self, candles: &BTreeMap<String, Candle>) {
         (**self).on_bar(candles)

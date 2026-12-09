@@ -505,7 +505,7 @@ impl Manager {
         let mut warning = None;
         if let Execution::Broker { broker, limits, confirm } = &req.execution {
             let (spec, effective) = self.brokers.check_for_trading(broker, limits, confirm.as_deref()).map_err(LiveError::Invalid)?;
-            if spec.environment == bk::Environment::Live && matches!(req.feed, FeedSpec::Replay { .. } | FeedSpec::Simulated { .. }) {
+            if spec.environment() == bk::Environment::Live && matches!(req.feed, FeedSpec::Replay { .. } | FeedSpec::Simulated { .. }) {
                 return Err(LiveError::Invalid("a connection that trades real money needs real prices: use a broker or Twelve Data feed, not a simulated one".into()));
             }
             // Reach the brokerage once, on a separate unrecorded connection, to check the credentials
@@ -637,7 +637,7 @@ impl Manager {
                 let calls: Vec<bk::Call> = entries.iter().filter_map(|e| if let Entry::Call(c) = e { Some(c.clone()) } else { None }).collect();
                 let sink = call_sink(dir)?;
                 let live = match self.brokers.spec(broker) {
-                    Ok(spec) => spec.environment == bk::Environment::Live,
+                    Ok(spec) => spec.environment() == bk::Environment::Live,
                     Err(_) => false,
                 };
                 let effective = self.brokers.spec(broker).map(|spec| Brokers::effective_limits(&spec, limits));
@@ -1622,6 +1622,28 @@ mod tests {
             fake.price("ACME", 110.0);
             wait_until("the sale", || held(&fake) == 0.0);
             wait_until("the profit to show", || dep.detail(&Cursor::default()).stats.realized_pnl > 0.0);
+            assert!(fake.cash() > 50_000.0);
+            m.shutdown();
+        }
+
+        #[test]
+        fn a_strategy_trades_through_the_native_tradier_adapter_in_whole_shares() {
+            let fake = FakeServer::start(Flavor::Tradier, "tok-abcdef", "ACC1", 50_000.0);
+            fake.price("ACME", 100.0);
+            let (dir, brokers) = workspace_with("tradier-sandbox.json", &fake.url());
+            let m = Manager::open_with(dir.path(), Arc::new(brokers)).unwrap();
+            let feed = FeedSpec::Broker { broker: "tradier-sandbox".into(), symbols: vec!["ACME".into()], tick_ms: 250 };
+            let mut r = request(THRESHOLD, feed);
+            r.execution = Execution::Broker { broker: "tradier-sandbox".into(), limits: bk::Limits::default(), confirm: None };
+            let s = m.deploy(r).unwrap();
+            assert_eq!(s.environment, Some(bk::Environment::Paper));
+            let dep = m.get(&s.id).unwrap();
+            wait_until("first bars", || bars(&dep) >= 2);
+            fake.price("ACME", 90.0);
+            wait_until("the buy to reach Tradier", || held(&fake) > 0.0);
+            assert_eq!(held(&fake), 5.0, "500 / 90 = 5.55 shares, rounded down to whole shares");
+            fake.price("ACME", 110.0);
+            wait_until("the sale", || held(&fake) == 0.0);
             assert!(fake.cash() > 50_000.0);
             m.shutdown();
         }

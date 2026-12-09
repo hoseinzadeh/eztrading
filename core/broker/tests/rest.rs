@@ -36,7 +36,7 @@ fn both() -> Vec<(FakeServer, RestBroker)> {
     let a = FakeServer::start(Flavor::Alpaca, "key-123", "", 10_000.0);
     let t = FakeServer::start(Flavor::Tradier, "tok-abcdef", "ACC1", 10_000.0);
     let ab = RestBroker::connect(&spec("alpaca-paper.json", &a.url()), &env).unwrap();
-    let tb = RestBroker::connect(&spec("tradier-sandbox.json", &t.url()), &env).unwrap();
+    let tb = RestBroker::connect(&spec("../core/broker/tests/fixtures/tradier-rest.json", &t.url()), &env).unwrap();
     for s in [&a, &t] {
         s.price("ACME", 50.0);
     }
@@ -45,7 +45,7 @@ fn both() -> Vec<(FakeServer, RestBroker)> {
 
 #[test]
 fn shipped_descriptions_parse_and_name_their_secrets() {
-    for (file, names) in [("alpaca-paper.json", vec!["ALPACA_KEY_ID", "ALPACA_SECRET_KEY"]), ("tradier-sandbox.json", vec!["TRADIER_ACCOUNT", "TRADIER_TOKEN"])] {
+    for (file, names) in [("alpaca-paper.json", vec!["ALPACA_KEY_ID", "ALPACA_SECRET_KEY"]), ("../core/broker/tests/fixtures/tradier-rest.json", vec!["TRADIER_ACCOUNT", "TRADIER_TOKEN"])] {
         let v: Value = serde_json::from_str(&std::fs::read_to_string(format!("{}/../../brokers/{file}", env!("CARGO_MANIFEST_DIR"))).unwrap()).unwrap();
         let s = Spec::parse(&v).unwrap_or_else(|e| panic!("{file}: {e}"));
         assert_eq!(s.env_names(), names);
@@ -130,7 +130,7 @@ fn a_lost_reply_is_recovered_by_client_id_when_the_brokerage_supports_lookup() {
     // without a lookup endpoint the outcome is reported as unknown, never retried blindly
     let t = FakeServer::start(Flavor::Tradier, "tok-abcdef", "ACC1", 10_000.0);
     t.price("ACME", 50.0);
-    let mut tb = RestBroker::connect(&spec("tradier-sandbox.json", &t.url()), &env).unwrap();
+    let mut tb = RestBroker::connect(&spec("../core/broker/tests/fixtures/tradier-rest.json", &t.url()), &env).unwrap();
     t.lose_next_reply();
     let e = tb.place_order(&req(Side::Buy, 2.0, Kind::Market, "c-lost")).unwrap_err();
     assert_eq!(e.kind, ErrorKind::Unavailable);

@@ -60,6 +60,7 @@ mod tests {
             avg_price: avg,
             fees,
             message: String::new(),
+            legs: Vec::new(),
         }
     }
 

@@ -10,7 +10,8 @@ for a brokerage with a conventional HTTP API.
 >
 > * Everything here was tested against **local imitations** of two brokerage APIs
 >   (`ezt-fakebroker`), never against a real brokerage. The shipped `alpaca-paper`
->   and `tradier-sandbox` descriptions were written from those services' public
+>   description and the native Tradier adapter (`tradier-sandbox`, see
+>   [tradier.md](tradier.md)) were written from those services' public
 >   documentation and are **unverified**. Use the **Test** button, then the paper
 >   or sandbox environment, before trusting any connection.
 > * Real-money connections are off by default and need four separate things (see
@@ -128,7 +129,7 @@ a connection could point the server at any URL). Example (abridged from
   `"null"`, since some APIs answer all three.
 * **Order bodies**: one template per order kind. `"{qty:number}"` (the whole
   string) becomes a JSON number. `"body_format": "form"` sends form-encoded data
-  (see [`brokers/tradier-sandbox.json`](../brokers/tradier-sandbox.json)).
+  (see [`core/broker/tests/fixtures/tradier-rest.json`](../core/broker/tests/fixtures/tradier-rest.json)).
   `"refetch": true` reads the order back after placing it, for APIs that answer
   with just an id.
 * **`states`** maps the brokerage's status words (lower-cased) to ours.
@@ -141,7 +142,8 @@ a connection could point the server at any URL). Example (abridged from
 Not supported by the description format: OAuth flows that need a browser or token
 refresh, websockets/streaming, FIX, multi-leg and options orders, fractional
 price increments or exchange-specific rules. For those, implement the `Broker`
-trait in `core/broker` (about eight methods).
+trait in `core/broker` (about eight methods) and give the connection file an
+`"adapter"` name, as Tradier does (`"adapter": "tradier"`, [tradier.md](tradier.md)).
 
 ## Safety
 
@@ -153,7 +155,8 @@ Several layers, all enforced by the server outside the strategy:
 | Kill switch | Global. While on, no deployment can **buy**; selling and cancelling still work so positions can be closed. |
 | Emergency stop | Kill switch on, every brokerage deployment paused, its working orders cancelled. Positions stay open; use **Flatten** per deployment to close them. Resuming is refused until the kill switch is turned off. |
 | Max drawdown | Closes positions and pauses (as for any deployment). |
-| Sizing | Buys are cut to the account's buying power; sells to what the strategy holds (no accidental shorting). |
+| Sizing | Buys are cut to the account's buying power; sells to what the strategy holds (no accidental shorting). The guard also refuses any sell larger than what the account holds. |
+| Options | Values are per contract (× 100); uncovered short options are refused; spreads must cover every short leg ([tradier.md](tradier.md#safety-checks-for-options)). |
 | No silent retries | Only reads are retried (once). An order is never re-sent unless the brokerage confirms it does not have it. |
 
 Limits apply per run of the server: after a restart `max_orders` counts from

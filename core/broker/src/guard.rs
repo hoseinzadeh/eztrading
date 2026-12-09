@@ -78,21 +78,57 @@ impl<B: Broker> Guarded<B> {
         Err(BrokerError::blocked(why))
     }
 
-    fn check(&mut self, req: &OrderRequest) -> Result<()> {
-        // Only orders that add exposure are stopped: closing positions must stay possible.
-        if self.kill.is_tripped() && req.side == Side::Buy {
-            return self.block("the kill switch is on (buying is stopped; selling and cancelling still work)".into());
+    /// What the account holds of `symbol` (negative when short).
+    fn held(&mut self, symbol: &str) -> Result<f64> {
+        match self.inner.positions() {
+            Ok(p) => Ok(p.iter().filter(|p| p.symbol == symbol).map(|p| p.qty).sum()),
+            Err(e) => self.block(format!("cannot read positions ({e})")),
         }
-        if let Some(allowed) = &self.limits.symbols {
-            if !allowed.iter().any(|s| s == &req.symbol) {
-                return self.block(format!("`{}` is not in the allowed symbols", req.symbol));
-            }
+    }
+
+    fn allowed_symbol(&self, symbol: &str) -> bool {
+        match &self.limits.symbols {
+            None => true,
+            Some(allowed) => allowed.iter().any(|s| s == symbol || s == &crate::options::underlying(symbol)),
         }
+    }
+
+    fn count_check(&mut self) -> Result<()> {
         if let Some(max) = self.limits.max_orders {
             if self.placed >= max {
                 return self.block(format!("order limit of {max} reached"));
             }
         }
+        Ok(())
+    }
+
+    fn value_check(&mut self, value: f64, what: &str) -> Result<()> {
+        if let Some(max) = self.limits.max_order_value {
+            if value > max {
+                return self.block(format!("{what} {value:.2} is above the limit {max:.2}"));
+            }
+        }
+        Ok(())
+    }
+
+    fn check(&mut self, req: &OrderRequest) -> Result<()> {
+        // Only orders that add exposure are stopped: closing positions must stay possible.
+        if self.kill.is_tripped() && req.side == Side::Buy {
+            return self.block("the kill switch is on (buying is stopped; selling and cancelling still work)".into());
+        }
+        if !self.allowed_symbol(&req.symbol) {
+            return self.block(format!("`{}` is not in the allowed symbols", req.symbol));
+        }
+        self.count_check()?;
+        // A sell may only close what the account holds: never open a short position
+        // (for an option that would be an uncovered, unlimited-risk short).
+        if req.side == Side::Sell {
+            let held = self.held(&req.symbol)?;
+            if req.qty > held + 1e-9 {
+                return self.block(format!("selling {} `{}` would open a short position (the account holds {held})", req.qty, req.symbol));
+            }
+        }
+        let mult = crate::options::multiplier(&req.symbol);
         let price = match req.kind {
             Kind::Limit { limit } => limit,
             Kind::Stop { stop } => stop,
@@ -101,19 +137,77 @@ impl<B: Broker> Guarded<B> {
                 Err(e) => return self.block(format!("cannot price the order ({e})")),
             },
         };
-        let value = req.qty * price;
-        if let Some(max) = self.limits.max_order_value {
-            if value > max {
-                return self.block(format!("order value {value:.2} is above the limit {max:.2}"));
-            }
-        }
+        let value = req.qty * price * mult;
+        self.value_check(value, "order value")?;
         if let (Some(max), Side::Buy) = (self.limits.max_position_value, req.side) {
-            let held = match self.inner.positions() {
-                Ok(p) => p.iter().find(|p| p.symbol == req.symbol).map_or(0.0, |p| p.qty * price),
-                Err(e) => return self.block(format!("cannot read positions ({e})")),
-            };
+            let held = self.held(&req.symbol)?.max(0.0) * price * mult;
             if held + value > max {
                 return self.block(format!("position would be {:.2}, above the limit {max:.2}", held + value));
+            }
+        }
+        Ok(())
+    }
+
+    /// Spreads: the same limits, plus a shape check so no spread leaves an uncovered short option.
+    fn check_multileg(&mut self, req: &MultiLegRequest) -> Result<()> {
+        use crate::options::{OptionSymbol, CONTRACT_SIZE};
+        if let Err(e) = req.validate() {
+            return self.block(e.message);
+        }
+        if !self.allowed_symbol(&req.underlying) {
+            return self.block(format!("`{}` is not in the allowed symbols", req.underlying));
+        }
+        self.count_check()?;
+        let positions = match self.inner.positions() {
+            Ok(p) => p,
+            Err(e) => return self.block(format!("cannot read positions ({e})")),
+        };
+        let held = |sym: &str| positions.iter().filter(|p| p.symbol == sym).map(|p| p.qty).sum::<f64>();
+        // A leg closes when it reduces a position the account already has.
+        let closes = |l: &Leg| match l.side {
+            Side::Sell => held(&l.symbol) >= l.qty - 1e-9,
+            Side::Buy => -held(&l.symbol) >= l.qty - 1e-9,
+        };
+        let all_close = req.legs.iter().all(|l| closes(l));
+        if self.kill.is_tripped() && !all_close {
+            return self.block("the kill switch is on (only spreads that close existing positions are allowed)".into());
+        }
+        // Every opening short contract must be covered by a long contract of the same right in this order.
+        let mut gross = 0.0;
+        let mut risk = 0.0;
+        for right in [crate::options::Right::Call, crate::options::Right::Put] {
+            let of = |side: Side| -> Vec<(f64, f64)> {
+                req.legs
+                    .iter()
+                    .filter(|l| l.side == side && !closes(l))
+                    .filter_map(|l| OptionSymbol::parse(&l.symbol).filter(|o| o.right == right).map(|o| (o.strike, l.qty)))
+                    .collect()
+            };
+            let (shorts, longs) = (of(Side::Sell), of(Side::Buy));
+            let short_qty: f64 = shorts.iter().map(|x| x.1).sum();
+            let long_qty: f64 = longs.iter().map(|x| x.1).sum();
+            if short_qty > long_qty + 1e-9 {
+                return self.block(format!(
+                    "the spread sells {short_qty} {right:?} contract(s) but buys only {long_qty}: an uncovered short option has unlimited risk"
+                ));
+            }
+            // Worst case of a covered short: the widest strike distance, per short contract.
+            let width = shorts.iter().flat_map(|s| longs.iter().map(move |l| (s.0 - l.0).abs())).fold(0.0, f64::max);
+            risk += short_qty * width * CONTRACT_SIZE;
+        }
+        for leg in &req.legs {
+            let mark = match self.inner.quote(&leg.symbol) {
+                Ok(q) => q.ask.max(q.last),
+                Err(e) => return self.block(format!("cannot price `{}` ({e})", leg.symbol)),
+            };
+            gross += leg.qty * mark * CONTRACT_SIZE;
+        }
+        // The larger of the premium changing hands and the spread's worst-case loss.
+        let value = gross.max(risk);
+        self.value_check(value, "spread value (premium or worst-case loss, whichever is larger)")?;
+        if let Some(max) = self.limits.max_position_value {
+            if !all_close && value > max {
+                return self.block(format!("spread value {value:.2} is above the position limit {max:.2}"));
             }
         }
         Ok(())
@@ -149,6 +243,11 @@ impl<B: Broker> Broker for Guarded<B> {
     }
     fn open_orders(&mut self) -> Result<Vec<Order>> {
         self.inner.open_orders()
+    }
+    fn place_multileg(&mut self, req: &MultiLegRequest) -> Result<Order> {
+        self.check_multileg(req)?;
+        self.placed += 1;
+        self.inner.place_multileg(req)
     }
     fn on_bar(&mut self, c: &BTreeMap<String, Candle>) {
         self.inner.on_bar(c)
@@ -203,6 +302,35 @@ mod tests {
         assert_eq!(g.cancel_order(&o.id).unwrap().state, OrderState::Canceled);
         kill.reset();
         assert!(g.place_order(&req(Side::Buy, "A", 1.0, "3")).is_ok());
+    }
+
+    #[test]
+    fn sells_can_close_but_never_open_a_short_position() {
+        let mut g = Guarded::new(paper(), Limits::default(), KillSwitch::default()).unwrap();
+        let e = g.place_order(&req(Side::Sell, "A", 1.0, "1")).unwrap_err();
+        assert!(e.message.contains("short"), "{e}");
+        g.place_order(&req(Side::Buy, "A", 3.0, "2")).unwrap();
+        assert!(g.place_order(&req(Side::Sell, "A", 4.0, "3")).is_err());
+        assert!(g.place_order(&req(Side::Sell, "A", 3.0, "4")).is_ok());
+    }
+
+    #[test]
+    fn spreads_need_a_broker_that_supports_them() {
+        let mut g = Guarded::new(paper(), Limits::default(), KillSwitch::default()).unwrap();
+        let r = MultiLegRequest {
+            underlying: "SPY".into(),
+            legs: vec![
+                Leg { symbol: "SPY250117P00450000".into(), side: Side::Buy, qty: 1.0 },
+                Leg { symbol: "SPY250117P00460000".into(), side: Side::Sell, qty: 1.0 },
+            ],
+            price: NetPrice::Even,
+            tif: Tif::Day,
+            client_id: "s".into(),
+        };
+        // the paper broker has no option prices, so the guard cannot value it and stops it
+        assert_eq!(g.place_multileg(&r).unwrap_err().kind, ErrorKind::Blocked);
+        let mut plain = paper();
+        assert_eq!(plain.place_multileg(&r).unwrap_err().kind, ErrorKind::Unsupported);
     }
 
     #[test]

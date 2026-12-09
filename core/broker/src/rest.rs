@@ -193,7 +193,7 @@ impl Spec {
     }
 }
 
-fn collect_env(v: &Value, out: &mut Vec<String>) {
+pub(crate) fn collect_env(v: &Value, out: &mut Vec<String>) {
     match v {
         Value::String(s) => {
             let mut rest = s.as_str();
@@ -210,7 +210,7 @@ fn collect_env(v: &Value, out: &mut Vec<String>) {
     }
 }
 
-fn resolve_env(v: &Value, env: &dyn Fn(&str) -> Option<String>, secrets: &mut Vec<String>) -> std::result::Result<Value, String> {
+pub(crate) fn resolve_env(v: &Value, env: &dyn Fn(&str) -> Option<String>, secrets: &mut Vec<String>) -> std::result::Result<Value, String> {
     Ok(match v {
         Value::String(s) => {
             let mut out = String::new();
@@ -524,6 +524,7 @@ impl RestBroker {
             avg_price: n(&m.avg_price).unwrap_or(0.0),
             fees: n(&m.fees).unwrap_or(0.0),
             message,
+            legs: Vec::new(),
         })
     }
 }

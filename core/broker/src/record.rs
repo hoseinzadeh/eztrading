@@ -73,6 +73,9 @@ impl<B: Broker> Broker for Recording<B> {
     fn open_orders(&mut self) -> Result<Vec<Order>> {
         recorded!(self, "open_orders", "", self.inner.open_orders())
     }
+    fn place_multileg(&mut self, req: &MultiLegRequest) -> Result<Order> {
+        recorded!(self, "place_multileg", &req.client_id, self.inner.place_multileg(req))
+    }
     fn on_bar(&mut self, c: &BTreeMap<String, Candle>) {
         self.inner.on_bar(c)
     }
@@ -150,6 +153,9 @@ impl<B: Broker> Broker for Replay<B> {
     }
     fn open_orders(&mut self) -> Result<Vec<Order>> {
         replayed!(self, "open_orders", "", self.inner.open_orders())
+    }
+    fn place_multileg(&mut self, req: &MultiLegRequest) -> Result<Order> {
+        replayed!(self, "place_multileg", &req.client_id, self.inner.place_multileg(req))
     }
     fn on_bar(&mut self, c: &BTreeMap<String, Candle>) {
         self.inner.on_bar(c)
