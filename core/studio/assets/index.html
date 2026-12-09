@@ -136,29 +136,25 @@
       <ul id="test-results" class="test-results"></ul>
     </div>
 
-    <div id="tab-ai" class="panel">
+    <div id="tab-ai" class="panel chat-panel">
       <p id="ai-status" class="muted"></p>
-      <label class="block">Describe a strategy
-        <textarea id="ai-prompt" rows="4" placeholder="Buy AAPL after two consecutive down days; sell at +10% or if it falls 5% below my entry."></textarea>
-      </label>
-      <div class="row">
-        <button id="ai-generate" class="btn primary">Generate</button>
-        <button id="ai-fix" class="btn">Fix problems in the editor</button>
-        <button id="ai-explain" class="btn">Explain the editor</button>
-        <button id="ai-stop" class="btn" hidden>Stop</button>
-        <span id="ai-busy" class="muted"></span>
+      <div id="chat-log" class="chat-log" aria-live="polite"></div>
+      <div class="chat-chips" id="chat-chips">
+        <button class="chip" data-say="Explain what this strategy does and what could go wrong.">Explain it</button>
+        <button class="chip" data-say="Check the strategy for problems and fix them.">Fix problems</button>
+        <button class="chip" data-say="Write tests that cover this strategy's main behaviours, run them, and tell me the results.">Write &amp; run tests</button>
+        <button class="chip" data-say="Run a backtest on a few different price patterns and tell me how it behaves.">Backtest it</button>
       </div>
-      <div id="ai-error" class="error-box" hidden></div>
-      <div id="ai-result" hidden>
-        <h3>Result</h3>
-        <div id="ai-summary" class="md"></div>
-        <div class="row" id="ai-apply-row">
-          <button id="ai-apply" class="btn primary">Replace editor content</button>
-          <button id="ai-newfile" class="btn">Save as new file</button>
+      <div class="chat-input">
+        <textarea id="chat-input" rows="2" placeholder="Ask for a strategy, or tell me what to change, add or remove. Enter sends, Shift+Enter adds a line."></textarea>
+        <div class="chat-actions">
+          <button id="chat-send" class="btn primary">Send</button>
+          <button id="chat-stop" class="btn" hidden>Stop</button>
+          <button id="chat-new" class="btn" title="Forget this conversation">New chat</button>
+          <span id="chat-busy" class="muted"></span>
         </div>
-        <p id="ai-usage" class="muted"></p>
       </div>
-      <p class="disclaimer">The agent only returns strategies the real compiler accepted, but the compiler does not check everything. Read the result, run the tests, and paper-trade before using real money.</p>
+      <p class="disclaimer">The assistant only puts strategies in the editor that the real compiler accepted, but the compiler does not check everything. Read what it changed, run the tests, and paper-trade before using real money. Edits can be undone with the Undo button on each change.</p>
     </div>
   </section>
 </main>

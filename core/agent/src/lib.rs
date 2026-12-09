@@ -3,6 +3,7 @@
 //! It works with any AI provider through the connections of `ezt_inference`.
 
 pub mod agent;
+pub mod chat;
 pub mod compiler;
 pub mod llm;
 pub mod prompts;

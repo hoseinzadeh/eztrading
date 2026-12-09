@@ -15,6 +15,7 @@ pub const FILES: &[&str] = &[
     "generate.md",
     "fix.md",
     "explain.md",
+    "chat.md",
     "cpp_allowed.md",
     "cpp_forbidden.md",
     "tools.json",
@@ -38,6 +39,8 @@ pub struct Prompts {
     pub fix: String,
     /// Placeholders: `source`.
     pub explain: String,
+    /// Added to the system prompt in the chat panel.
+    pub chat: String,
     pub cpp_allowed: String,
     pub cpp_forbidden: String,
     pub tools: Vec<ToolSpec>,
@@ -52,6 +55,7 @@ impl Prompts {
             generate: include_str!("../prompts/generate.md").into(),
             fix: include_str!("../prompts/fix.md").into(),
             explain: include_str!("../prompts/explain.md").into(),
+            chat: include_str!("../prompts/chat.md").into(),
             cpp_allowed: include_str!("../prompts/cpp_allowed.md").into(),
             cpp_forbidden: include_str!("../prompts/cpp_forbidden.md").into(),
             tools: parse_tools(include_str!("../prompts/tools.json")).expect("the built-in tools.json is valid"),
@@ -82,6 +86,7 @@ impl Prompts {
                 "generate.md" => &mut p.generate,
                 "fix.md" => &mut p.fix,
                 "explain.md" => &mut p.explain,
+                "chat.md" => &mut p.chat,
                 "cpp_allowed.md" => &mut p.cpp_allowed,
                 "cpp_forbidden.md" => &mut p.cpp_forbidden,
                 "language_reference.md" => &mut p.language_reference,

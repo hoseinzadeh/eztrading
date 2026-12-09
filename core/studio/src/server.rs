@@ -202,6 +202,7 @@ pub fn configure(cfg: &mut web::ServiceConfig, state: web::Data<AppState>) {
                 .route("/api/settings/{section}/connections/{name}", web::delete().to(settings_remove))
                 .route("/api/settings/{section}/connections/{name}/test", web::post().to(settings_test_saved))
                 .route("/api/ai/status", web::get().to(ai_status))
+                .route("/api/ai/chat/stream", web::post().to(ai_chat_stream))
                 .route("/api/ai/{task}/stream", web::post().to(ai_task_stream))
                 .route("/api/ai/{task}", web::post().to(ai_task)),
         );
@@ -449,6 +450,36 @@ fn fail(message: impl Into<String>) -> Value {
     json!({ "ok": false, "error": { "message": message.into() } })
 }
 
+/// Runs a backtest request (blocking). Errors the caller should see come back as `{"ok": false, ...}`.
+fn backtest_value(st: &AppState, req: BacktestReq) -> Value {
+    let kill = st.live.brokers().kill_switch();
+    let ai = sim::for_backtest(req.ai.mode, req.ai.max_calls, st.live.inference(), &st.dir, Arc::new(move || kill.is_tripped()));
+    let strategy = match model::parse(&req.source) {
+        Ok(s) => s,
+        Err(d) => return json!({ "ok": false, "error": { "line": d.line, "message": d.message } }),
+    };
+    let (symbol, bars) = match &req.data {
+        DataSpec::Generate { symbol, generator } => match market::generate(generator, req.bar_seconds) {
+            Ok(b) => (symbol.clone(), b),
+            Err(e) => return fail(e),
+        },
+        DataSpec::Csv { symbol, csv } => match market::parse_csv(csv, req.bar_seconds) {
+            Ok(b) => (symbol.clone(), b),
+            Err(e) => return fail(e),
+        },
+    };
+    let prices: Vec<f64> = bars.iter().map(|b| b.close).collect();
+    let market = Market::single(&symbol, bars, req.bar_seconds);
+    let cfg = Config { machine: req.machine.clone(), params: req.params.clone(), initial_cash: req.initial_cash, fee_bps: req.fee_bps, options: req.options.clone(), ..Default::default() };
+    match sim::backtest_with_ai(&strategy, &market, &cfg, ai) {
+        Err(e) => json!({ "ok": false, "error": { "line": e.line, "bar": e.bar, "message": e.message } }),
+        Ok(b) => {
+            let golden = testing::golden("captured from backtest", &symbol, prices, req.params.clone(), req.machine.clone(), &b);
+            json!({ "ok": true, "backtest": b, "golden": golden })
+        }
+    }
+}
+
 async fn run_backtest(state: web::Data<AppState>, body: web::Json<BacktestReq>) -> ApiResult {
     let req = body.into_inner();
     if req.source.len() > state.max_file_bytes() {
@@ -457,36 +488,8 @@ async fn run_backtest(state: web::Data<AppState>, body: web::Json<BacktestReq>) 
     if req.ai.max_calls > sim::MAX_BACKTEST_CALLS {
         return Err(ApiError::bad(format!("ai.max_calls can be at most {}", sim::MAX_BACKTEST_CALLS)));
     }
-    let kill = state.live.brokers().kill_switch();
-    let ai = sim::for_backtest(req.ai.mode, req.ai.max_calls, state.live.inference(), &state.dir, Arc::new(move || kill.is_tripped()));
-    let resp = web::block(move || -> Value {
-        let strategy = match model::parse(&req.source) {
-            Ok(s) => s,
-            Err(d) => return json!({ "ok": false, "error": { "line": d.line, "message": d.message } }),
-        };
-        let (symbol, bars) = match &req.data {
-            DataSpec::Generate { symbol, generator } => match market::generate(generator, req.bar_seconds) {
-                Ok(b) => (symbol.clone(), b),
-                Err(e) => return fail(e),
-            },
-            DataSpec::Csv { symbol, csv } => match market::parse_csv(csv, req.bar_seconds) {
-                Ok(b) => (symbol.clone(), b),
-                Err(e) => return fail(e),
-            },
-        };
-        let prices: Vec<f64> = bars.iter().map(|b| b.close).collect();
-        let market = Market::single(&symbol, bars, req.bar_seconds);
-        let cfg = Config { machine: req.machine.clone(), params: req.params.clone(), initial_cash: req.initial_cash, fee_bps: req.fee_bps, options: req.options.clone(), ..Default::default() };
-        match sim::backtest_with_ai(&strategy, &market, &cfg, ai) {
-            Err(e) => json!({ "ok": false, "error": { "line": e.line, "bar": e.bar, "message": e.message } }),
-            Ok(b) => {
-                let golden = testing::golden("captured from backtest", &symbol, prices, req.params.clone(), req.machine.clone(), &b);
-                json!({ "ok": true, "backtest": b, "golden": golden })
-            }
-        }
-    })
-    .await
-    .map_err(|e| ApiError::internal(e.to_string()))?;
+    let st = state.clone();
+    let resp = web::block(move || backtest_value(&st, req)).await.map_err(|e| ApiError::internal(e.to_string()))?;
     Ok(HttpResponse::Ok().json(resp))
 }
 
@@ -629,6 +632,207 @@ async fn ai_task_stream(state: web::Data<AppState>, task: web::Path<String>, bod
         let result = web::block(move || {
             let send = |t: &str| sender.send(Ok(sse("delta", &json!({ "text": t })))).is_ok();
             run_ai(&st, &task, &req, max_file_bytes, Some(&send))
+        })
+        .await;
+        let last = match result {
+            Ok(Ok(v)) => sse("done", &v),
+            Ok(Err(e)) => sse("error", &json!({ "error": e.to_string() })),
+            Err(e) => sse("error", &json!({ "error": e.to_string() })),
+        };
+        let _ = tx.send(Ok(last));
+    });
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|b| (b, rx)) });
+    HttpResponse::Ok()
+        .content_type("text/event-stream")
+        .insert_header((header::CACHE_CONTROL, "no-cache"))
+        .insert_header(("X-Accel-Buffering", "no"))
+        .streaming(stream)
+}
+
+/// What the chat's tools do in Studio: the same tests and simulator as the Test and Backtest buttons.
+struct StudioHost<'a>(&'a AppState);
+
+impl ezt_agent::chat::Host for StudioHost<'_> {
+    fn run_tests(&self, source: &str, tests: &Value) -> Result<String, String> {
+        let strategy = model::parse(source).map_err(|d| format!("the strategy has a syntax error on line {}: {}", d.line, d.message))?;
+        let text = match tests {
+            Value::String(t) => t.clone(),
+            other => other.to_string(),
+        };
+        let max_tests = self.0.settings.usize(config::LIMITS, "max_tests").max(1);
+        let file = testing::parse_tests_limited(&text, max_tests)?;
+        let results = testing::run_tests(&strategy, &file);
+        let passed = results.iter().filter(|r| r.passed).count();
+        let mut out = format!("{passed} passed, {} failed", results.len() - passed);
+        for r in &results {
+            out.push_str(&format!("\n{} {} ({} trades)", if r.passed { "PASS" } else { "FAIL" }, r.name, r.trades));
+            if let Some(e) = &r.error {
+                out.push_str(&format!("\n  could not run: {e}"));
+            }
+            for f in &r.failures {
+                out.push_str(&format!("\n  - {f}"));
+            }
+        }
+        Ok(out)
+    }
+
+    fn backtest(&self, source: &str, input: &Value) -> Result<String, String> {
+        let symbol = input["symbol"].as_str().filter(|s| !s.is_empty()).unwrap_or("TEST").to_owned();
+        let data = match input["csv"].as_str() {
+            Some(csv) => json!({ "kind": "csv", "symbol": symbol, "csv": csv }),
+            None => {
+                let mut g = input.get("generator").filter(|g| g.is_object()).cloned().unwrap_or_else(|| json!({}));
+                if g.get("kind").is_none() {
+                    g["kind"] = json!("random_walk");
+                }
+                if g.get("bars").is_none() {
+                    g["bars"] = json!(250);
+                }
+                json!({ "kind": "generate", "symbol": symbol, "generator": g })
+            }
+        };
+        let req: BacktestReq = serde_json::from_value(json!({ "source": source, "params": input.get("params").cloned().unwrap_or_else(|| json!({})), "data": data }))
+            .map_err(|e| format!("invalid backtest request: {e}"))?;
+        let r = backtest_value(self.0, req);
+        if r["ok"] != true {
+            let e = &r["error"];
+            return Err(match e["message"].as_str() {
+                Some(m) => match e["line"].as_u64() {
+                    Some(l) => format!("{m} (line {l})"),
+                    None => m.to_owned(),
+                },
+                None => e.as_str().unwrap_or("the backtest failed").to_owned(),
+            });
+        }
+        let b = &r["backtest"];
+        let st = &b["stats"];
+        let trades = b["trades"].as_array().cloned().unwrap_or_default();
+        let mut out = format!(
+            "{} bars of {}: {} fills, return {:.2}% (buy and hold {:.2}%), max drawdown {:.2}%",
+            st["bars"], b["symbol"].as_str().unwrap_or(""), st["fills"], st["total_return_pct"].as_f64().unwrap_or(0.0),
+            st["buy_hold_return_pct"].as_f64().unwrap_or(0.0), st["max_drawdown_pct"].as_f64().unwrap_or(0.0),
+        );
+        out.push_str(&format!("\nstats: {st}\nfinal states: {}", b["final_states"]));
+        for t in trades.iter().take(15) {
+            out.push_str(&format!("\nbar {} {} {} @ {}", t["bar"], t["side"].as_str().unwrap_or(""), t["shares"], t["price"]));
+        }
+        if trades.len() > 15 {
+            out.push_str(&format!("\n… and {} more fills", trades.len() - 15));
+        }
+        for w in b["warnings"].as_array().into_iter().flatten().take(5) {
+            out.push_str(&format!("\nwarning: {}", w.as_str().unwrap_or("")));
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Deserialize)]
+struct ChatTurnIn {
+    role: String,
+    content: String,
+}
+
+#[derive(Deserialize)]
+struct ChatReq {
+    messages: Vec<ChatTurnIn>,
+    #[serde(default)]
+    source: String,
+}
+
+const MAX_CHAT_MESSAGES: usize = 60;
+const MAX_CHAT_CHARS: usize = 400_000;
+
+/// The conversation as the model should see it: it starts with the user and alternates.
+fn chat_history(req: &ChatReq, max_user_chars: usize) -> Result<Vec<ezt_inference::ChatMessage>, ApiError> {
+    use ezt_inference::ChatMessage;
+    if req.messages.is_empty() || req.messages.len() > MAX_CHAT_MESSAGES {
+        return Err(ApiError::bad(format!("send between 1 and {MAX_CHAT_MESSAGES} messages")));
+    }
+    if req.messages.iter().map(|m| m.content.chars().count()).sum::<usize>() > MAX_CHAT_CHARS {
+        return Err(ApiError::bad("the conversation is too long; start a new chat"));
+    }
+    let mut out: Vec<(bool, String)> = vec![];
+    for m in &req.messages {
+        let user = match m.role.as_str() {
+            "user" => true,
+            "assistant" => false,
+            other => return Err(ApiError::bad(format!("unknown role `{other}`"))),
+        };
+        if user && m.content.chars().count() > max_user_chars {
+            return Err(ApiError::bad("the message is too long"));
+        }
+        if m.content.trim().is_empty() {
+            continue;
+        }
+        match out.last_mut() {
+            Some((u, text)) if *u == user => {
+                text.push_str("\n\n");
+                text.push_str(&m.content);
+            }
+            None if !user => {}
+            _ => out.push((user, m.content.clone())),
+        }
+    }
+    if !matches!(out.last(), Some((true, _))) {
+        return Err(ApiError::bad("the conversation must end with a message from the user"));
+    }
+    Ok(out.into_iter().map(|(user, text)| if user { ChatMessage::User(text) } else { ChatMessage::Assistant { text, calls: vec![], raw: None } }).collect())
+}
+
+/// One chat exchange. `on_text` gets the model's words as they arrive, `on_tool` each tool it used.
+fn run_chat(
+    st: &AppState,
+    req: &ChatReq,
+    max_file_bytes: usize,
+    on_text: Option<&dyn Fn(&str) -> bool>,
+    on_tool: &dyn Fn(&ezt_agent::chat::ToolEvent) -> bool,
+) -> Result<Value, ApiError> {
+    let (s, llm) = match assistant_model(st) {
+        Ok(v) => v,
+        Err((_, e)) => return Ok(json!({ "ok": false, "error": e })),
+    };
+    if req.source.len() > max_file_bytes {
+        return Err(ApiError::bad("the strategy in the editor is too large"));
+    }
+    let history = chat_history(req, s.max_request_chars)?;
+    let prompts = match prompts_for(st, &s) {
+        Ok(p) => p,
+        Err(e) => return Ok(json!({ "ok": false, "error": e })),
+    };
+    let checker = st.checker.clone();
+    let mut cfg = s.config(false, false);
+    cfg.max_source_bytes = cfg.max_source_bytes.min(max_file_bytes);
+    let ctx = Context { llm: &*llm, validator: &*checker, stdlib: &st.stdlib, prompts: &prompts, on_text };
+    Ok(match ezt_agent::chat::chat(&ctx, &StudioHost(st), history, &req.source, &cfg, on_tool) {
+        Ok(o) => json!({
+            "ok": true,
+            "reply": o.reply,
+            "source": o.source,
+            "usage": { "turns": o.turns, "tool_calls": o.tool_calls, "input_tokens": o.input_tokens, "output_tokens": o.output_tokens },
+        }),
+        Err(e) => json!({ "ok": false, "error": e }),
+    })
+}
+
+/// Chat as a stream of events: `delta` ({"text"}), `tool` ({"name","ok","summary","detail","source"?}),
+/// then `done` ({"ok","reply","source","usage"} or {"ok":false,"error"}). Closing the connection stops it.
+async fn ai_chat_stream(state: web::Data<AppState>, body: web::Json<ChatReq>) -> HttpResponse {
+    let req = body.into_inner();
+    let st = state.clone();
+    let max_file_bytes = state.max_file_bytes();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<web::Bytes, std::convert::Infallible>>();
+    actix_web::rt::spawn(async move {
+        let (t1, t2) = (tx.clone(), tx.clone());
+        let result = web::block(move || {
+            let text = |t: &str| t1.send(Ok(sse("delta", &json!({ "text": t })))).is_ok();
+            let tool = |e: &ezt_agent::chat::ToolEvent| {
+                let mut v = json!({ "name": e.name, "ok": e.ok, "summary": e.summary, "detail": e.detail });
+                if let Some(src) = e.source {
+                    v["source"] = json!(src);
+                }
+                t2.send(Ok(sse("tool", &v))).is_ok()
+            };
+            run_chat(&st, &req, max_file_bytes, Some(&text), &tool)
         })
         .await;
         let last = match result {
@@ -1775,6 +1979,68 @@ mod tests {
         let resp = atest::call_service(&app, post("/api/ai/generate/stream", json!({"prompt": "  "})).to_request()).await;
         let body = String::from_utf8(atest::read_body(resp).await.to_vec()).unwrap();
         assert!(body.starts_with("event: error\n") && body.contains("describe the strategy"), "{body}");
+    }
+
+    fn uses(id: &str, name: &str, input: Value) -> ChatReply {
+        ChatReply { text: "Let me run that.".into(), calls: vec![ezt_inference::ToolCall { id: id.into(), name: name.into(), input }], stop: Stop::ToolUse, input_tokens: 3, output_tokens: 4, raw: None }
+    }
+
+    fn events_of(body: &str) -> Vec<(String, Value)> {
+        body.split("\n\n")
+            .filter(|e| !e.trim().is_empty())
+            .map(|e| {
+                let (ev, data) = e.split_once("\ndata: ").unwrap();
+                (ev.strip_prefix("event: ").unwrap().to_owned(), serde_json::from_str(data).unwrap())
+            })
+            .collect()
+    }
+
+    #[actix_web::test]
+    async fn the_chat_runs_tests_and_backtests_and_streams_what_it_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path());
+        let app = app!(st);
+        let src = include_str!("../../../examples/threshold.sm");
+        let tests: Value = serde_json::from_str(include_str!("../../../examples/threshold.test.json")).unwrap();
+        // Replies are taken from the end: test run, backtest, then the answer.
+        let script = connect_script(&st, vec![
+            says("All three tests pass and the backtest trades."),
+            uses("2", "backtest", json!({"params": {"floor": 95, "ceiling": 105}, "generator": {"kind": "sine", "bars": 120, "period": 40, "amplitude": 0.2, "vol": 0.0, "start": 100}})),
+            uses("1", "run_tests", json!({"tests": tests})),
+        ]);
+        let body = json!({"source": src, "messages": [
+            {"role": "assistant", "content": "ignored: a conversation starts with the user"},
+            {"role": "user", "content": "hello"}, {"role": "assistant", "content": "Hi!"},
+            {"role": "user", "content": "run the tests and a backtest"}, {"role": "user", "content": "please"}]});
+        let resp = atest::call_service(&app, post("/api/ai/chat/stream", body).to_request()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let text = String::from_utf8(atest::read_body(resp).await.to_vec()).unwrap();
+        let ev = events_of(&text);
+        let tools: Vec<&Value> = ev.iter().filter(|(k, _)| k == "tool").map(|(_, v)| v).collect();
+        assert_eq!(tools.len(), 2, "{text}");
+        assert_eq!((tools[0]["name"].clone(), tools[0]["ok"].clone()), (json!("run_tests"), json!(true)));
+        assert!(tools[0]["summary"].as_str().unwrap().starts_with("3 passed, 0 failed"), "{}", tools[0]);
+        assert_eq!((tools[1]["name"].clone(), tools[1]["ok"].clone()), (json!("backtest"), json!(true)));
+        assert!(tools[1]["summary"].as_str().unwrap().contains("120 bars"), "{}", tools[1]);
+        let (kind, done) = ev.last().unwrap();
+        assert_eq!((kind.as_str(), done["ok"].clone(), done["source"].clone()), ("done", json!(true), Value::Null), "{done}");
+        assert!(done["reply"].as_str().unwrap().ends_with("the backtest trades."));
+        // Three requests were made (one per step), each with the chat's instructions.
+        let seen = script.seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        assert!(seen.iter().all(|sys| sys.contains("Studio's chat panel")));
+    }
+
+    #[actix_web::test]
+    async fn the_chat_refuses_bad_conversations() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path());
+        let app = app!(st);
+        connect_script(&st, vec![says("unused")]);
+        for bad in [json!({"messages": []}), json!({"messages": [{"role": "assistant", "content": "x"}]}), json!({"messages": [{"role": "system", "content": "x"}]})] {
+            let text = String::from_utf8(atest::read_body(atest::call_service(&app, post("/api/ai/chat/stream", bad).to_request()).await).await.to_vec()).unwrap();
+            assert!(text.starts_with("event: error\n"), "{text}");
+        }
     }
 
     #[actix_web::test]

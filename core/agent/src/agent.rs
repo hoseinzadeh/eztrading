@@ -55,7 +55,7 @@ fn tools<'p>(task: &Task, prompts: &'p Prompts) -> &'p [ToolSpec] {
     }
 }
 
-fn system_prompt(prompts: &Prompts, stdlib: &str) -> String {
+pub(crate) fn system_prompt(prompts: &Prompts, stdlib: &str) -> String {
     Prompts::render(
         &prompts.system,
         &[("language_reference", &prompts.language_reference), ("stdlib", stdlib), ("example", &prompts.example)],
@@ -180,7 +180,7 @@ fn run_tool(ctx: &Context, cfg: &Config, name: &str, input: &Value, outcome: &mu
 }
 
 /// Rules enforced by the harness regardless of what the model decides.
-fn policy(source: &str, cfg: &Config) -> Option<String> {
+pub(crate) fn policy(source: &str, cfg: &Config) -> Option<String> {
     if source.len() > cfg.max_source_bytes {
         return Some(format!("the strategy is larger than {} bytes", cfg.max_source_bytes));
     }

@@ -25,7 +25,8 @@ const state = {
   lastMermaid: '',
   charts: {},
   holders: {},
-  ai: { enabled: false, source: null },
+  ai: { enabled: false },
+  chat: { messages: [], busy: false },
 };
 
 let editor = null;
@@ -829,7 +830,7 @@ async function loadAiStatus() {
     const s = await api('GET', '/api/ai/status');
     state.ai.enabled = s.enabled;
     $('ai-status').textContent = s.enabled ? `Using ${s.connection ? 'AI connection ' + s.connection : 'the default AI connection'} (${s.model}). Requests may cost money. Change it in Settings, AI assistant.` : (s.note || 'AI is not available.');
-    for (const id of ['ai-generate', 'ai-fix', 'ai-explain']) $(id).disabled = !s.enabled;
+    updateChatEnabled();
   } catch (e) {
     $('ai-status').textContent = e.message;
   }
@@ -847,9 +848,9 @@ function renderMarkdown(node, text) {
   }
 }
 
-/** Runs an assistant task as a stream of server-sent events. Calls `onText` with each piece of text and returns what the plain endpoint returns. */
-async function aiStream(task, body, onText, signal) {
-  const res = await fetch('/api/ai/' + task + '/stream', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal });
+/** POSTs `body` and reads the server-sent events that come back. `handlers` maps an event name to a function of its payload; returns the payload of `done`. */
+async function sseRequest(url, body, handlers, signal) {
+  const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal });
   if (!res.ok || !res.body) {
     let data = null;
     try { data = await res.json(); } catch { /* not JSON */ }
@@ -868,9 +869,9 @@ async function aiStream(task, body, onText, signal) {
     }
     if (!data.length) return;
     const payload = JSON.parse(data.join('\n'));
-    if (event === 'delta') onText(payload.text);
-    else if (event === 'done') result = payload;
+    if (event === 'done') result = payload;
     else if (event === 'error') throw new Error(payload.error);
+    else if (handlers[event]) handlers[event](payload);
   };
   for (;;) {
     const { value, done } = await reader.read();
@@ -887,63 +888,170 @@ async function aiStream(task, body, onText, signal) {
   return result;
 }
 
-async function aiRun(task) {
-  const body = { prompt: $('ai-prompt').value, source: editor.getValue() };
-  const busy = $('ai-busy');
-  const stop = $('ai-stop');
-  const out = $('ai-summary');
-  const buttons = ['ai-generate', 'ai-fix', 'ai-explain'].map($);
-  buttons.forEach((b) => { b.disabled = true; });
-  $('ai-error').hidden = true;
-  $('ai-apply-row').hidden = true;
-  $('ai-usage').textContent = '';
+// ---- AI chat ---------------------------------------------------------------
+
+const CHAT_KEY = 'ezt.chat.v1';
+const CHAT_KEEP = 40;
+
+function updateChatEnabled() {
+  const off = !state.ai.enabled;
+  $('chat-send').disabled = off || state.chat.busy;
+  $('chat-input').disabled = off;
+  document.querySelectorAll('#chat-chips .chip').forEach((c) => { c.disabled = off || state.chat.busy; });
+}
+
+function saveChat() {
+  try { localStorage.setItem(CHAT_KEY, JSON.stringify(state.chat.messages.slice(-CHAT_KEEP))); } catch { /* storage full or off */ }
+}
+
+function chatScroll(force) {
+  const log = $('chat-log');
+  if (force || log.scrollHeight - log.scrollTop - log.clientHeight < 80) log.scrollTop = log.scrollHeight;
+}
+
+function chatEmptyNote() {
+  const log = $('chat-log');
+  if (log.children.length) return;
+  const n = document.createElement('div');
+  n.className = 'chat-empty';
+  n.textContent = 'Tell me what you want in plain words: a new strategy, a change ("add a 5% stop-loss"), something to remove, or "test it". I can edit the editor, run tests and run backtests for you.';
+  log.appendChild(n);
+}
+
+function chatAdd(role, text) {
+  const log = $('chat-log');
+  log.querySelector('.chat-empty')?.remove();
+  const el = document.createElement('div');
+  el.className = 'msg ' + role;
+  if (role === 'assistant') {
+    const md = document.createElement('div');
+    md.className = 'md';
+    renderMarkdown(md, text);
+    el.appendChild(md);
+  } else {
+    el.textContent = text;
+  }
+  log.appendChild(el);
+  return el;
+}
+
+function chatRestore() {
+  let saved = [];
+  try { saved = JSON.parse(localStorage.getItem(CHAT_KEY) || '[]'); } catch { /* ignore */ }
+  state.chat.messages = Array.isArray(saved) ? saved.filter((m) => m && typeof m.content === 'string' && (m.role === 'user' || m.role === 'assistant')) : [];
+  $('chat-log').textContent = '';
+  for (const m of state.chat.messages) chatAdd(m.role, m.content);
+  chatEmptyNote();
+  chatScroll(true);
+}
+
+/** Puts `text` in the editor as one undoable step; returns what it replaced. */
+function chatApplyToEditor(text) {
+  const before = editor.getValue();
+  editor.pushUndoStop();
+  editor.executeEdits('ai-chat', [{ range: editor.getModel().getFullModelRange(), text }]);
+  editor.pushUndoStop();
+  return before;
+}
+
+function chatToolCard(ev) {
+  const card = document.createElement('div');
+  card.className = 'tool' + (ev.ok ? '' : ' bad');
+  const head = document.createElement('div');
+  head.className = 'head';
+  const dot = document.createElement('span'); dot.className = 'dot';
+  const name = document.createElement('span'); name.className = 'name'; name.textContent = ev.name;
+  const sum = document.createElement('span'); sum.className = 'sum'; sum.textContent = ev.summary;
+  head.append(dot, name, sum);
+  if (ev.source != null) {
+    const before = chatApplyToEditor(ev.source);
+    const undo = document.createElement('button');
+    undo.className = 'btn';
+    undo.textContent = 'Undo';
+    let undone = false;
+    undo.onclick = () => {
+      chatApplyToEditor(undone ? ev.source : before);
+      undone = !undone;
+      undo.textContent = undone ? 'Redo' : 'Undo';
+    };
+    head.appendChild(undo);
+  }
+  card.appendChild(head);
+  if (ev.detail && ev.detail.trim() !== ev.summary.trim()) {
+    const d = document.createElement('details');
+    const sm = document.createElement('summary'); sm.textContent = 'Details';
+    const pre = document.createElement('pre'); pre.textContent = ev.detail;
+    d.append(sm, pre);
+    card.appendChild(d);
+  }
+  return card;
+}
+
+async function chatSend(text) {
+  text = (text || '').trim();
+  if (!text || state.chat.busy || !state.ai.enabled) return;
+  state.chat.busy = true;
+  updateChatEnabled();
+  $('chat-input').value = '';
+  state.chat.messages.push({ role: 'user', content: text });
+  chatAdd('user', text);
+  const box = document.createElement('div');
+  box.className = 'msg assistant';
+  $('chat-log').appendChild(box);
+  chatScroll(true);
+
   const abort = new AbortController();
+  const stop = $('chat-stop');
   stop.hidden = false;
   stop.onclick = () => abort.abort();
   const started = Date.now();
-  const timer = setInterval(() => { busy.textContent = `working… ${Math.round((Date.now() - started) / 1000)}s`; }, 500);
-  let text = '';
+  const timer = setInterval(() => { $('chat-busy').textContent = `working… ${Math.round((Date.now() - started) / 1000)}s`; }, 500);
+
+  let cur = null; // the text block being written
+  let curText = '';
   let frame = 0;
-  const paint = () => {
-    frame = 0;
-    // Stay at the bottom while text arrives, unless the reader scrolled up.
-    const atBottom = out.scrollHeight - out.scrollTop - out.clientHeight < 40;
-    renderMarkdown(out, text);
-    if (atBottom) out.scrollTop = out.scrollHeight;
+  let said = '';
+  const paint = () => { frame = 0; if (cur) { renderMarkdown(cur, curText); chatScroll(false); } };
+  const endText = () => {
+    cancelAnimationFrame(frame); frame = 0;
+    if (cur) { cur.classList.remove('streaming-text'); renderMarkdown(cur, curText); }
+    cur = null; curText = '';
   };
   try {
-    const r = await aiStream(task, body, (piece) => {
-      if (!text) {
-        $('ai-result').hidden = false;
-        out.classList.add('streaming');
-      }
-      text += piece;
-      if (!frame) frame = requestAnimationFrame(paint);
+    const done = await sseRequest('/api/ai/chat/stream', { messages: state.chat.messages.slice(-CHAT_KEEP), source: editor.getValue() }, {
+      delta: (p) => {
+        if (!cur) {
+          cur = document.createElement('div');
+          cur.className = 'md streaming-text';
+          box.appendChild(cur);
+        }
+        curText += p.text;
+        said += p.text;
+        if (!frame) frame = requestAnimationFrame(paint);
+      },
+      tool: (ev) => { endText(); box.appendChild(chatToolCard(ev)); chatScroll(true); },
     }, abort.signal);
-    cancelAnimationFrame(frame);
-    out.classList.remove('streaming');
-    if (!r.ok) {
-      if (!text) $('ai-result').hidden = true;
-      $('ai-error').hidden = false;
-      $('ai-error').textContent = r.error;
-      return;
-    }
-    state.ai.source = r.source;
-    $('ai-result').hidden = false;
-    renderMarkdown(out, r.summary || text || '(no summary)');
-    $('ai-apply-row').hidden = !r.source;
-    $('ai-usage').textContent = `${r.usage.turns} turn(s), ${r.usage.checks} compiler check(s), ${r.usage.input_tokens} input / ${r.usage.output_tokens} output tokens`;
+    endText();
+    if (!done.ok) throw new Error(done.error);
+    state.chat.messages.push({ role: 'assistant', content: done.reply || '(done)' });
+    if (!box.children.length) { chatAdd('assistant', done.reply || '(done)'); box.remove(); }
   } catch (e) {
-    cancelAnimationFrame(frame);
-    out.classList.remove('streaming');
-    if (text) renderMarkdown(out, text);
-    $('ai-error').hidden = false;
-    $('ai-error').textContent = e.name === 'AbortError' ? 'Stopped.' : e.message;
+    endText();
+    if (said.trim()) state.chat.messages.push({ role: 'assistant', content: said.trim() });
+    if (!box.children.length) box.remove();
+    const err = document.createElement('div');
+    err.className = 'msg error';
+    err.textContent = e.name === 'AbortError' ? 'Stopped.' : e.message;
+    $('chat-log').appendChild(err);
   } finally {
     clearInterval(timer);
-    busy.textContent = '';
+    $('chat-busy').textContent = '';
     stop.hidden = true;
-    buttons.forEach((b) => { b.disabled = !state.ai.enabled; });
+    state.chat.busy = false;
+    updateChatEnabled();
+    saveChat();
+    chatScroll(true);
+    $('chat-input').focus();
   }
 }
 
@@ -2482,17 +2590,19 @@ function wire() {
     document.querySelectorAll('#act-filter .chip').forEach((x) => x.classList.toggle('active', x === c));
     if (live.cur) renderActivity();
   }));
-  $('ai-generate').addEventListener('click', () => aiRun('generate'));
-  $('ai-fix').addEventListener('click', () => aiRun('fix'));
-  $('ai-explain').addEventListener('click', () => aiRun('explain'));
-  $('ai-apply').addEventListener('click', () => {
-    if (state.ai.source) {
-      editor.executeEdits('ai', [{ range: editor.getModel().getFullModelRange(), text: state.ai.source }]);
-      editor.pushUndoStop();
-      say('Editor updated. Use undo to go back.', 'ok');
-    }
+  $('chat-send').addEventListener('click', () => chatSend($('chat-input').value));
+  $('chat-input').addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); chatSend($('chat-input').value); }
   });
-  $('ai-newfile').addEventListener('click', () => { if (state.ai.source) createFile(state.ai.source); });
+  document.querySelectorAll('#chat-chips .chip').forEach((c) => c.addEventListener('click', () => chatSend(c.dataset.say)));
+  $('chat-new').addEventListener('click', () => {
+    if (state.chat.busy) return;
+    state.chat.messages = [];
+    saveChat();
+    $('chat-log').textContent = '';
+    chatEmptyNote();
+  });
+  chatRestore();
   window.addEventListener('beforeunload', (ev) => {
     if (state.dirty || state.testsDirty) { ev.preventDefault(); ev.returnValue = ''; }
   });
