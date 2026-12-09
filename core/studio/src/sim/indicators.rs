@@ -49,7 +49,6 @@ impl IndKind {
     }
 }
 
-pub const METHODS: &[&str] = &["sma", "ema", "rsi", "stddev", "highest", "lowest", "atr", "change", "pct_change"];
 
 const MAX_PERIOD: usize = 10_000;
 

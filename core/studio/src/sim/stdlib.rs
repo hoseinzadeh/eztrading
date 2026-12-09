@@ -7,13 +7,13 @@ use crate::ast::{BinOp, Expr};
 use std::collections::BTreeMap;
 
 /// Functions every strategy can call (besides its own `fn`s and events).
-pub const FUNCTIONS: &[&str] = &[
+pub(crate) const FUNCTIONS: &[&str] = &[
     "printf", "sleep", "abs", "min", "max", "sqrt", "pow", "ln", "log", "log10", "exp", "floor", "ceil", "round", "clamp", "sign", "len", "str",
     "num", "format", "sum", "mean", "Map", "bar_index", "crosses_above", "crosses_below", "is_nan",
 ];
 
 /// Methods that change the list or map they are called on.
-pub fn mutates(target: &Value, method: &str) -> bool {
+pub(super) fn mutates(target: &Value, method: &str) -> bool {
     match target {
         Value::List(_) => matches!(method, "push" | "pop" | "insert" | "remove" | "clear" | "sort" | "reverse" | "extend"),
         Value::Map(_) => matches!(method, "set" | "remove" | "clear"),
@@ -23,7 +23,7 @@ pub fn mutates(target: &Value, method: &str) -> bool {
 
 /// `printf`-style formatting: `%s`, `%d`, `%f`, `%.2f`, `%%`. A conversion
 /// without a precision shows the value as SML prints it.
-pub fn format_values(fmt: &str, args: &[Value]) -> String {
+pub(super) fn format_values(fmt: &str, args: &[Value]) -> String {
     let mut rest = args.iter();
     let mut out = String::new();
     let mut chars = fmt.chars().peekable();

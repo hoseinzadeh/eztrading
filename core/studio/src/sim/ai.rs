@@ -25,7 +25,7 @@ pub enum AiMode {
     Live,
 }
 
-pub const METHODS: &[&str] = &["ask", "choose", "score", "yes", "json", "ok", "error"];
+pub(crate) const METHODS: &[&str] = &["ask", "choose", "score", "yes", "json", "ok", "error"];
 
 impl<'a> Interp<'a> {
     fn text_arg(&self, v: &Value) -> R<String> {

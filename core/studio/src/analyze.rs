@@ -193,7 +193,7 @@ fn calls(s: &Strategy, m: &Machine, out: &mut Vec<Diagnostic>) {
             out.push(Diagnostic::new(f.line, 1, Severity::Error, format!("function `{}` is defined twice", f.name)));
         }
     }
-    let mut check = |e: &Expr, line: usize, out: &mut Vec<Diagnostic>| {
+    let check = |e: &Expr, line: usize, out: &mut Vec<Diagnostic>| {
         walk_expr(e, &mut |x| {
             if let Expr::Call(f, args) = x {
                 if let Expr::Ident(name) = &**f {
@@ -240,7 +240,7 @@ fn calls_ai(e: &Expr) -> bool {
     let mut found = false;
     walk_expr(e, &mut |x| {
         if let Expr::Call(f, _) = x {
-            if matches!(&**f, Expr::Member(_, m) if matches!(m.as_str(), "ask" | "choose" | "score" | "yes" | "json")) {
+            if matches!(&**f, Expr::Member(_, m) if crate::sim::ai::METHODS[..5].contains(&m.as_str())) {
                 found = true;
             }
         }
