@@ -140,6 +140,8 @@ pub fn configure(cfg: &mut web::ServiceConfig, state: web::Data<AppState>) {
                 .route("/api/cluster/bots/{id}/stop", web::post().to(cluster_stop))
                 .route("/api/brokers", web::get().to(brokers_list))
                 .route("/api/brokers/kill", web::post().to(brokers_kill))
+                .route("/api/brokers/schema", web::get().to(brokers_schema))
+                .route("/api/brokers/{name}/settings", web::get().to(brokers_settings))
                 .route("/api/brokers/{name}/test", web::post().to(brokers_test))
                 .route("/api/live", web::get().to(live_list))
                 .route("/api/live", web::post().to(live_deploy))
@@ -559,6 +561,25 @@ async fn brokers_list(state: web::Data<AppState>) -> ApiResult {
     })))
 }
 
+/// The APIs a connection can use, each as the form a settings page offers for it:
+/// paper and live environments (live marked as real money), credential fields
+/// (secret ones masked; values are never returned), limits and capabilities.
+async fn brokers_schema(state: web::Data<AppState>) -> ApiResult {
+    let brokers = state.live.brokers().clone();
+    let schema = web::block(move || brokers.settings_schema()).await.map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(HttpResponse::Ok().json(schema))
+}
+
+/// One connection as a settings page shows it: where each credential comes from, never its value.
+async fn brokers_settings(state: web::Data<AppState>, name: web::Path<String>) -> ApiResult {
+    let name = name.into_inner();
+    if !crate::brokers::valid_name(&name) {
+        return Err(ApiError::bad("invalid connection name"));
+    }
+    let v = state.live.brokers().settings(&name).map_err(ApiError::bad)?;
+    Ok(HttpResponse::Ok().json(v))
+}
+
 #[derive(Deserialize)]
 struct KillBody {
     on: bool,
@@ -702,12 +723,17 @@ pub fn prepare_workspace(dir: &std::path::Path) -> std::io::Result<()> {
             std::fs::write(dir.join(name), content)?;
         }
     }
-    // Brokerage connection descriptions (read-only for the UI; edit them as files).
+    // Brokerage connections and the API mappings they use (read-only for the UI;
+    // edit them as files). Shipped mappings are also built in, so a workspace only
+    // needs its own copy to change one or to add a new API.
     let brokers = dir.join("brokers");
     if !brokers.exists() {
-        std::fs::create_dir_all(&brokers)?;
+        std::fs::create_dir_all(brokers.join("mappings"))?;
         std::fs::write(brokers.join("alpaca-paper.json"), include_str!("../../../brokers/alpaca-paper.json"))?;
         std::fs::write(brokers.join("tradier-sandbox.json"), include_str!("../../../brokers/tradier-sandbox.json"))?;
+        for (api, text) in ezt_broker::mapping::BUILTIN {
+            std::fs::write(brokers.join("mappings").join(format!("{api}.json")), text)?;
+        }
     }
     Ok(())
 }
@@ -980,6 +1006,14 @@ mod tests {
         assert!(bad.status().is_client_error());
         let t: Value = atest::call_and_read_body_json(&app, post("/api/brokers/missing/test", json!({})).to_request()).await;
         assert_eq!(t["ok"], false);
+        let m: Value = atest::call_and_read_body_json(&app, get("/api/brokers/schema").to_request()).await;
+        assert_eq!((m["section"].clone(), m["key"].clone()), (json!("brokers"), json!("mapping")), "{m}");
+        let apis: Vec<&str> = m["backends"].as_array().unwrap().iter().filter_map(|x| x["name"].as_str()).collect();
+        assert!(apis.contains(&"tradier") && apis.contains(&"alpaca"), "{m}");
+        let s: Value = atest::call_and_read_body_json(&app, get("/api/brokers/alpaca-paper/settings").to_request()).await;
+        assert_eq!((s["mapping"].clone(), s["real_money"].clone()), (json!("alpaca"), json!(false)), "{s}");
+        assert_eq!(s["credentials"]["key_id"], json!({"env": "ALPACA_KEY_ID"}));
+        assert!(!s.to_string().contains("key-123") && !s.to_string().contains("secret-456"), "values never leave the server");
 
         let mut body = deploy_body(json!({"kind": "broker", "broker": "alpaca-paper", "symbols": ["ACME"], "tick_ms": 250}));
         body["execution"] = json!({"kind": "broker", "broker": "alpaca-paper"});

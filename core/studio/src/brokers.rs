@@ -1,10 +1,13 @@
-//! Brokerage connections: the registry of `brokers/*.json` descriptions, the
-//! global kill switch and the live-trading gate.
+//! Brokerage connections: the registry of `brokers/*.json` connections, the API
+//! mappings they use (`brokers/mappings/*.json`, else the ones shipped with
+//! EZTrading), the global kill switch and the live-trading gate.
 //!
-//! Descriptions are plain files in the workspace (see `docs/brokers.md`). They
-//! are read-only for the web UI on purpose: a page that could add a connection
-//! could point the server at any URL. Secrets are never in the files; they are
-//! `${NAME}` placeholders resolved from the server's environment.
+//! Files are plain JSON in the workspace (see `docs/brokers.md`). A mapping
+//! describes an API and can only send requests to its own declared hosts; a
+//! connection picks a mapping, paper or live, and names where each credential
+//! comes from (an environment variable, or a saved secret once a secret store
+//! is plugged in with [`Brokers::with_secret_store`]). Credential values are
+//! never in the files, never in a listing, and redacted from every error.
 
 use ezt_broker::*;
 use std::result::Result;
@@ -15,12 +18,15 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub type EnvFn = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+/// Reads a saved secret by its id (see [`CredentialRef::Store`]).
+pub type SecretFn = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 const MAX_SPEC_BYTES: u64 = 64 * 1024;
 
 pub struct Brokers {
     dir: PathBuf,
     env: EnvFn,
+    secrets: Option<SecretFn>,
     kill: KillSwitch,
     allow_live: bool,
 }
@@ -30,10 +36,18 @@ pub struct BrokerInfo {
     pub name: String,
     pub description: String,
     pub environment: Option<Environment>,
+    /// True for a live connection: real money.
+    pub real_money: bool,
+    /// The mapping (API) the connection uses.
+    pub mapping: String,
     pub host: String,
+    /// Every host the connection may send requests (and so credentials) to.
+    pub hosts: Vec<String>,
     pub limits: Option<Limits>,
-    /// Environment variables the description needs that are not set.
+    /// Environment variables the connection needs that are not set.
     pub missing_env: Vec<String>,
+    /// Every credential without a value, as "label (where it should come from)".
+    pub missing: Vec<String>,
     /// Why the description cannot be used, if so.
     pub error: Option<String>,
     pub ready: bool,
@@ -53,7 +67,81 @@ pub fn valid_name(n: &str) -> bool {
 
 impl Brokers {
     pub fn new(workspace: &Path, allow_live: bool, env: EnvFn) -> Self {
-        Self { dir: workspace.join("brokers"), env, kill: KillSwitch::default(), allow_live }
+        Self { dir: workspace.join("brokers"), env, secrets: None, kill: KillSwitch::default(), allow_live }
+    }
+
+    /// Lets connections read credentials saved by the server (`{"store": "id"}`).
+    pub fn with_secret_store(mut self, secrets: SecretFn) -> Self {
+        self.secrets = Some(secrets);
+        self
+    }
+
+    /// Reads a credential from the source the connection names. Values never leave the server.
+    fn resolve(&self, r: &CredentialRef) -> Option<String> {
+        match r {
+            CredentialRef::Env(n) => (self.env)(n),
+            CredentialRef::File(p) => ezt_broker::read_secret_file(p),
+            CredentialRef::Store(k) => self.secrets.as_ref().and_then(|s| s(k)),
+            CredentialRef::Value(v) => Some(v.clone()),
+        }
+    }
+
+    fn read_file(path: &Path, what: &str) -> Result<Value, String> {
+        let meta = std::fs::metadata(path).map_err(|_| format!("there is no {what} (expected {})", path.display()))?;
+        if meta.len() > MAX_SPEC_BYTES {
+            return Err(format!("{} is too large", path.display()));
+        }
+        let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        serde_json::from_str(&text).map_err(|e| format!("{} is not valid JSON: {e}", path.display()))
+    }
+
+    /// A mapping by name: the workspace's `brokers/mappings/<api>.json`, else the shipped one.
+    pub fn mapping_json(&self, api: &str) -> Result<Value, String> {
+        if !valid_name(api) {
+            return Err(format!("`{api}` is not a valid mapping name"));
+        }
+        let path = self.dir.join("mappings").join(format!("{api}.json"));
+        if path.exists() {
+            return Self::read_file(&path, &format!("mapping named `{api}`"));
+        }
+        ezt_broker::mapping::builtin(api).ok_or_else(|| format!("there is no mapping named `{api}` (expected {})", path.display()))
+    }
+
+    /// The brokerage section of the settings page (see [`ezt_broker::mapping::settings_schema`]):
+    /// every mapping available (workspace files first, then the shipped ones) as a backend,
+    /// and any mapping file that could not be read under `errors`.
+    pub fn settings_schema(&self) -> Value {
+        let mut names: Vec<String> = ezt_broker::mapping::BUILTIN.iter().map(|(n, _)| (*n).to_owned()).collect();
+        if let Ok(rd) = std::fs::read_dir(self.dir.join("mappings")) {
+            names.extend(rd.flatten().filter_map(|e| e.file_name().to_str().and_then(|n| n.strip_suffix(".json").map(str::to_owned))).filter(|n| valid_name(n)));
+        }
+        names.sort();
+        names.dedup();
+        let (mut ok, mut errors) = (vec![], vec![]);
+        for n in names {
+            match self.mapping_json(&n).and_then(|v| Mapping::parse(&v)) {
+                Ok(m) => ok.push(m),
+                Err(e) => errors.push(serde_json::json!({"name": n, "error": e})),
+            }
+        }
+        let mut v = ezt_broker::mapping::settings_schema(&ok);
+        v["errors"] = errors.into();
+        v
+    }
+
+    /// A connection as a settings page shows it: where each credential comes from, never its value.
+    pub fn settings(&self, name: &str) -> Result<Value, String> {
+        let spec = self.spec(name)?;
+        let mut v = spec.settings_view();
+        v["missing"] = self.missing(&spec).into();
+        Ok(v)
+    }
+
+    fn missing(&self, spec: &ConnectionSpec) -> Vec<String> {
+        spec.missing(&|r| self.resolve(r))
+            .into_iter()
+            .map(|(slot, r)| format!("{} ({})", spec.mapping.credentials.get(&slot).map_or(slot.as_str(), |c| c.label.as_str()), r.describe()))
+            .collect()
     }
 
     pub fn from_process_env(workspace: &Path, allow_live: bool) -> Self {
@@ -72,17 +160,11 @@ impl Brokers {
         if !valid_name(name) {
             return Err(format!("`{name}` is not a valid connection name"));
         }
-        let path = self.dir.join(format!("{name}.json"));
-        let meta = std::fs::metadata(&path).map_err(|_| format!("there is no connection named `{name}` (expected {})", path.display()))?;
-        if meta.len() > MAX_SPEC_BYTES {
-            return Err(format!("{name}.json is too large"));
-        }
-        let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {name}.json: {e}"))?;
-        serde_json::from_str(&text).map_err(|e| format!("{name}.json is not valid JSON: {e}"))
+        Self::read_file(&self.dir.join(format!("{name}.json")), &format!("connection named `{name}`"))
     }
 
     pub fn spec(&self, name: &str) -> Result<ConnectionSpec, String> {
-        let spec = ConnectionSpec::parse(&self.read(name)?).map_err(|e| format!("{name}.json: {e}"))?;
+        let spec = ConnectionSpec::load(&self.read(name)?, &|api| self.mapping_json(api)).map_err(|e| format!("{name}.json: {e}"))?;
         if spec.name() != name {
             return Err(format!("{name}.json: `name` is `{}` but must match the file name", spec.name()));
         }
@@ -101,20 +183,38 @@ impl Brokers {
         for name in names {
             out.push(match self.spec(&name) {
                 Ok(spec) => {
-                    let missing: Vec<String> = spec.env_names().into_iter().filter(|n| (self.env)(n).filter(|v| !v.is_empty()).is_none()).collect();
+                    let missing_env: Vec<String> = spec.env_names().into_iter().filter(|n| (self.env)(n).filter(|v| !v.is_empty()).is_none()).collect();
+                    let missing = self.missing(&spec);
                     let live_blocked = spec.environment() == Environment::Live && !self.allow_live;
                     BrokerInfo {
                         host: host_of(&spec.base_url()),
+                        hosts: spec.hosts(),
+                        mapping: spec.mapping.api.clone(),
                         description: spec.description().to_owned(),
                         environment: Some(spec.environment()),
+                        real_money: spec.environment() == Environment::Live,
                         limits: Some(spec.limits().clone()),
                         ready: missing.is_empty() && !live_blocked,
                         error: live_blocked.then(|| "live trading is disabled; start the server with --allow-live".to_owned()),
-                        missing_env: missing,
+                        missing_env,
+                        missing,
                         name,
                     }
                 }
-                Err(e) => BrokerInfo { name, description: String::new(), environment: None, host: String::new(), limits: None, missing_env: vec![], error: Some(e), ready: false },
+                Err(e) => BrokerInfo {
+                    name,
+                    description: String::new(),
+                    environment: None,
+                    real_money: false,
+                    mapping: String::new(),
+                    host: String::new(),
+                    hosts: vec![],
+                    limits: None,
+                    missing_env: vec![],
+                    missing: vec![],
+                    error: Some(e),
+                    ready: false,
+                },
             });
         }
         out
@@ -122,9 +222,7 @@ impl Brokers {
 
     /// A plain connection (no safety wrapper): only for reads such as the quote feed and the test.
     pub fn connect(&self, name: &str) -> Result<Box<dyn Broker>, String> {
-        let raw = self.read(name)?;
-        self.spec(name)?;
-        ConnectionSpec::connect(&raw, &*self.env).map_err(|e| e.message)
+        self.spec(name)?.connect(&|r| self.resolve(r)).map_err(|e| e.message)
     }
 
     /// The limits that apply: the connection's own, tightened by the deployment's.
@@ -172,12 +270,11 @@ impl Brokers {
     /// The broker a deployment trades through: guarded, recorded and able to replay its own history.
     /// After the replayed calls it reaches the real broker only once `gate` is open.
     pub fn trading(&self, name: &str, limits: Limits, sink: Sink, replay: Vec<Call>, gate: ReplayGate) -> Result<Box<dyn Broker>, String> {
-        let raw = self.read(name)?;
         let spec = self.spec(name)?;
         if spec.environment() == Environment::Live && !self.allow_live {
             return Err("live trading is disabled: start the server with --allow-live".into());
         }
-        let conn = ConnectionSpec::connect(&raw, &*self.env).map_err(|e| e.message)?;
+        let conn = spec.connect(&|r| self.resolve(r)).map_err(|e| e.message)?;
         let guarded = Guarded::new(conn, limits, self.kill.clone())?;
         Ok(Box::new(Replay::gated(Recording::new(guarded, sink), replay, gate)))
     }
@@ -197,11 +294,11 @@ impl Brokers {
             ok
         };
         let mut conn = None;
-        if !step("description and credentials", &mut || {
+        if !step("connection and credentials", &mut || {
             let s = self.spec(name)?;
             let b = self.connect(name)?;
             let env = serde_json::to_value(s.environment()).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
-            let d = format!("{} ({env}) at {}", s.name(), host_of(&s.base_url()));
+            let d = format!("{} ({}, {env}) at {}", s.name(), s.mapping.api, s.hosts().join(", "));
             conn = Some(b);
             Ok(d)
         }) {
@@ -277,11 +374,6 @@ pub(crate) mod tests {
         let text = std::fs::read_to_string(format!("{}/../../brokers/{spec_file}", env!("CARGO_MANIFEST_DIR"))).unwrap();
         let mut v: Value = serde_json::from_str(&text).unwrap();
         v["base_url"] = base.into();
-        if let Some(q) = v["quote"]["path"].as_str() {
-            if let Some(rest) = q.strip_prefix("https://data.alpaca.markets") {
-                v["quote"]["path"] = rest.into();
-            }
-        }
         std::fs::write(dir.path().join("brokers").join(spec_file), v.to_string()).unwrap();
         let tradier = spec_file.starts_with("tradier");
         let env: EnvFn = Arc::new(move |n| match n {
@@ -313,13 +405,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_native_tradier_connection_is_listed_and_tested_read_only() {
+    fn the_tradier_connection_is_listed_and_tested_read_only() {
         let fake = FakeServer::start(Flavor::Tradier, "tok-abcdef", "ACC1", 7000.0);
         fake.price("ACME", 20.0);
         let (_d, b) = workspace_with("tradier-sandbox.json", &fake.url());
         let info = b.list().into_iter().find(|i| i.name == "tradier-sandbox").unwrap();
         assert!(info.ready, "{info:?}");
-        assert!(matches!(b.spec("tradier-sandbox").unwrap(), ConnectionSpec::Tradier(_)));
+        assert_eq!(b.spec("tradier-sandbox").unwrap().mapping.api, "tradier");
         let steps = b.test("tradier-sandbox", Some("ACME"));
         assert!(steps.iter().all(|s| s.ok), "{steps:?}");
         assert!(steps.iter().any(|s| s.detail.contains("cash 7000")));
@@ -361,9 +453,16 @@ pub(crate) mod tests {
         let mut v: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join("brokers/alpaca-paper.json")).unwrap()).unwrap();
         v["name"] = "real".into();
         v["environment"] = "live".into();
-        v["base_url"] = "https://example.com".into();
+        // a live connection always uses its mapping's hosts: give it a mapping whose live host goes nowhere
+        v.as_object_mut().unwrap().remove("base_url");
+        v["mapping"] = "nowhere".into();
         v["limits"] = serde_json::json!({});
         std::fs::write(dir.path().join("brokers/real.json"), v.to_string()).unwrap();
+        let mut nowhere = ezt_broker::mapping::builtin("alpaca").unwrap();
+        nowhere["api"] = "nowhere".into();
+        nowhere["environments"]["live"] = serde_json::json!({"base_url": "https://broker.invalid", "urls": {"data": "https://broker.invalid"}});
+        std::fs::create_dir_all(dir.path().join("brokers/mappings")).unwrap();
+        std::fs::write(dir.path().join("brokers/mappings/nowhere.json"), nowhere.to_string()).unwrap();
         let e = b.check_for_trading("real", &Limits::default(), Some("real")).unwrap_err();
         assert!(e.contains("--allow-live"), "{e}");
         let env: EnvFn = Arc::new(|_| Some("value1234".into()));
@@ -372,5 +471,45 @@ pub(crate) mod tests {
         assert!(b.check_for_trading("real", &Limits::default(), Some("real")).unwrap_err().contains("max_order_value"));
         let lim = Limits { max_order_value: Some(10.0), max_position_value: Some(50.0), ..Default::default() };
         assert!(b.check_for_trading("real", &lim, Some("real")).is_ok());
+    }
+
+    #[test]
+    fn mappings_come_from_the_workspace_first_and_describe_their_settings() {
+        let (dir, b) = workspace_with("alpaca-paper.json", "http://127.0.0.1:1");
+        let backends = |b: &Brokers| b.settings_schema()["backends"].as_array().unwrap().clone();
+        let apis: Vec<String> = backends(&b).iter().map(|m| m["name"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(apis, ["alpaca", "tradier"]);
+        let tradier = backends(&b).into_iter().find(|m| m["name"] == "tradier").unwrap();
+        assert_eq!(tradier["capabilities"]["multileg"], true);
+        // a workspace mapping of its own: a new API without any code
+        let mut m = ezt_broker::mapping::builtin("alpaca").unwrap();
+        m["api"] = "mybroker".into();
+        m["title"] = "My broker".into();
+        std::fs::create_dir_all(dir.path().join("brokers/mappings")).unwrap();
+        std::fs::write(dir.path().join("brokers/mappings/mybroker.json"), m.to_string()).unwrap();
+        let c = serde_json::json!({"name": "mine", "mapping": "mybroker", "credentials": {"key_id": "MY_KEY", "secret_key": {"store": "my-secret"}}});
+        std::fs::write(dir.path().join("brokers/mine.json"), c.to_string()).unwrap();
+        assert!(backends(&b).iter().any(|m| m["label"] == "My broker"));
+        let info = b.list().into_iter().find(|i| i.name == "mine").unwrap();
+        assert_eq!((info.mapping.as_str(), info.real_money, info.ready), ("mybroker", false, false));
+        assert_eq!(info.missing_env, ["MY_KEY"]);
+        assert_eq!(info.missing.len(), 2, "{:?}", info.missing);
+        // a saved secret is read through the store, and its value is never shown
+        let b = Brokers::new(dir.path(), false, Arc::new(|n| (n == "MY_KEY").then(|| "key-1".to_owned()))).with_secret_store(Arc::new(|k| (k == "my-secret").then(|| "very-secret-1".to_owned())));
+        let info = b.list().into_iter().find(|i| i.name == "mine").unwrap();
+        assert!(info.ready, "{info:?}");
+        let view = b.settings("mine").unwrap();
+        assert_eq!(view["credentials"]["secret_key"], serde_json::json!({"store": "my-secret"}));
+        assert!(!view.to_string().contains("very-secret-1") && !view.to_string().contains("key-1"));
+        // a secret in a file on the server
+        let secret_file = dir.path().join("secret.txt");
+        std::fs::write(&secret_file, "  file-secret-1\n").unwrap();
+        let c = serde_json::json!({"name": "filed", "mapping": "mybroker", "credentials": {"key_id": "MY_KEY", "secret_key": {"file": secret_file.to_str().unwrap()}}});
+        std::fs::write(dir.path().join("brokers/filed.json"), c.to_string()).unwrap();
+        let info = b.list().into_iter().find(|i| i.name == "filed").unwrap();
+        assert!(info.ready, "{info:?}");
+        std::fs::remove_file(&secret_file).unwrap();
+        let info = b.list().into_iter().find(|i| i.name == "filed").unwrap();
+        assert!(!info.ready && info.missing[0].contains("the file"), "{info:?}");
     }
 }

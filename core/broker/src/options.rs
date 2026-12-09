@@ -249,6 +249,52 @@ pub fn time_of(label: &str) -> Option<f64> {
     Some(day + (hh * 3600.0 + mm * 60.0 + ss) / 86_400.0)
 }
 
+/// `YYYY-MM-DDTHH:MM:SSZ` of a time in days since 1970-01-01 (UTC).
+pub fn date_time_of(t: f64) -> String {
+    let day = t.floor();
+    let secs = ((t - day) * 86_400.0).round() as i64;
+    let (day, secs) = if secs >= 86_400 { (day as i64 + 1, 0) } else { (day as i64, secs) };
+    format!("{}T{:02}:{:02}:{:02}Z", date_of(day), secs / 3600, secs % 3600 / 60, secs % 60)
+}
+
+/// When a contract stops trading, from what a brokerage reports: a date and time
+/// (`2025-01-17T21:00:00Z`, `2025-01-17 16:00:00-05:00`...), in days since 1970-01-01
+/// (UTC). `None` for a bare date, which does not say the time, or for anything else.
+pub fn expiry_time(reported: &str) -> Option<f64> {
+    let s = reported.trim();
+    if s.len() < 16 || day_of(s).is_none() {
+        return None;
+    }
+    let rest = &s[10..];
+    if !rest.starts_with(['T', ' ']) {
+        return None;
+    }
+    let rest = &rest[1..];
+    // Split off a `Z` or `+HH:MM` / `-HH:MM` offset.
+    let (clock, offset_min) = if let Some(c) = rest.strip_suffix(['Z', 'z']) {
+        (c, 0.0)
+    } else if let Some(i) = rest.rfind(['+', '-']).filter(|i| *i >= 5) {
+        let (c, off) = rest.split_at(i);
+        let sign = if off.starts_with('-') { -1.0 } else { 1.0 };
+        let digits: String = off[1..].chars().filter(|c| c.is_ascii_digit()).collect();
+        if digits.len() != 4 {
+            return None;
+        }
+        let (h, m): (f64, f64) = (digits[..2].parse().ok()?, digits[2..].parse().ok()?);
+        (c, sign * (h * 60.0 + m))
+    } else {
+        (rest, 0.0)
+    };
+    let mut parts = clock.split([':', '.']);
+    let hh: f64 = parts.next()?.parse().ok()?;
+    let mm: f64 = parts.next()?.parse().ok()?;
+    let ss: f64 = parts.next().map_or(Some(0.0), |x| x.parse().ok())?;
+    if !(0.0..24.0).contains(&hh) || !(0.0..60.0).contains(&mm) || !(0.0..61.0).contains(&ss) {
+        return None;
+    }
+    Some(day_of(s)? as f64 + (hh * 3600.0 + mm * 60.0 + ss - offset_min * 60.0) / 86_400.0)
+}
+
 // ---- choosing a contract ---------------------------------------------------------
 
 /// Picks a listed contract: the first expiry on or after `target_day` (the last one
@@ -418,6 +464,20 @@ pub fn model_price(right: Right, spot: f64, strike: f64, years: f64, vol: f64, r
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn reported_expiry_times_need_a_time_and_honour_offsets() {
+        let d = days_from_civil(2025, 1, 17) as f64;
+        assert_eq!(expiry_time("2025-01-17"), None, "a bare date does not say the time");
+        assert_eq!(expiry_time("2025-01-17T21:00:00Z"), Some(d + 21.0 / 24.0));
+        assert_eq!(expiry_time("2025-01-17 16:00:00-05:00"), Some(d + 21.0 / 24.0));
+        assert_eq!(expiry_time("2025-01-17T09:30+0000"), Some(d + 9.5 / 24.0));
+        assert_eq!(expiry_time("2025-01-17T25:00:00Z"), None);
+        assert_eq!(expiry_time("soon"), None);
+        assert_eq!(date_time_of(d + 21.0 / 24.0), "2025-01-17T21:00:00Z");
+        assert!((expiry_time(&date_time_of(d + 0.3)).unwrap() - (d + 0.3)).abs() < 1e-6);
+    }
+
     use super::*;
 
     #[test]

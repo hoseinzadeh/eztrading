@@ -1,18 +1,19 @@
 # Brokerage connections and orders
 
 Strategy Studio can send a strategy's orders to a brokerage instead of its
-built-in simulated account. A connection is a small JSON file; no code is needed
-for a brokerage with a conventional HTTP API.
+built-in simulated account. Every brokerage is described by a **mapping** (a JSON
+description of its API) and each account by a **connection** (which mapping, paper
+or live, where its credentials come from, and its limits). No code is needed for a
+brokerage with a conventional HTTP API; see [Connections and mappings](#connections-and-mappings).
 
 ![A deployment trading through a brokerage connection](img/studio-broker-live.png)
 
 > **Read this first.**
 >
 > * Everything here was tested against **local imitations** of two brokerage APIs
->   (`ezt-fakebroker`), never against a real brokerage. The shipped `alpaca-paper`
->   description and the native Tradier adapter (`tradier-sandbox`, see
->   [tradier.md](tradier.md)) were written from those services' public
->   documentation and are **unverified**. Use the **Test** button, then the paper
+>   >   (`ezt-fakebroker`), never against a real brokerage. The shipped Alpaca and
+>   Tradier mappings (`alpaca-paper`, `tradier-sandbox`, see [tradier.md](tradier.md))
+>   were written from those services' public documentation and are **unverified**. Use the **Test** button, then the paper
 >   or sandbox environment, before trusting any connection.
 > * Real-money connections are off by default and need four separate things (see
 >   [Real money](#real-money)).
@@ -27,8 +28,10 @@ for a brokerage with a conventional HTTP API.
 ```sh
 cargo run -p broker --bin ezt-fakebroker -- --flavor alpaca --key demo --price ACME=100 &
 mkdir -p strategies/brokers
-sed -e 's#https://paper-api.alpaca.markets#http://127.0.0.1:18900#' \
-    -e 's#https://data.alpaca.markets##' brokers/alpaca-paper.json > strategies/brokers/alpaca-paper.json
+cat > strategies/brokers/demo.json <<'JSON'
+{ "name": "demo", "mapping": "alpaca", "environment": "paper", "base_url": "http://127.0.0.1:18900",
+  "credentials": { "key_id": "ALPACA_KEY_ID", "secret_key": "ALPACA_SECRET_KEY" } }
+JSON
 ALPACA_KEY_ID=demo ALPACA_SECRET_KEY=x cargo run -p studio
 ```
 
@@ -141,72 +144,244 @@ in the backtest/deploy request and in a test case (`"options": {...}` in a
 | `volatility_window`, `min_returns` | `30`, `10` | Closes used to measure volatility, and the fewest returns needed. |
 | `rate` | `0.04` | Yearly interest rate in the model. |
 
-With a brokerage connection, expiries and strikes come from the brokerage
-(Tradier's option endpoints); `contract_size` and `expiry_hour_utc` are still what
-Studio books positions and expiry with.
+With a brokerage connection, expiries and strikes come from the brokerage (the
+mapping's `option_expirations` and `option_strikes`), and the safety checks value
+each contract at the size the brokerage reports for it (`contract_size` in the
+mapping's quote). Studio's own position book still uses the `contract_size` and
+`expiry_hour_utc` settings; a brokerage that gives only an expiry date (Tradier
+does) leaves the hour to `expiry_hour_utc`.
 
-## A connection file
+## Connections and mappings
 
-Files live in `brokers/<name>.json` in the Studio workspace; the file name must
-equal `name`. The web UI can read them but not write them (a page that could add
-a connection could point the server at any URL). Example (abridged from
-[`brokers/alpaca-paper.json`](../brokers/alpaca-paper.json)):
+Two kinds of file describe a brokerage, and neither holds a secret.
+
+* A **mapping** describes one brokerage's API: where it lives, which credentials it
+  needs, and how its requests and replies look. Mappings ship in
+  [`brokers/mappings/`](../brokers/mappings/) (`alpaca.json`, `tradier.json`) and
+  are copied into the Studio workspace's `brokers/mappings/` on first start. A
+  mapping in the workspace wins over the shipped one with the same `api` name, so
+  you can fix or extend one without rebuilding.
+* A **connection** is one account at one brokerage: which mapping, paper or live,
+  where its credentials come from, and its limits. Connections live in
+  `brokers/<name>.json` in the workspace; the file name must equal `name`.
+
+Every brokerage, Tradier included, goes through the same generic adapter
+(`RestBroker`, `core/broker/src/rest.rs`) driven by its mapping. There is no
+brokerage-specific code.
+
+### A connection file
 
 ```json
 {
-  "name": "alpaca-paper",
+  "name": "tradier-sandbox",
+  "mapping": "tradier",
   "environment": "paper",
-  "base_url": "https://paper-api.alpaca.markets",
-  "headers": { "APCA-API-KEY-ID": "${ALPACA_KEY_ID}", "APCA-API-SECRET-KEY": "${ALPACA_SECRET_KEY}" },
-  "limits": { "max_order_value": 2000, "max_position_value": 5000, "max_orders": 200 },
-
-  "account":    { "path": "/v2/account", "map": { "cash": "cash", "equity": "equity", "buying_power": "buying_power" } },
-  "positions":  { "path": "/v2/positions", "map": { "symbol": "symbol", "qty": "qty", "avg_cost": "avg_entry_price" } },
-  "quote":      { "path": "https://data.alpaca.markets/v2/stocks/{symbol}/quotes/latest", "at": "quote", "map": { "bid": "bp", "ask": "ap" } },
-  "place_order": {
-    "path": "/v2/orders",
-    "market": { "symbol": "{symbol}", "qty": "{qty}", "side": "{side}", "type": "market", "time_in_force": "{tif}", "client_order_id": "{client_id}" },
-    "limit":  { "...": "same plus \"limit_price\": \"{limit}\"" },
-    "stop":   { "...": "same plus \"stop_price\": \"{stop}\"" }
-  },
-  "cancel_order": { "method": "DELETE", "path": "/v2/orders/{id}" },
-  "order":        { "path": "/v2/orders/{id}" },
-  "open_orders":  { "path": "/v2/orders", "query": { "status": "open" } },
-  "order_by_client_id": { "path": "/v2/orders:by_client_order_id", "query": { "client_order_id": "{client_id}" } },
-  "order_map": { "id": "id", "client_id": "client_order_id", "symbol": "symbol", "side": "side", "qty": "qty",
-                 "filled_qty": "filled_qty", "avg_price": "filled_avg_price", "state": "status" },
-  "states": { "new": "open", "filled": "filled", "canceled": "canceled", "rejected": "rejected" }
+  "description": "Tradier sandbox (paper money)",
+  "credentials": { "token": "TRADIER_TOKEN", "account": "TRADIER_ACCOUNT" },
+  "limits": { "max_order_value": 2000, "max_position_value": 5000, "max_orders": 200 }
 }
 ```
 
-* **`environment`**: `paper` (sandbox money) or `live` (real money).
-* **Secrets** are `${NAME}` placeholders read from the server's environment when a
-  connection is made. Never put a key in the file. Values are redacted from every
-  error message. Studio shows which variables are missing.
-* **Paths** are joined to `base_url`, or are absolute URLs (quotes often live on a
-  different host). `{symbol}`, `{id}` and `{client_id}` are filled in (URL-encoded).
-* **`at`** says where the useful object (or list) is in the reply; **`map`** maps
-  our field names to paths inside it. Paths are dotted with `[n]` indices;
-  `a.b|c.d` takes the first that is present. Numbers may be JSON numbers or
-  numeric strings. A list may be an array, a single object or the string
-  `"null"`, since some APIs answer all three.
-* **Order bodies**: one template per order kind. `"{qty:number}"` (the whole
-  string) becomes a JSON number. `"body_format": "form"` sends form-encoded data
-  (see [`core/broker/tests/fixtures/tradier-rest.json`](../core/broker/tests/fixtures/tradier-rest.json)).
-  `"refetch": true` reads the order back after placing it, for APIs that answer
-  with just an id.
-* **`states`** maps the brokerage's status words (lower-cased) to ours.
-* **`vocab`** renames `buy`, `sell`, `day`, `gtc` if the API uses other words.
-* **`order_by_client_id`** (optional): lets the adapter recover when a placement
-  timed out or looks like a duplicate, by asking whether the brokerage already has
-  that client id. Without it, a timeout is reported as "may or may not have been
-  placed" and is never retried blindly.
+| Field | Meaning |
+| --- | --- |
+| `mapping` | The `api` name of a mapping, or a whole mapping object inline. |
+| `environment` | `paper` (the default; sandbox money) or `live` (real money, see [Real money](#real-money)). It picks the mapping's matching environment and its hosts. |
+| `credentials` | For each credential slot the mapping declares, **where its value comes from**: a plain string or `{"env": "NAME"}` is an environment variable of the Studio server; `{"file": "/abs/path"}` is a file on the server holding it (at most 16 KiB, surrounding whitespace ignored); `{"store": "KEY"}` is a secret the server keeps (for example one typed into the dashboard's settings). Never a secret's value: only a credential the mapping marks `"secret": false` (an account number) may be given as `{"value": "..."}`. |
+| `limits` | `max_order_value`, `max_position_value`, `max_orders`, `symbols` (see [Safety](#safety)). |
+| `base_url` | Optional, **paper only**: sends every request (and every named URL of the mapping) to a test server instead, such as `ezt-fakebroker`. It must be `http://127.0.0.1`, `http://localhost` or an `https` host that is not one of the mapping's live hosts. A live connection always uses the mapping's own hosts. |
 
-Not supported by the description format: OAuth flows that need a browser or token
-refresh, websockets/streaming, FIX, multi-leg and options orders, fractional
-price increments or exchange-specific rules. For those, implement the `Broker`
-trait in `core/broker` (about eight methods) and give the connection file an
-`"adapter"` name, as Tradier does (`"adapter": "tradier"`, [tradier.md](tradier.md)).
+Credentials are read only from the names the connection gives: a mapping cannot
+read the server's environment (a `${NAME}` in a mapping is refused) or use a slot it
+did not declare, and an environment variable name must look like one (capitals,
+digits and `_`), so a token pasted in its place is refused. A connection file in
+the older format (`"adapter"` or `${NAME}` placeholders) is refused with a message
+saying so. Values are sent only to the hosts the
+mapping declares for that environment, never in a redirect (redirects are not
+followed), never written to a log, file or recording, and never sent to the
+browser; they are removed from every error message, including their URL-encoded
+form. Studio shows which credentials are missing, by name.
+
+### Writing a mapping
+
+A mapping is JSON with `"format": 1`. Start from
+[`alpaca.json`](../brokers/mappings/alpaca.json) (stocks, JSON bodies) or
+[`tradier.json`](../brokers/mappings/tradier.json) (stocks, options and spreads,
+form bodies). Studio checks a mapping when a connection is made and names the
+field at fault; an unknown field or placeholder is an error, not ignored.
+
+**Who it is and where it lives**
+
+```json
+"api": "tradier",
+"title": "Tradier",
+"environments": {
+  "paper": { "base_url": "https://sandbox.tradier.com", "label": "Sandbox (paper money)" },
+  "live":  { "base_url": "https://api.tradier.com", "urls": { "data": "https://data.example" }, "label": "Live (real money)" }
+},
+"credentials": {
+  "token":   { "label": "Access token", "help": "From the API Access page" },
+  "account": { "label": "Account number", "secret": false, "charset": "alnum" }
+},
+"headers": { "Authorization": "Bearer {cred.token}" },
+"auth_status": [401, 403],
+"auth_hint": "check the token, and that it belongs to this environment",
+"error_paths": ["errors.error", "message"]
+```
+
+* `environments`: `paper` and/or `live`, each with an `https` `base_url` and any
+  other named URLs (`urls`), used in paths as `{url.NAME}`. These are the only hosts
+  a connection ever talks to.
+* `credentials`: the slots a connection fills in, used as `{cred.NAME}` in headers,
+  paths, queries and bodies. `secret` (default `true`) marks a value to redact and
+  hide; `optional` makes it not required; `charset` (`any`, `alnum`, `alnum_dash`,
+  `alnum_dash_underscore`, `digits`) is checked before anything is sent, so a value
+  cannot change the shape of a URL.
+* `auth_status`: HTTP statuses that mean bad credentials (the deployment stops and
+  says so, with `auth_hint`). Other 4xx answers are the brokerage refusing an
+  order, which a strategy sees as a `rejected` order.
+* `error_paths`: where the brokerage puts its error text.
+* `timeout_secs`: optional, per request.
+
+**Reading** (`account`, `positions`, `quote`, `order`, `open_orders`, and the
+optional `order_by_client_id`, `option_expirations`, `option_strikes`)
+
+```json
+"quote": {
+  "path": "/v1/markets/quotes",
+  "query": { "symbols": "{symbol}" },
+  "at": "quotes.quote",
+  "find": "symbol",
+  "map": { "bid": "bid", "ask": "ask", "last": "last", "contract_size": "contract_size", "expires_at": "expiration_date" }
+}
+```
+
+* `method` (default `GET`), `path` (relative to `base_url`, or `{url.NAME}/...`),
+  `query`, `body`.
+* `at`: where the useful object or list is in the reply. A list may be an array, a
+  single object or the string `"null"`, since some APIs answer all three.
+* `find`: for a list, take the item whose field at this path equals what is being
+  looked up (the symbol for `quote`, the client id for `order_by_client_id`).
+* `map`: our field name to a path in the reply. Paths are dotted with `[n]`
+  indices; `a.b|c.d` takes the first that is present and not empty. Numbers may be
+  JSON numbers or numeric strings.
+
+| Endpoint | Fields in `map` |
+| --- | --- |
+| `account` | `cash`, `equity`, `buying_power` (default: cash), `currency` (default USD) |
+| `positions` | `symbol`, `qty`, and `avg_cost` or `cost_basis` (total; divided by quantity × contract size), `market_value` |
+| `quote` | `bid`, `ask`, `last` (default: the mid), `contract_size`, `expires_at` |
+| `option_expirations` | none: `at` points at the list of dates (`YYYY-MM-DD`); `{underlying}` is filled in |
+| `option_strikes` | none: `at` points at the list of strikes; `{underlying}` and `{expiry}` are filled in |
+
+**Contract terms come from the brokerage.** For an option, `contract_size` (shares
+per contract) and `expires_at` (a date, or a date and time) are read from the
+quote, per contract. The safety checks value an option with that size, so adjusted
+and non-standard contracts are valued correctly. Without them the 100-share
+default and the configured expiry hour are used. Positions use the same size to
+turn a total cost basis into a price.
+
+**Orders** (`place_order`, the optional `place_multileg`, `cancel_order`)
+
+```json
+"place_order": {
+  "path": "/v1/accounts/{cred.account}/orders",
+  "body_format": "form",
+  "market": { "class": "{class}", "symbol": "{underlying}", "option_symbol": "{option_symbol?}", "side": "{side}", "quantity": "{qty}", "type": "market", "duration": "{tif}", "tag": "{client_id}" },
+  "limit":  { "...": "as market, plus \"price\": \"{limit}\"" },
+  "stop":   { "...": "as market, plus \"stop\": \"{stop}\"" },
+  "at": "order",
+  "refetch": true,
+  "lookup_first": true
+}
+```
+
+* One body template per order kind. `body_format` is `json` (default) or `form`.
+* Placeholders: `{symbol}`, `{underlying}` (the share for an option),
+  `{option_symbol}` (the OCC code, empty for a share), `{class}` (equity, option or
+  multileg, through `vocab`), `{side}`, `{qty}`, `{tif}`, `{client_id}`, `{limit}`,
+  `{stop}`, `{price}` (a spread's net price), `{id}`, `{expiry}`, `{cred.NAME}`,
+  `{url.NAME}`. A whole string `"{qty:number}"` is sent as a JSON number;
+  `"{option_symbol?}"` drops the field when it is empty.
+* `refetch`: read the order back after placing it, for APIs that answer with only
+  an id (or say "ok" before their own checks).
+* `lookup_first`: before placing, ask `order_by_client_id` whether the order is
+  already there, and return it instead of sending a second one.
+* `place_multileg` has `market`, `debit`, `credit` and optional `even` bodies and a
+  `legs` template: `"style": "indexed"` merges fields named per leg
+  (`"side[{i}]": "{leg.side}"`) into the body; `"style": "array"` puts a list of leg
+  objects at `field`. `{leg.symbol}`, `{leg.side}`, `{leg.qty}` and `{i}` are filled in.
+  Without `place_multileg`, spreads are refused.
+
+**Translating words and rules**
+
+| Field | Meaning |
+| --- | --- |
+| `order_map` | Where an order's fields are: `id`, `client_id`, `symbol`, `side`, `qty`, `filled_qty`, `avg_price`, `fees`, `state`, `message` (a rejection reason), `type` with `kinds` (their words to market/limit/stop), `limit_price`, `stop_price`, `tif`; for spreads `net_side` (debit = buy), `legs` and `leg`. |
+| `states` | Their status words (lower-cased) to `open`, `partially_filled`, `filled`, `canceled`, `rejected`, `expired`. An unknown word is treated as `open`, with a note naming it, so the order is still watched. |
+| `vocab` | Their words for `buy`, `sell`, `day`, `gtc`, `equity`, `option`, `multileg`. |
+| `sides` | For APIs that need opening and closing words: per class, `open_long`, `close_long`, `open_short`, `close_short`. The adapter reads the position and picks one; an order that would cross through zero is refused, and a missing word (no `open_short` for shares) means that kind of order is refused. Without `sides`, plain buy and sell are sent. |
+| `quantity` | Per class: `any` (fractions allowed), `whole` (refused otherwise), `round_down` (rounded down with a note). |
+| `client_id` | `charset`, `replace` and `max_len`: our client ids are rewritten to fit what the brokerage accepts. |
+| `order_id` | `charset` of the brokerage's order ids, checked before an id goes into a path. |
+| `price_decimals` | Prices are rounded to this many decimals before sending. |
+
+Reads are retried once; an order is never re-sent unless the brokerage confirms it
+does not have it. After a timeout or lost reply the adapter asks
+`order_by_client_id`; without it the order is reported as "may or may not have
+been placed" and the deployment stops.
+
+**Not expressible in a mapping:** sign-ins that need a browser or token refresh
+(OAuth), streaming APIs (websockets), FIX, and request signing (HMAC). A brokerage
+that needs one of these needs Rust code: implement the `Broker` trait (see below).
+
+### In the dashboard's settings
+
+Every mapping describes the form for its connections, so a settings page can list
+brokerages and add, edit, test and remove accounts without knowing any of them.
+The section has the same shape as the database's (`com::db::settings_schema`), so
+one page can draw both:
+
+* `GET /api/brokers/schema` gives the brokerage section;
+* `GET /api/brokers/{name}/settings` gives one connection's current values
+  (credential *sources*, never values);
+* `POST /api/brokers/{name}/test` is the `test_connection` action.
+
+```json
+{
+  "section": "brokers", "title": "Brokerage accounts", "key": "mapping", "multiple": true,
+  "backends": [
+    { "name": "tradier", "label": "Tradier", "help": "...",
+      "fields": [
+        { "key": "credentials.token", "label": "Access token", "kind": "secret", "required": true,
+          "help": "...", "sources": ["env", "file", "store"] },
+        { "key": "credentials.account", "label": "Account number", "kind": "text", "required": true,
+          "help": "...", "sources": ["value", "env", "file", "store"] }
+      ],
+      "environments": [
+        { "id": "paper", "label": "Sandbox (paper money)", "real_money": false, "hosts": ["sandbox.tradier.com"], "default": true },
+        { "id": "live", "label": "Live brokerage account (real money)", "real_money": true, "hosts": ["api.tradier.com"], "default": false }
+      ],
+      "capabilities": { "options": true, "multileg": true, "lookup_by_client_id": true, "option_listings": true } }
+  ],
+  "common": [
+    { "key": "name", "kind": "text", "required": true, ... },
+    { "key": "environment", "kind": "select", "options": ["paper", "live"], "default": "paper", ... },
+    { "key": "limits.max_order_value", "kind": "number", "required_for_live": true, ... },
+    ...
+  ],
+  "actions": [ { "id": "test_connection", "label": "Test connection" } ],
+  "errors": [ ...mapping files that could not be read... ]
+}
+```
+
+Field kinds are the database's (`text`, `number`, `secret`, `path`, `bool`, `select`,
+`map`); a field's `key` is its place in the connection file (`limits.max_orders`).
+A `secret` field is never shown back. Its `sources` list where the value may live,
+and a page saves the source, never the value: a variable name, a file path, or a
+secret it has handed to the server's secret store (`Brokers::with_secret_store`),
+saved as `{"store": "KEY"}`. `ConnectionSpec::to_file()` gives the JSON to save, and
+`ConnectionSpec::settings_view()` the values to fill a form with
+(`{name, description, mapping, environment, real_money, hosts, credentials, limits}`).
 
 ## Safety
 
@@ -220,7 +395,7 @@ Several layers, all enforced by the server outside the strategy:
 | Pause, stop | Working orders at the brokerage are cancelled first, so nothing a strategy can no longer manage is left resting. Positions are left alone unless you choose to close them. |
 | Max drawdown | Cancels working orders, closes positions and pauses (as for any deployment). |
 | Sizing | Buys are cut to the account's buying power; sells to what the strategy holds (no accidental shorting). The guard also refuses any sell larger than what the account holds **minus sells already working**, so two resting exits for the same shares (a stop and a take-profit) cannot both be placed: the second is refused. Use one exit at a time until one-cancels-other orders are supported. |
-| Options | Values are per contract (× 100); uncovered short options are refused; spreads must cover every short leg ([tradier.md](tradier.md#safety-checks-for-options)). |
+| Options | Values are per contract (× the contract size the brokerage reports, 100 by default); uncovered short options are refused; spreads must cover every short leg ([tradier.md](tradier.md#safety-checks-for-options)). |
 | No silent retries | Only reads are retried (once). An order is never re-sent unless the brokerage confirms it does not have it. |
 
 Limits apply per run of the server: after a restart `max_orders` counts from
@@ -264,7 +439,9 @@ deployment is restored (state from the log) but stays paused, saying why.
 
 | Request | Purpose |
 | --- | --- |
-| `GET /api/brokers` | Connections, readiness, missing variables, `kill_switch`, `allow_live` |
+| `GET /api/brokers` | Connections (mapping, paper or live, hosts, limits), readiness, missing credentials, `kill_switch`, `allow_live` |
+| `GET /api/brokers/schema` | The brokerage section of the settings page: every mapping's form ([above](#in-the-dashboards-settings)) |
+| `GET /api/brokers/{name}/settings` | One connection's settings: credential sources, never values |
 | `POST /api/brokers/{name}/test` `{"symbol"?}` | Read-only check: credentials, account, positions, open orders, a quote. Never places an order. |
 | `POST /api/brokers/kill` `{"on": true\|false}` | Kill switch |
 | `POST /api/live/emergency-stop` | Kill switch on, pause and cancel as above |
@@ -273,8 +450,10 @@ deployment is restored (state from the log) but stays paused, saying why.
 
 ## Writing an adapter in Rust
 
-Implement `ezt_broker::Broker` (`account`, `positions`, `quote`, `place_order`,
-`cancel_order`, `order`, `open_orders`; `on_bar` for simulated brokers). Wrap it
+Only for what a mapping cannot express (see above). Implement `ezt_broker::Broker`
+(`account`, `positions`, `quote`, `place_order`, `cancel_order`, `order`,
+`open_orders`; optionally `place_multileg`, `option_expirations`, `option_strikes`;
+`on_bar` for simulated brokers). Wrap it
 in `Guarded`, `Recording` and `Replay` exactly as `Brokers::trading` does in
 `core/studio/src/brokers.rs` to get limits and restart recovery.
 `PaperBroker` is the reference implementation, and `ezt_broker::fake` is a
@@ -284,9 +463,12 @@ stateful fake brokerage you can test against.
 
 * Unit and integration tests for the paper broker (market/limit/stop, gaps, cash
   and holdings limits, idempotent client ids), the guard, record/replay and
-  divergence detection, and the REST adapter against two fake brokerages with
-  different dialects (errors vs outages, lost replies, wrong credentials, secret
-  redaction, single-object/`"null"` lists).
+  divergence detection, and the generic adapter with the shipped Alpaca and
+  Tradier mappings against two fake brokerages with different dialects (errors vs
+  outages, lost replies, wrong credentials, secret redaction, single-object/`"null"`
+  lists, options, spreads, per-contract sizes); mapping and connection checks
+  (credentials only from the names given, requests only to the mapping's hosts,
+  live connections never redirected).
 * Studio tests: orders reaching a broker, strategy trading through a brokerage,
   restart recovery without re-sending, a crash between sending and logging an
   order, outages, missing credentials after a restart, limits, the kill switch and

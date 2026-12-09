@@ -181,14 +181,21 @@ impl<B: Broker> Guarded<B> {
                 return self.block(format!("selling {} `{}` would open a short position ({detail})", req.qty, req.symbol));
             }
         }
-        let mult = crate::options::multiplier(&req.symbol);
+        // A market order needs a price; an option also needs its contract size, which
+        // the brokerage reports with the quote (adjusted contracts are not 100 shares).
+        let quote = if req.kind == Kind::Market || crate::options::is_option(&req.symbol) {
+            match self.inner.quote(&req.symbol) {
+                Ok(q) => Some(q),
+                Err(e) => return self.block(format!("cannot price the order ({e})")),
+            }
+        } else {
+            None
+        };
+        let mult = quote.as_ref().map_or_else(|| crate::options::multiplier(&req.symbol), |q| q.multiplier());
         let price = match req.kind {
             Kind::Limit { limit } => limit,
             Kind::Stop { stop } => stop,
-            Kind::Market => match self.inner.quote(&req.symbol) {
-                Ok(q) => q.ask.max(q.last),
-                Err(e) => return self.block(format!("cannot price the order ({e})")),
-            },
+            Kind::Market => quote.as_ref().map_or(0.0, |q| q.ask.max(q.last)),
         };
         let value = req.qty * price * mult;
         self.value_check(value, "order value")?;
@@ -203,7 +210,7 @@ impl<B: Broker> Guarded<B> {
 
     /// Spreads: the same limits, plus a shape check so no spread leaves an uncovered short option.
     fn check_multileg(&mut self, req: &MultiLegRequest) -> Result<()> {
-        use crate::options::{OptionSymbol, CONTRACT_SIZE};
+        use crate::options::OptionSymbol;
         if let Err(e) = req.validate() {
             return self.block(e.message);
         }
@@ -236,15 +243,24 @@ impl<B: Broker> Guarded<B> {
         if self.kill.is_tripped() && !all_close {
             return self.block("the kill switch is on (only spreads that close existing positions are allowed)".into());
         }
+        // Each leg's price and contract size, as the brokerage reports them.
+        let mut marks = BTreeMap::new();
+        for leg in &req.legs {
+            match self.inner.quote(&leg.symbol) {
+                Ok(q) => marks.insert(leg.symbol.clone(), (q.ask.max(q.last), q.multiplier())),
+                Err(e) => return self.block(format!("cannot price `{}` ({e})", leg.symbol)),
+            };
+        }
+        let size = |sym: &str| marks.get(sym).map_or(crate::options::CONTRACT_SIZE, |m| m.1);
         // Every opening short contract must be covered by a long contract of the same right in this order.
         let mut gross = 0.0;
         let mut risk = 0.0;
         for right in [crate::options::Right::Call, crate::options::Right::Put] {
-            let of = |side: Side| -> Vec<(f64, f64)> {
+            let of = |side: Side| -> Vec<(f64, f64, f64)> {
                 req.legs
                     .iter()
                     .filter(|l| l.side == side && !closes(l))
-                    .filter_map(|l| OptionSymbol::parse(&l.symbol).filter(|o| o.right == right).map(|o| (o.strike, l.qty)))
+                    .filter_map(|l| OptionSymbol::parse(&l.symbol).filter(|o| o.right == right).map(|o| (o.strike, l.qty, size(&l.symbol))))
                     .collect()
             };
             let (shorts, longs) = (of(Side::Sell), of(Side::Buy));
@@ -257,14 +273,12 @@ impl<B: Broker> Guarded<B> {
             }
             // Worst case of a covered short: the widest strike distance, per short contract.
             let width = shorts.iter().flat_map(|s| longs.iter().map(move |l| (s.0 - l.0).abs())).fold(0.0, f64::max);
-            risk += short_qty * width * CONTRACT_SIZE;
+            let biggest = shorts.iter().chain(&longs).map(|x| x.2).fold(0.0, f64::max);
+            risk += short_qty * width * biggest;
         }
         for leg in &req.legs {
-            let mark = match self.inner.quote(&leg.symbol) {
-                Ok(q) => q.ask.max(q.last),
-                Err(e) => return self.block(format!("cannot price `{}` ({e})", leg.symbol)),
-            };
-            gross += leg.qty * mark * CONTRACT_SIZE;
+            let (mark, mult) = marks[&leg.symbol];
+            gross += leg.qty * mark * mult;
         }
         // The larger of the premium changing hands and the spread's worst-case loss.
         let value = gross.max(risk);

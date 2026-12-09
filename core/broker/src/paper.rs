@@ -339,7 +339,14 @@ impl Broker for PaperBroker {
 
     fn quote(&mut self, symbol: &str) -> Result<Quote> {
         match self.price_of(symbol) {
-            Some(p) => Ok(Quote { symbol: symbol.into(), bid: p, ask: p, last: p }),
+            Some(p) => {
+                let contract = OptionSymbol::parse(symbol);
+                Ok(Quote {
+                    contract_size: contract.as_ref().map(|_| self.mult(symbol)),
+                    expires_at: contract.as_ref().map(|o| crate::options::date_time_of(self.expires_at(o))),
+                    ..Quote::new(symbol, p, p, p)
+                })
+            }
             None => Err(self.no_price(symbol)),
         }
     }

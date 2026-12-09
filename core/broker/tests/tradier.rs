@@ -1,4 +1,5 @@
-//! The native Tradier adapter against a local stand-in that speaks Tradier's
+//! The shipped Tradier mapping (`brokers/mappings/tradier.json`), driven by the
+//! generic adapter, against a local stand-in that speaks Tradier's
 //! request and reply shapes (form-encoded orders, indexed leg fields,
 //! `{"orders":{"order": ...}}` lists that may be an object or `"null"`).
 //! No real keys and no network: everything runs on 127.0.0.1.
@@ -17,6 +18,8 @@ const ACCOUNT: &str = "VA000001";
 struct State {
     positions: BTreeMap<String, (f64, f64)>, // symbol -> (qty, cost basis)
     quotes: BTreeMap<String, (f64, f64, f64)>, // bid, ask, last
+    /// Contract sizes and expiry dates reported with option quotes.
+    contracts: BTreeMap<String, (f64, String)>,
     orders: Vec<Value>,
     /// Every request: "METHOD /path?query body".
     log: Vec<String>,
@@ -57,10 +60,20 @@ impl Mock {
     fn posts(&self) -> Vec<BTreeMap<String, String>> {
         self.log().iter().filter(|l| l.starts_with("POST")).map(|l| form(l.split_once(' ').unwrap().1.split_once(' ').map_or("", |x| x.1))).collect()
     }
-    fn broker(&self) -> TradierBroker {
-        let v = json!({"name": "t", "adapter": "tradier", "environment": "paper", "token": "${TRADIER_TOKEN}", "account": "${TRADIER_ACCOUNT}", "base_url": self.url});
-        TradierBroker::connect(&v, &env).unwrap()
+    fn contract(&self, sym: &str, size: f64, expiry: &str) {
+        self.st.lock().unwrap().contracts.insert(sym.into(), (size, expiry.into()));
     }
+    fn connection(&self) -> ConnectionSpec {
+        let v = json!({"name": "t", "mapping": "tradier", "credentials": {"token": "TRADIER_TOKEN", "account": "TRADIER_ACCOUNT"}, "base_url": self.url});
+        ConnectionSpec::load(&v, &|api| Ok(mapping(api))).unwrap()
+    }
+    fn broker(&self) -> RestBroker {
+        RestBroker::connect(&self.connection(), &env_only(&env)).unwrap()
+    }
+}
+
+fn mapping(api: &str) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(format!("{}/../../brokers/mappings/{api}.json", env!("CARGO_MANIFEST_DIR"))).unwrap()).unwrap()
 }
 
 fn env(n: &str) -> Option<String> {
@@ -141,7 +154,14 @@ fn route(st: &Arc<Mutex<State>>, method: &str, path: &str, query: &BTreeMap<Stri
         ("GET", "/v1/markets/quotes") => {
             let sym = query.get("symbols").cloned().unwrap_or_default();
             match f.quotes.get(&sym) {
-                Some((b, a, l)) => (200, json!({"quotes": {"quote": {"symbol": sym, "bid": b, "ask": a, "last": l}}})),
+                Some((b, a, l)) => {
+                    let mut q = json!({"symbol": sym, "bid": b, "ask": a, "last": l});
+                    if let Some((size, expiry)) = f.contracts.get(&sym) {
+                        q["contract_size"] = json!(size);
+                        q["expiration_date"] = json!(expiry);
+                    }
+                    (200, json!({"quotes": {"quote": q}}))
+                }
                 None => (200, json!({"quotes": {"unmatched_symbols": {"symbol": sym}}})),
             }
         }
@@ -252,7 +272,8 @@ fn equity_and_single_option_orders_use_tradier_fields_and_infer_open_or_close() 
     m.hold(PUT, 1.0, 200.0);
     let mut b = m.broker();
     let o = b.place_order(&req("AAPL", Side::Sell, 10.0, Kind::Limit { limit: 151.234 }, "dep-1")).unwrap();
-    assert_eq!((o.state, o.client_id.as_str(), o.kind), (OrderState::Open, "dep-1", Kind::Limit { limit: 151.234 }));
+    // the price is sent rounded to cents, and the order shows what Tradier holds
+    assert_eq!((o.state, o.client_id.as_str(), o.kind), (OrderState::Open, "dep-1", Kind::Limit { limit: 151.23 }));
     b.place_order(&req(CALL, Side::Buy, 2.0, Kind::Market, "dep-2")).unwrap();
     b.place_order(&req(PUT, Side::Sell, 1.0, Kind::Stop { stop: 1.5 }, "dep-3")).unwrap();
     let posts = m.posts();
@@ -359,13 +380,19 @@ fn open_orders_are_only_the_working_ones_and_cancel_reads_back() {
 #[test]
 fn bad_credentials_are_an_auth_error_and_secrets_never_leak() {
     let m = Mock::start();
-    let v = json!({"name": "t", "adapter": "tradier", "environment": "paper", "token": "${TRADIER_TOKEN}", "account": "${TRADIER_ACCOUNT}", "base_url": m.url});
-    let mut b = TradierBroker::connect(&v, &|n| if n == "TRADIER_TOKEN" { Some("wrong-token-999".into()) } else { env(n) }).unwrap();
+    let c = m.connection();
+    let mut b = RestBroker::connect(&c, &env_only(&|n| if n == "TRADIER_TOKEN" { Some("wrong-token-999".into()) } else { env(n) })).unwrap();
     let e = b.account().unwrap_err();
     assert_eq!(e.kind, ErrorKind::Auth);
-    assert!(!e.message.contains("wrong-token-999") && !e.message.contains(ACCOUNT), "{}", e.message);
-    let missing = TradierBroker::connect(&v, &|_| None).err().unwrap();
+    assert!(e.message.contains("sandbox and live tokens differ"), "{}", e.message);
+    assert!(!e.message.contains("wrong-token-999"), "{}", e.message);
+    let missing = RestBroker::connect(&c, &|_| None).err().unwrap();
     assert!(missing.message.contains("TRADIER_"), "{}", missing.message);
+    // an account number that is not one is refused before anything is sent
+    let odd = RestBroker::connect(&c, &env_only(&|n| if n == "TRADIER_ACCOUNT" { Some("VA1/../x".into()) } else { env(n) })).err().unwrap();
+    assert_eq!(odd.kind, ErrorKind::Auth);
+    assert!(!odd.message.contains("VA1/../x"), "{}", odd.message);
+    assert!(m.log().iter().all(|l| !l.contains("x")), "{:?}", m.log());
 }
 
 #[test]
@@ -404,11 +431,35 @@ fn the_shipped_files_parse_as_tradier_connections() {
         ("tradier-live.json.example", vec!["TRADIER_LIVE_ACCOUNT", "TRADIER_LIVE_TOKEN"], Environment::Live),
     ] {
         let v: Value = serde_json::from_str(&std::fs::read_to_string(format!("{}/../../brokers/{file}", env!("CARGO_MANIFEST_DIR"))).unwrap()).unwrap();
-        let c = ConnectionSpec::parse(&v).unwrap_or_else(|e| panic!("{file}: {e}"));
-        assert!(matches!(c, ConnectionSpec::Tradier(_)) && c.supports_options());
+        let c = ConnectionSpec::load(&v, &|api| Ok(mapping(api))).unwrap_or_else(|e| panic!("{file}: {e}"));
+        assert!(c.mapping.api == "tradier" && c.supports_options() && c.mapping.supports_multileg());
         assert_eq!((c.env_names(), c.environment()), (env_names.iter().map(|s| s.to_string()).collect::<Vec<_>>(), environment));
         assert!(c.limits().max_order_value.is_some() && c.limits().max_position_value.is_some());
+        let host = if environment == Environment::Live { "api.tradier.com" } else { "sandbox.tradier.com" };
+        assert_eq!(c.hosts(), [host]);
     }
+}
+
+#[test]
+fn contract_sizes_and_expiries_come_from_the_brokerage() {
+    let m = Mock::start();
+    // an adjusted contract: 150 shares, not 100
+    m.quote(CALL, 3.0, 3.2, 3.1);
+    m.contract(CALL, 150.0, "2025-01-17");
+    m.quote("SPY", 499.0, 501.0, 500.0);
+    let mut b = m.broker();
+    let q = b.quote(CALL).unwrap();
+    assert_eq!((q.contract_size, q.expires_at.as_deref(), q.multiplier()), (Some(150.0), Some("2025-01-17"), 150.0));
+    let s = b.quote("SPY").unwrap();
+    assert_eq!((s.contract_size, s.multiplier()), (None, 1.0));
+    // average cost per unit uses the reported size: 2 contracts that cost 900 in total cost 3 each
+    m.hold(CALL, 2.0, 900.0);
+    let p = b.positions().unwrap();
+    assert_eq!(p[0].avg_cost, 3.0);
+    // the guard values an order with it: 3 x 150 x 3.2 = 1440, over a 1000 limit (3 x 100 x 3.2 = 960 would pass)
+    let limits = Limits { max_order_value: Some(1000.0), ..Default::default() };
+    let mut g = Guarded::new(m.broker(), limits, KillSwitch::default()).unwrap();
+    assert_eq!(g.place_order(&req(CALL, Side::Buy, 3.0, Kind::Limit { limit: 3.2 }, "adj")).unwrap_err().kind, ErrorKind::Blocked);
 }
 
 #[test]
@@ -428,6 +479,6 @@ fn expirations_and_strikes_come_from_the_option_endpoints() {
     let o = options::choose("SPY", options::Right::Call, 502.0, target, &e, &mut strikes).unwrap();
     assert_eq!(o.occ(), "SPY250117C00500000");
     let log = m.log();
-    assert!(log.iter().any(|l| l.starts_with("GET /v1/markets/options/strikes?symbol=SPY&expiration=2025-01-17")), "{log:?}");
+    assert!(log.iter().any(|l| l.starts_with("GET /v1/markets/options/strikes?") && l.contains("symbol=SPY") && l.contains("expiration=2025-01-17")), "{log:?}");
     assert!(log.iter().all(|l| l.starts_with("GET")));
 }

@@ -132,6 +132,26 @@ pub struct Quote {
     pub bid: f64,
     pub ask: f64,
     pub last: f64,
+    /// For an option, the units of the underlying one contract stands for, when the
+    /// brokerage reports it (adjusted contracts differ from the usual 100).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract_size: Option<f64>,
+    /// For an option, when it stops trading, as the brokerage reports it: a date
+    /// (`YYYY-MM-DD`) or a date and time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+}
+
+impl Quote {
+    pub fn new(symbol: impl Into<String>, bid: f64, ask: f64, last: f64) -> Quote {
+        Quote { symbol: symbol.into(), bid, ask, last, contract_size: None, expires_at: None }
+    }
+
+    /// Units of the underlying per unit of this symbol: the reported contract size,
+    /// else 100 for an option and 1 for anything else.
+    pub fn multiplier(&self) -> f64 {
+        self.contract_size.filter(|x| x.is_finite() && *x > 0.0).unwrap_or_else(|| crate::options::multiplier(&self.symbol))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]

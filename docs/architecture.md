@@ -74,7 +74,7 @@ binary protocol (`servers/com`), plus a compiler for the strategy language.
 * The MySQL schema (`users`, `permissions`, `plugins`, ... are referenced from
   `servers/com/src/db`).
 * A real execution engine in `core/engine` (it is a stub).
-* Verified broker integrations. `core/broker` has an adapter that can drive an
-  HTTP brokerage from a JSON description, but it was only tested against local
+* Verified broker integrations. `core/broker` has one adapter that drives any
+  HTTP brokerage from a JSON mapping, but it was only tested against local
   imitations. The C++ runtime's `SandBox` keeps positions in memory and does not
   model cash, fills or fees, and has no limit/stop orders.

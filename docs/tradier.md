@@ -1,8 +1,10 @@
 # Trading through Tradier (stocks and options)
 
-EZTrading has a native adapter for [Tradier](https://tradier.com)'s brokerage API
-(`core/broker/src/tradier.rs`). It trades US stocks, single options and option
-spreads of 2 to 4 legs, and starts in Tradier's **sandbox** (paper money).
+EZTrading trades through [Tradier](https://tradier.com)'s brokerage API with a
+mapping, [`brokers/mappings/tradier.json`](../brokers/mappings/tradier.json), read
+by the same generic adapter as every other brokerage ([brokers.md](brokers.md#connections-and-mappings)).
+It trades US stocks, single options and option spreads of 2 to 4 legs, and starts
+in Tradier's **sandbox** (paper money).
 
 > **Status:** tested against a local stand-in written from Tradier's public API
 > documentation (`core/broker/tests/tradier.rs`), **not yet against the real
@@ -20,8 +22,9 @@ set -a; . ./.env; set +a      # export TRADIER_TOKEN and TRADIER_ACCOUNT
 ```
 
 The connection file [`brokers/tradier-sandbox.json`](../brokers/tradier-sandbox.json)
-only names the variables (`${TRADIER_TOKEN}`, `${TRADIER_ACCOUNT}`); the adapter
-refuses a file that contains a literal token. Values are redacted from every error.
+only names the variables (`"credentials": {"token": "TRADIER_TOKEN", "account":
+"TRADIER_ACCOUNT"}`), never their values. The token is sent only to Tradier's
+hosts and is redacted from every error.
 
 ## 2. Try it
 
@@ -34,7 +37,7 @@ reads (balances, positions, open orders, a quote) and never places an order.
 Then deploy a strategy with *Orders go to: tradier-sandbox* and a broker price
 feed. The sandbox's market data is delayed, so fills will not match live prices.
 
-## What the adapter does
+## What the mapping does
 
 | | |
 | --- | --- |
@@ -44,6 +47,7 @@ feed. The sandbox's market data is delayed, so fills will not match live prices.
 | Whole shares | Tradier trades whole shares: a fractional size is rounded **down** (with a note in the activity log); option contracts must be whole. |
 | No duplicate orders | Every order carries its client id as the Tradier `tag`. Before placing, the adapter looks for an order with that tag today and returns it instead of sending a second one; after an outage it looks again before calling the outcome unknown. Placements are never retried blindly. |
 | Real state, not "ok" | Tradier answers `200 ok` before its own checks; the adapter reads every new order back, so a later rejection shows as a `rejected` order with Tradier's reason. |
+| Contract terms per contract | Each option's contract size and expiry date come from Tradier's quote, so adjusted contracts are valued at their real size. |
 | Open orders | Tradier lists the whole day's orders; only working ones are reported as open. |
 
 Options use OCC symbols (`SPY250117C00500000`: root, `YYMMDD`, `C`/`P`, strike × 1000).
@@ -54,13 +58,14 @@ A spread is placed with `Broker::place_multileg` (`MultiLegRequest`: legs, a net
 
 `Guarded` (the layer every deployment trades through) now also:
 
-* values options per contract (× 100) for `max_order_value` and `max_position_value`;
+* values options per contract (× the contract size Tradier reports, 100 by default)
+  for `max_order_value` and `max_position_value`;
 * refuses any sell larger than the position held, for shares and options, so no
   strategy can open a short or an **uncovered (naked) short option**;
 * for spreads, requires every opening short contract to be covered by a long
   contract of the same right (calls or puts) in the same order, and values the
   spread at the larger of the premium paid and its worst-case loss
-  (widest strike distance × 100 per short contract);
+  (widest strike distance × contract size per short contract);
 * with the kill switch on, allows only spreads that close existing positions.
 
 ## Real money (opt-in)
@@ -80,10 +85,10 @@ Live trading needs all of these, on purpose:
   ([brokers.md](brokers.md#options-in-sml)), but Studio books an option still held
   at expiry as settled in cash; Tradier exercises or assigns it into shares, which
   Studio does not track yet. Close options before they expire.
-* **Contract size and expiry time are assumed.** Studio and the safety checks use
-  the configured contract size (100) and expiry time (4 pm New York) rather than
-  the values Tradier reports per contract, so adjusted and non-standard contracts
-  are valued wrongly.
+* **Expiry time and Studio's own book are assumed.** The safety checks use the
+  contract size Tradier reports, but Studio's position book still uses the
+  configured contract size (100), and Tradier gives only an expiry date, so the
+  time of day comes from `expiry_hour_utc` (4 pm New York).
 * **Index weeklies are not listed.** `call_option` asks for the underlying's own
   root, so `SPXW`-style roots are not offered for `SPX`.
 * The option endpoints (expirations, strikes, multi-leg orders) are tested against

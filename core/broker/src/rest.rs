@@ -1,244 +1,30 @@
-//! Connect any HTTP brokerage by describing it in JSON.
+//! The one brokerage adapter: drives any HTTP brokerage from a [`Mapping`].
 //!
-//! A [`Spec`] says where each operation lives (`GET /v2/account`...), how to
-//! build the request body and which fields of the reply mean what. No code is
-//! needed for brokerages with a conventional REST API; see `docs/brokers.md`.
+//! Everything API-specific (hosts, paths, body shapes, field names, status and
+//! side words, quantity and id rules) comes from the mapping. What is common to
+//! every brokerage is done here, the same way for all of them:
 //!
-//! Secrets never appear in a spec: write `${NAME}` and the value is read from
-//! the environment when the connection is made, and redacted from every error.
+//! * **Open or close is worked out for you** when the mapping has `sides`: the
+//!   adapter reads the position and picks `buy_to_open`, `sell_to_close`... An
+//!   order that would cross a position through zero is refused, and so is any
+//!   kind of order the mapping has no word for (for example a short sale).
+//! * **No duplicate orders.** Our client id goes with every order. With
+//!   `lookup_first`, the adapter looks it up before placing; after an outage it
+//!   looks again before reporting the outcome as unknown. A placement is never retried.
+//! * **Credentials stay put.** They are read from the sources the user named in
+//!   the connection, only sent to the environment's declared hosts, and redacted
+//!   from every message (also in their URL-encoded form).
+//! * **Contracts are what the brokerage says they are.** An option's size and
+//!   expiry come from its quote when the mapping maps them.
 
+use crate::mapping::*;
+use crate::options::{is_option, underlying, Leg, MultiLegRequest, NetPrice, CONTRACT_SIZE};
 use crate::*;
 use reqwest::blocking::Client;
 use reqwest::Method;
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::time::Duration;
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Spec {
-    pub name: String,
-    #[serde(default)]
-    pub description: String,
-    pub environment: Environment,
-    pub base_url: String,
-    #[serde(default)]
-    pub headers: BTreeMap<String, String>,
-    #[serde(default)]
-    pub timeout_secs: Option<u64>,
-    /// Safety limits applied to every strategy that trades through this connection.
-    #[serde(default)]
-    pub limits: Limits,
-    pub account: Endpoint,
-    pub positions: Endpoint,
-    pub quote: Endpoint,
-    pub place_order: PlaceEndpoint,
-    pub cancel_order: Endpoint,
-    pub order: Endpoint,
-    pub open_orders: Endpoint,
-    /// Optional: look an order up by our client id (used to recover when a
-    /// placement timed out and its outcome is unknown).
-    #[serde(default)]
-    pub order_by_client_id: Option<Endpoint>,
-    pub order_map: OrderMap,
-    /// Brokerage status text (lower-cased) -> `open | partially_filled | filled | canceled | rejected | expired`.
-    pub states: BTreeMap<String, OrderState>,
-    #[serde(default)]
-    pub vocab: Vocab,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(deny_unknown_fields)]
-pub struct Endpoint {
-    #[serde(default = "get")]
-    pub method: String,
-    /// Path (joined to `base_url`) or an absolute URL. `{symbol}`, `{id}` and `{client_id}` are filled in.
-    pub path: String,
-    #[serde(default)]
-    pub query: BTreeMap<String, String>,
-    #[serde(default)]
-    pub body: Option<Value>,
-    /// Where the useful object is (or the array, for lists). Default: the whole reply.
-    #[serde(default)]
-    pub at: Option<String>,
-    /// Field name -> path inside the reply.
-    #[serde(default)]
-    pub map: BTreeMap<String, String>,
-}
-
-fn get() -> String {
-    "GET".into()
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct PlaceEndpoint {
-    #[serde(default = "post")]
-    pub method: String,
-    pub path: String,
-    #[serde(default)]
-    pub body_format: BodyFormat,
-    /// One body per order kind. Placeholders: `{symbol} {side} {qty} {tif} {client_id} {limit} {stop}`.
-    /// A string that is exactly `{qty:number}` becomes a JSON number.
-    pub market: Value,
-    pub limit: Value,
-    pub stop: Value,
-    /// Where the order object is in the reply (default: the whole reply).
-    #[serde(default)]
-    pub at: Option<String>,
-    /// Some brokerages answer a placement with just an id; fetch the order afterwards to see its real state.
-    #[serde(default)]
-    pub refetch: bool,
-}
-
-fn post() -> String {
-    "POST".into()
-}
-
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, Default, PartialEq)]
-#[serde(rename_all = "lowercase")]
-pub enum BodyFormat {
-    #[default]
-    Json,
-    Form,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(deny_unknown_fields)]
-pub struct OrderMap {
-    pub id: String,
-    #[serde(default)]
-    pub client_id: Option<String>,
-    #[serde(default)]
-    pub symbol: Option<String>,
-    #[serde(default)]
-    pub side: Option<String>,
-    #[serde(default)]
-    pub qty: Option<String>,
-    #[serde(default)]
-    pub filled_qty: Option<String>,
-    #[serde(default)]
-    pub avg_price: Option<String>,
-    #[serde(default)]
-    pub fees: Option<String>,
-    pub state: String,
-    #[serde(default)]
-    pub message: Option<String>,
-}
-
-/// The words this brokerage uses for our concepts.
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
-#[serde(deny_unknown_fields)]
-pub struct Vocab {
-    #[serde(default)]
-    pub buy: Option<String>,
-    #[serde(default)]
-    pub sell: Option<String>,
-    #[serde(default)]
-    pub day: Option<String>,
-    #[serde(default)]
-    pub gtc: Option<String>,
-}
-
-impl Spec {
-    /// Parse and check a spec (without reading any environment variables).
-    pub fn parse(v: &Value) -> std::result::Result<Spec, String> {
-        let spec: Spec = serde_json::from_value(v.clone()).map_err(|e| e.to_string())?;
-        spec.check()?;
-        Ok(spec)
-    }
-
-    fn check(&self) -> std::result::Result<(), String> {
-        if self.name.trim().is_empty() || !self.name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
-            return Err("`name` must be letters, digits, `-` or `_`".into());
-        }
-        if !(self.base_url.starts_with("https://") || self.base_url.starts_with("http://")) {
-            return Err("`base_url` must start with https:// or http://".into());
-        }
-        if self.base_url.starts_with("http://") && self.environment == Environment::Live {
-            return Err("a live connection must use https".into());
-        }
-        for (what, e) in [("account", &self.account), ("positions", &self.positions), ("quote", &self.quote), ("cancel_order", &self.cancel_order), ("order", &self.order), ("open_orders", &self.open_orders)] {
-            Method::from_bytes(e.method.to_uppercase().as_bytes()).map_err(|_| format!("`{what}.method` is not an HTTP method"))?;
-        }
-        for k in ["cash"] {
-            if !self.account.map.contains_key(k) {
-                return Err(format!("`account.map` needs `{k}`"));
-            }
-        }
-        for k in ["symbol", "qty"] {
-            if !self.positions.map.contains_key(k) {
-                return Err(format!("`positions.map` needs `{k}`"));
-            }
-        }
-        if !self.quote.map.contains_key("last") && !(self.quote.map.contains_key("bid") && self.quote.map.contains_key("ask")) {
-            return Err("`quote.map` needs `last` (or both `bid` and `ask`)".into());
-        }
-        for needed in ["open", "filled"] {
-            if !self.states.values().any(|s| s.as_str() == needed) {
-                return Err(format!("`states` must map something to `{needed}`"));
-            }
-        }
-        Ok(())
-    }
-
-    /// Names of `${NAME}` placeholders anywhere in the spec.
-    pub fn env_names(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        collect_env(&serde_json::to_value(self).unwrap_or(Value::Null), &mut out);
-        out.sort();
-        out.dedup();
-        out
-    }
-}
-
-pub(crate) fn collect_env(v: &Value, out: &mut Vec<String>) {
-    match v {
-        Value::String(s) => {
-            let mut rest = s.as_str();
-            while let Some(i) = rest.find("${") {
-                let after = &rest[i + 2..];
-                let Some(j) = after.find('}') else { break };
-                out.push(after[..j].to_owned());
-                rest = &after[j + 1..];
-            }
-        }
-        Value::Array(a) => a.iter().for_each(|x| collect_env(x, out)),
-        Value::Object(o) => o.values().for_each(|x| collect_env(x, out)),
-        _ => (),
-    }
-}
-
-pub(crate) fn resolve_env(v: &Value, env: &dyn Fn(&str) -> Option<String>, secrets: &mut Vec<String>) -> std::result::Result<Value, String> {
-    Ok(match v {
-        Value::String(s) => {
-            let mut out = String::new();
-            let mut rest = s.as_str();
-            while let Some(i) = rest.find("${") {
-                out.push_str(&rest[..i]);
-                let after = &rest[i + 2..];
-                let Some(j) = after.find('}') else {
-                    out.push_str(&rest[i..]);
-                    rest = "";
-                    break;
-                };
-                let name = &after[..j];
-                let val = env(name).filter(|v| !v.is_empty()).ok_or_else(|| format!("the environment variable `{name}` is not set"))?;
-                if val.len() >= 4 {
-                    secrets.push(val.clone());
-                }
-                out.push_str(&val);
-                rest = &after[j + 1..];
-            }
-            out.push_str(rest);
-            Value::String(out)
-        }
-        Value::Array(a) => Value::Array(a.iter().map(|x| resolve_env(x, env, secrets)).collect::<std::result::Result<_, _>>()?),
-        Value::Object(o) => Value::Object(o.iter().map(|(k, x)| Ok((k.clone(), resolve_env(x, env, secrets)?))).collect::<std::result::Result<Map<_, _>, String>>()?),
-        other => other.clone(),
-    })
-}
 
 // ---- reply navigation --------------------------------------------------
 
@@ -266,9 +52,9 @@ fn walk<'a>(v: &'a Value, path: &str) -> Option<&'a Value> {
     Some(cur)
 }
 
-/// `a.b|c.d`: the first alternative that is present and not null.
+/// `a.b|c.d`: the first alternative that is present, not null and not an empty string.
 fn pick<'a>(v: &'a Value, path: &str) -> Option<&'a Value> {
-    path.split('|').filter_map(|alt| walk(v, alt)).find(|x| !x.is_null())
+    path.split('|').filter_map(|alt| walk(v, alt)).find(|x| !x.is_null() && x.as_str() != Some(""))
 }
 
 fn number(v: &Value) -> Option<f64> {
@@ -277,7 +63,7 @@ fn number(v: &Value) -> Option<f64> {
         Value::String(s) => s.trim().parse().ok(),
         _ => None,
     }
-    .filter(|x| x.is_finite())
+    .filter(|x: &f64| x.is_finite())
 }
 
 fn text(v: &Value) -> Option<String> {
@@ -293,21 +79,33 @@ fn field_num(v: &Value, map: &BTreeMap<String, String>, key: &str) -> Option<f64
     map.get(key).and_then(|p| pick(v, p)).and_then(number)
 }
 
-/// An array at `path`; a lone object counts as a one-element list and
-/// `null`/missing/"" as an empty one (some APIs do all three).
-fn list_at(v: &Value, path: &Option<String>) -> Vec<Value> {
+fn field_text(v: &Value, map: &BTreeMap<String, String>, key: &str) -> Option<String> {
+    map.get(key).and_then(|p| pick(v, p)).and_then(text)
+}
+
+/// The items at `path`: an array, a lone value (one item), or nothing for
+/// `null`, missing, `"null"` or `""` (some APIs do all of these).
+fn list_at(v: &Value, path: Option<&str>) -> Vec<Value> {
     let target = match path {
         Some(p) => pick(v, p),
         None => Some(v),
     };
     match target {
         Some(Value::Array(a)) => a.clone(),
-        Some(o @ Value::Object(_)) => vec![o.clone()],
+        Some(Value::String(s)) if s == "null" => Vec::new(),
+        Some(x @ (Value::Object(_) | Value::String(_) | Value::Number(_))) => vec![x.clone()],
         _ => Vec::new(),
     }
 }
 
-fn render(template: &str, vars: &BTreeMap<&str, String>) -> std::result::Result<String, String> {
+type Vars = BTreeMap<String, String>;
+
+fn vars<const N: usize>(pairs: [(&str, String); N]) -> Vars {
+    pairs.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()
+}
+
+/// Fill `{name}` placeholders. `{name?}` is empty when the value is missing.
+fn render(template: &str, vars: &Vars) -> std::result::Result<String, String> {
     let mut out = String::new();
     let mut rest = template;
     while let Some(i) = rest.find('{') {
@@ -316,9 +114,12 @@ fn render(template: &str, vars: &BTreeMap<&str, String>) -> std::result::Result<
         let Some(j) = after.find('}') else {
             return Err(format!("unclosed `{{` in `{template}`"));
         };
-        let name = after[..j].trim_end_matches(":number");
+        let raw = &after[..j];
+        let optional = raw.ends_with('?');
+        let name = raw.trim_end_matches('?').trim_end_matches(":number");
         match vars.get(name) {
             Some(v) => out.push_str(v),
+            None if optional => {}
             None => return Err(format!("`{{{name}}}` is not available here (in `{template}`)")),
         }
         rest = &after[j + 1..];
@@ -327,10 +128,18 @@ fn render(template: &str, vars: &BTreeMap<&str, String>) -> std::result::Result<
     Ok(out)
 }
 
-fn render_value(v: &Value, vars: &BTreeMap<&str, String>) -> std::result::Result<Value, String> {
-    Ok(match v {
+/// Render a body template. `None` means "leave this out" (an empty `{name?}`).
+fn render_value(v: &Value, vars: &Vars) -> std::result::Result<Option<Value>, String> {
+    Ok(Some(match v {
         Value::String(s) => {
-            if s.starts_with('{') && s.ends_with(":number}") && s.matches('{').count() == 1 {
+            let single = s.starts_with('{') && s.ends_with('}') && s.matches('{').count() == 1;
+            if single && s.ends_with("?}") {
+                let r = render(s, vars)?;
+                if r.is_empty() {
+                    return Ok(None);
+                }
+                Value::String(r)
+            } else if single && s.ends_with(":number}") {
                 let r = render(s, vars)?;
                 let n: f64 = r.parse().map_err(|_| format!("`{r}` is not a number"))?;
                 json!(n)
@@ -338,10 +147,18 @@ fn render_value(v: &Value, vars: &BTreeMap<&str, String>) -> std::result::Result
                 Value::String(render(s, vars)?)
             }
         }
-        Value::Array(a) => Value::Array(a.iter().map(|x| render_value(x, vars)).collect::<std::result::Result<_, _>>()?),
-        Value::Object(o) => Value::Object(o.iter().map(|(k, x)| Ok((k.clone(), render_value(x, vars)?))).collect::<std::result::Result<Map<_, _>, String>>()?),
+        Value::Array(a) => Value::Array(a.iter().map(|x| render_value(x, vars)).collect::<std::result::Result<Vec<_>, _>>()?.into_iter().flatten().collect()),
+        Value::Object(o) => {
+            let mut out = Map::new();
+            for (k, x) in o {
+                if let Some(x) = render_value(x, vars)? {
+                    out.insert(render(k, vars)?, x);
+                }
+            }
+            Value::Object(out)
+        }
         other => other.clone(),
-    })
+    }))
 }
 
 fn encode(s: &str) -> String {
@@ -360,94 +177,224 @@ fn num_text(x: f64) -> String {
     format!("{x}")
 }
 
-// ---- the broker ---------------------------------------------------------
-
-pub struct RestBroker {
-    spec: Spec,
-    client: Option<Client>,
-    secrets: Vec<String>,
-    headers: BTreeMap<String, String>,
-    base: String,
+fn short(v: &Value) -> String {
+    v.to_string().chars().take(200).collect()
 }
 
-type Vars<'a> = BTreeMap<&'a str, String>;
+/// An underlying's symbol, checked before it goes into a URL.
+fn check_root(underlying: &str) -> Result<()> {
+    if underlying.is_empty() || underlying.len() > 12 || !underlying.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '/') {
+        return Err(BrokerError::rejected(format!("`{underlying}` is not a symbol")));
+    }
+    Ok(())
+}
+
+/// Which way an order moves a position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Intent {
+    OpenLong,
+    CloseLong,
+    OpenShort,
+    CloseShort,
+}
+
+impl Intent {
+    fn of(symbol: &str, side: Side, qty: f64, held: f64) -> Result<Intent> {
+        let eps = 1e-9;
+        match side {
+            Side::Buy if held >= -eps => Ok(Intent::OpenLong),
+            Side::Buy if -held >= qty - eps => Ok(Intent::CloseShort),
+            Side::Sell if held >= qty - eps => Ok(Intent::CloseLong),
+            Side::Sell if held <= eps => Ok(Intent::OpenShort),
+            _ => Err(BrokerError::rejected(format!(
+                "{} {qty} `{symbol}` would cross from {held} through zero; close the position first, then open the new one",
+                side.as_str()
+            ))),
+        }
+    }
+    fn word(self, w: &SideWords) -> Option<&String> {
+        match self {
+            Intent::OpenLong => w.open_long.as_ref(),
+            Intent::CloseLong => w.close_long.as_ref(),
+            Intent::OpenShort => w.open_short.as_ref(),
+            Intent::CloseShort => w.close_short.as_ref(),
+        }
+    }
+    fn describe(self) -> &'static str {
+        match self {
+            Intent::OpenLong => "open a long position",
+            Intent::CloseLong => "close a long position",
+            Intent::OpenShort => "open a short position (a short sale)",
+            Intent::CloseShort => "close a short position",
+        }
+    }
+}
+
+// ---- the broker ---------------------------------------------------------
+
+/// A connection to one brokerage account, driven by its mapping.
+pub struct RestBroker {
+    name: String,
+    environment: Environment,
+    m: Mapping,
+    client: Option<Client>,
+    /// Credential values and their URL-encoded forms, redacted from every message.
+    secrets: Vec<String>,
+    /// `cred.NAME` -> value.
+    creds: Vars,
+    /// Header values, credentials filled in.
+    headers: BTreeMap<String, String>,
+    base: String,
+    urls: BTreeMap<String, String>,
+    /// Contract sizes the brokerage reported, by symbol.
+    sizes: BTreeMap<String, f64>,
+    notes: Vec<String>,
+}
 
 impl RestBroker {
-    /// Build a connection; `env` supplies the `${NAME}` placeholders.
-    pub fn connect(spec: &Value, env: &dyn Fn(&str) -> Option<String>) -> Result<RestBroker> {
+    /// Build a connection; `resolve` reads each credential from the source the user
+    /// named for it (an environment variable or a saved secret). Nothing is sent yet.
+    pub fn connect(spec: &ConnectionSpec, resolve: &dyn Fn(&CredentialRef) -> Option<String>) -> Result<RestBroker> {
+        let m = spec.mapping.clone();
+        let mut creds = Vars::new();
         let mut secrets = Vec::new();
-        let resolved = resolve_env(spec, env, &mut secrets).map_err(|e| BrokerError::new(ErrorKind::Auth, e))?;
-        let spec = Spec::parse(&resolved).map_err(|e| BrokerError::rejected(format!("invalid broker description: {e}")))?;
-        let headers = spec.headers.clone();
-        let base = spec.base_url.trim_end_matches('/').to_owned();
-        Ok(RestBroker { spec, client: None, secrets, headers, base })
+        for (slot, r) in &spec.credentials {
+            let def = m.credentials.get(slot);
+            let label = def.map_or(slot.as_str(), |s| s.label.as_str());
+            let Some(val) = resolve(r).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()) else {
+                return Err(BrokerError::new(ErrorKind::Auth, format!("{} is not set ({label} for connection {})", r.describe(), spec.name())));
+            };
+            if let Some(d) = def {
+                if !d.charset.check(&val) {
+                    return Err(BrokerError::new(ErrorKind::Auth, format!("the value of {} does not look like a {label} for {}", r.describe(), m.api)));
+                }
+            }
+            if def.map_or(true, |d| d.secret) && val.len() >= 4 {
+                secrets.push(encode(&val));
+                secrets.push(val.clone());
+            }
+            creds.insert(format!("cred.{slot}"), val);
+        }
+        secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        secrets.dedup();
+        let headers = m
+            .headers
+            .iter()
+            .map(|(k, v)| Ok((k.clone(), render(v, &creds).map_err(BrokerError::rejected)?)))
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        let (base, urls) = spec.urls();
+        Ok(RestBroker {
+            name: spec.name().to_owned(),
+            environment: spec.environment(),
+            m,
+            client: None,
+            secrets,
+            creds,
+            headers,
+            base,
+            urls,
+            sizes: BTreeMap::new(),
+            notes: Vec::new(),
+        })
     }
 
-    pub fn spec(&self) -> &Spec {
-        &self.spec
+    pub fn mapping(&self) -> &Mapping {
+        &self.m
     }
 
     fn redact(&self, mut s: String) -> String {
         for sec in &self.secrets {
-            s = s.replace(sec, "***");
+            s = s.replace(sec.as_str(), "***");
         }
         s
     }
 
-    fn client(&mut self) -> Result<&Client> {
+    fn client(&mut self) -> Result<Client> {
         if self.client.is_none() {
-            let t = Duration::from_secs(self.spec.timeout_secs.unwrap_or(15).clamp(1, 120));
+            let t = Duration::from_secs(self.m.timeout_secs.unwrap_or(15).clamp(1, 120));
             let c = Client::builder()
                 .timeout(t)
                 .connect_timeout(Duration::from_secs(5))
+                // A redirect could carry the credentials to another host.
                 .redirect(reqwest::redirect::Policy::none())
-                .user_agent("ezt-broker/0.1")
+                .user_agent("ezt-broker/0.2")
                 .build()
                 .map_err(|e| BrokerError::unavailable(format!("http client: {e}")))?;
             self.client = Some(c);
         }
-        Ok(self.client.as_ref().unwrap())
+        Ok(self.client.clone().expect("built above"))
     }
 
-    fn url(&self, path: &str, vars: &Vars, query: &BTreeMap<String, String>) -> Result<String> {
-        let mut enc: Vars = Vars::new();
-        for (k, v) in vars {
-            enc.insert(k, encode(v));
+    fn with_creds(&self, mut v: Vars) -> Vars {
+        for (k, x) in &self.creds {
+            v.insert(k.clone(), x.clone());
         }
-        let mut url = render(path, &enc).map_err(BrokerError::rejected)?;
-        if url.starts_with('/') {
-            url = format!("{}{}", self.base, url);
-        } else if !url.starts_with("http") {
-            url = format!("{}/{}", self.base, url);
+        v
+    }
+
+    /// The full URL: only ever under the environment's base URL or one of its named URLs.
+    fn url(&self, path: &str, v: &Vars, query: &BTreeMap<String, String>) -> Result<String> {
+        let enc: Vars = self.with_creds(v.clone()).into_iter().map(|(k, x)| (k, encode(&x))).collect();
+        let (root, rest) = match path.strip_prefix("{url.") {
+            Some(r) => {
+                let (name, rest) = r.split_once('}').ok_or_else(|| BrokerError::rejected("bad `{url.NAME}` path"))?;
+                (self.urls.get(name).cloned().ok_or_else(|| BrokerError::rejected(format!("no url `{name}`")))?, rest)
+            }
+            None => (self.base.clone(), path),
+        };
+        if !rest.starts_with('/') {
+            return Err(BrokerError::rejected("a mapping path must start with `/`"));
         }
+        let mut url = format!("{}{}", root.trim_end_matches('/'), render(rest, &enc).map_err(BrokerError::rejected)?);
         let mut first = !url.contains('?');
-        for (k, v) in query {
-            let v = render(v, &enc).map_err(BrokerError::rejected)?;
+        for (k, x) in query {
+            let x = render(x, &enc).map_err(BrokerError::rejected)?;
             url.push(if first { '?' } else { '&' });
             first = false;
-            url.push_str(&format!("{}={}", encode(k), v));
+            url.push_str(&format!("{}={}", encode(k), x));
         }
         Ok(url)
     }
 
-    /// One HTTP exchange. GETs are retried once on a transport failure or 5xx.
+    fn error_text(&self, parsed: &Value, raw: &str) -> String {
+        for p in &self.m.error_paths {
+            match pick(parsed, p) {
+                Some(Value::Array(a)) => {
+                    let t: Vec<String> = a.iter().filter_map(text).collect();
+                    if !t.is_empty() {
+                        return t.join("; ").chars().take(300).collect();
+                    }
+                }
+                Some(x) => {
+                    if let Some(t) = text(x) {
+                        return t.chars().take(300).collect();
+                    }
+                }
+                None => {}
+            }
+        }
+        if let Value::String(s) = parsed {
+            return s.chars().take(200).collect();
+        }
+        raw.chars().take(200).collect()
+    }
+
+    /// One HTTP exchange. A read is tried twice on a transport failure or 5xx; a write never is.
     fn send(&mut self, method: &str, url: &str, body: Option<(BodyFormat, Value)>) -> Result<Value> {
         let m = Method::from_bytes(method.to_uppercase().as_bytes()).map_err(|_| BrokerError::rejected("bad method"))?;
         let attempts = if m == Method::GET { 2 } else { 1 };
         let mut last = BrokerError::unavailable("no attempt made");
         for _ in 0..attempts {
-            let headers = self.headers.clone();
-            let client = self.client()?.clone();
+            let client = self.client()?;
             let mut rq = client.request(m.clone(), url);
-            for (k, v) in &headers {
+            for (k, v) in &self.headers {
                 rq = rq.header(k, v);
             }
             if let Some((fmt, b)) = &body {
                 match fmt {
                     BodyFormat::Json => rq = rq.json(b),
                     BodyFormat::Form => {
-                        let pairs: Vec<(String, String)> =
-                            b.as_object().map(|o| o.iter().filter_map(|(k, v)| text(v).map(|t| (k.clone(), t))).collect()).unwrap_or_default();
+                        let pairs: Vec<(String, String)> = b.as_object().map(|o| o.iter().filter_map(|(k, v)| text(v).map(|t| (k.clone(), t))).collect()).unwrap_or_default();
                         rq = rq.form(&pairs);
                     }
                 }
@@ -455,7 +402,7 @@ impl RestBroker {
             let resp = match rq.send() {
                 Ok(r) => r,
                 Err(e) => {
-                    last = BrokerError::unavailable(self.redact(format!("cannot reach the brokerage: {}", e.without_url())));
+                    last = BrokerError::unavailable(self.redact(format!("cannot reach {}: {}", self.name, e.without_url())));
                     continue;
                 }
             };
@@ -465,11 +412,15 @@ impl RestBroker {
             if status.is_success() {
                 return Ok(parsed);
             }
-            let detail = self.redact(error_text(&parsed, &raw));
-            let err = match status.as_u16() {
-                401 => BrokerError::new(ErrorKind::Auth, format!("{status}: {detail}")),
-                429 | 500..=599 => BrokerError::unavailable(format!("{status}: {detail}")),
-                _ => BrokerError::rejected(detail),
+            let detail = self.redact(self.error_text(&parsed, &raw));
+            let err = if self.m.auth_status.contains(&status.as_u16()) {
+                let hint = if self.m.auth_hint.is_empty() { String::new() } else { format!(" ({})", self.m.auth_hint) };
+                BrokerError::new(ErrorKind::Auth, format!("{status}: {detail}{hint}"))
+            } else {
+                match status.as_u16() {
+                    429 | 500..=599 => BrokerError::unavailable(format!("{status}: {detail}")),
+                    _ => BrokerError::rejected(detail),
+                }
             };
             if err.kind == ErrorKind::Unavailable {
                 last = err;
@@ -480,36 +431,82 @@ impl RestBroker {
         Err(last)
     }
 
-    fn call(&mut self, e: &Endpoint, vars: &Vars) -> Result<Value> {
-        let url = self.url(&e.path, vars, &e.query)?;
+    fn call(&mut self, e: &Endpoint, v: &Vars) -> Result<Value> {
+        let url = self.url(&e.path, v, &e.query)?;
         let body = match &e.body {
-            Some(b) => Some((BodyFormat::Json, render_value(b, vars).map_err(BrokerError::rejected)?)),
+            Some(b) => Some((BodyFormat::Json, render_value(b, &self.with_creds(v.clone())).map_err(BrokerError::rejected)?.unwrap_or(Value::Null))),
             None => None,
         };
         self.send(&e.method, &url, body)
     }
 
+    /// The useful part of a reply (`at`), or an error that says the reply was not understood.
+    fn at<'a>(&self, e: &Endpoint, reply: &'a Value, what: &str) -> Result<&'a Value> {
+        match &e.at {
+            Some(p) => pick(reply, p).ok_or_else(|| BrokerError::unavailable(format!("the {what} reply is not understood: {}", self.redact(short(reply))))),
+            None => Ok(reply),
+        }
+    }
+
     fn state_of(&self, raw: &str) -> (OrderState, String) {
-        match self.spec.states.get(&raw.to_lowercase()) {
+        match self.m.states.get(&raw.to_lowercase()) {
             Some(s) => (*s, String::new()),
             None => (OrderState::Open, format!("unrecognised status `{raw}`")),
         }
     }
 
+    fn side_of(&self, raw: &str) -> Side {
+        let x = raw.to_lowercase();
+        if x.contains("sell") || self.m.vocab.sell.as_ref().is_some_and(|s| s.to_lowercase() == x) {
+            Side::Sell
+        } else {
+            Side::Buy
+        }
+    }
+
     fn parse_order(&self, v: &Value, fallback: Option<&OrderRequest>) -> Result<Order> {
-        let m = &self.spec.order_map;
+        let m = &self.m.order_map;
         let s = |p: &Option<String>| p.as_ref().and_then(|p| pick(v, p)).and_then(text);
         let n = |p: &Option<String>| p.as_ref().and_then(|p| pick(v, p)).and_then(number);
-        let id = pick(v, &m.id).and_then(text).ok_or_else(|| BrokerError::unavailable("the brokerage reply has no order id"))?;
+        let id = pick(v, &m.id).and_then(text).ok_or_else(|| BrokerError::unavailable(format!("the brokerage reply has no order id: {}", self.redact(short(v)))))?;
         let raw_state = pick(v, &m.state).and_then(text).unwrap_or_default();
         let (state, mut message) = self.state_of(&raw_state);
         if let Some(extra) = s(&m.message) {
             message = extra;
         }
-        let side = match s(&m.side).map(|x| x.to_lowercase()) {
-            Some(x) if x.contains("sell") || Some(&x) == self.spec.vocab.sell.as_ref().map(|y| y.to_lowercase()).as_ref() => Side::Sell,
-            Some(_) => Side::Buy,
-            None => fallback.map_or(Side::Buy, |f| f.side),
+        let raw_type = s(&m.kind).map(|t| t.to_lowercase());
+        let kind = match raw_type.as_ref().and_then(|t| m.kinds.get(t)).map(String::as_str) {
+            Some("market") => Kind::Market,
+            Some("limit") => Kind::Limit { limit: n(&m.limit_price).unwrap_or(0.0) },
+            Some("stop") => Kind::Stop { stop: n(&m.stop_price).unwrap_or(0.0) },
+            _ => fallback.map_or(Kind::Market, |f| f.kind),
+        };
+        let side = match raw_type.as_ref().and_then(|t| m.net_side.get(t)) {
+            Some(side) => *side,
+            None => match s(&m.side) {
+                Some(x) => self.side_of(&x),
+                None => fallback.map_or(Side::Buy, |f| f.side),
+            },
+        };
+        let gtc = self.m.vocab.gtc.clone().unwrap_or_else(|| "gtc".into()).to_lowercase();
+        let tif = match s(&m.tif).map(|x| x.to_lowercase()) {
+            Some(x) if x == gtc => Tif::Gtc,
+            Some(_) => Tif::Day,
+            None => fallback.map_or(Tif::Day, |f| f.tif),
+        };
+        let legs = match (&m.legs, &m.leg) {
+            (Some(at), Some(lm)) => list_at(v, Some(at))
+                .iter()
+                .map(|l| Leg {
+                    price: lm.price.as_ref().and_then(|p| pick(l, p)).and_then(number).unwrap_or(0.0),
+                    ..Leg::new(
+                        pick(l, &lm.symbol).and_then(text).unwrap_or_default(),
+                        self.side_of(&pick(l, &lm.side).and_then(text).unwrap_or_default()),
+                        pick(l, &lm.qty).and_then(number).unwrap_or(0.0),
+                    )
+                })
+                .collect(),
+            _ => Vec::new(),
         };
         Ok(Order {
             id,
@@ -517,181 +514,416 @@ impl RestBroker {
             symbol: s(&m.symbol).or_else(|| fallback.map(|f| f.symbol.clone())).unwrap_or_default(),
             side,
             qty: n(&m.qty).or_else(|| fallback.map(|f| f.qty)).unwrap_or(0.0),
-            kind: fallback.map_or(Kind::Market, |f| f.kind),
-            tif: fallback.map_or(Tif::Day, |f| f.tif),
+            kind,
+            tif,
             state,
             filled_qty: n(&m.filled_qty).unwrap_or(0.0),
             avg_price: n(&m.avg_price).unwrap_or(0.0),
             fees: n(&m.fees).unwrap_or(0.0),
             message,
-            legs: Vec::new(),
+            legs,
         })
     }
-}
 
-fn error_text(parsed: &Value, raw: &str) -> String {
-    for p in ["message", "error", "errors.error", "fault.faultstring", "detail", "errors[0]"] {
-        if let Some(t) = pick(parsed, p).and_then(text) {
-            return t.chars().take(300).collect();
+    fn check_id(&self, id: &str) -> Result<()> {
+        if id.is_empty() || !self.m.order_id.charset.check(id) {
+            return Err(BrokerError::rejected(format!("`{id}` is not a {} order id", self.m.api)));
         }
-    }
-    raw.chars().take(200).collect()
-}
-
-impl Broker for RestBroker {
-    fn name(&self) -> &str {
-        &self.spec.name
+        Ok(())
     }
 
-    fn environment(&self) -> Environment {
-        self.spec.environment
-    }
-
-    fn find_by_client_id(&mut self, client_id: &str) -> Result<Option<Order>> {
-        // Only a lookup that answers with the order counts; anything else is "cannot tell".
-        let Some(lookup) = self.spec.order_by_client_id.clone() else {
-            return Err(BrokerError::unsupported(format!("{} has no lookup by client id ({client_id})", self.spec.name)));
-        };
-        let found = self.call(&lookup, &Vars::from([("client_id", client_id.to_owned())]))?;
-        let item = lookup.at.as_ref().and_then(|p| pick(&found, p)).unwrap_or(&found);
-        let o = self.parse_order(item, None)?;
-        if o.client_id == client_id {
-            Ok(Some(o))
-        } else {
-            Err(BrokerError::unavailable(format!("the lookup for client id {client_id} answered with another order")))
-        }
-    }
-
-    fn account(&mut self) -> Result<Account> {
-        let e = self.spec.account.clone();
-        let reply = self.call(&e, &Vars::new())?;
-        let v = e.at.as_ref().and_then(|p| pick(&reply, p)).unwrap_or(&reply);
-        let cash = field_num(v, &e.map, "cash").ok_or_else(|| BrokerError::unavailable("the account reply has no cash"))?;
-        let equity = field_num(v, &e.map, "equity").unwrap_or(cash);
-        let buying_power = field_num(v, &e.map, "buying_power").unwrap_or(cash);
-        let currency = e.map.get("currency").and_then(|p| pick(v, p)).and_then(text).unwrap_or_else(|| "USD".into());
-        Ok(Account { cash, equity, buying_power, currency })
-    }
-
-    fn positions(&mut self) -> Result<Vec<Position>> {
-        let e = self.spec.positions.clone();
-        let reply = self.call(&e, &Vars::new())?;
-        let mut out = Vec::new();
-        for item in list_at(&reply, &e.at) {
-            let Some(symbol) = e.map.get("symbol").and_then(|p| pick(&item, p)).and_then(text) else { continue };
-            let qty = field_num(&item, &e.map, "qty").unwrap_or(0.0);
-            if qty.abs() < 1e-12 {
-                continue;
+    fn price(&self, x: f64) -> String {
+        match self.m.price_decimals {
+            Some(d) => {
+                let f = 10f64.powi(d as i32);
+                num_text((x * f).round() / f)
             }
-            out.push(Position {
-                symbol,
-                qty,
-                avg_cost: field_num(&item, &e.map, "avg_cost").unwrap_or(0.0),
-                market_value: field_num(&item, &e.map, "market_value").unwrap_or(0.0),
+            None => num_text(x),
+        }
+    }
+
+    fn tif_word(&self, tif: Tif) -> String {
+        match tif {
+            Tif::Day => self.m.vocab.day.clone().unwrap_or_else(|| "day".into()),
+            Tif::Gtc => self.m.vocab.gtc.clone().unwrap_or_else(|| "gtc".into()),
+        }
+    }
+
+    /// The API's word for this order, reading the position when the mapping tells opening from closing.
+    fn side_word(&self, symbol: &str, side: Side, qty: f64, positions: &[Position]) -> Result<String> {
+        let option = is_option(symbol);
+        let Some(sides) = &self.m.sides else {
+            if option {
+                return Err(BrokerError::unsupported(format!("{} ({}) does not trade options", self.name, self.m.api)));
+            }
+            return Ok(match side {
+                Side::Buy => self.m.vocab.buy.clone().unwrap_or_else(|| "buy".into()),
+                Side::Sell => self.m.vocab.sell.clone().unwrap_or_else(|| "sell".into()),
             });
-        }
-        Ok(out)
+        };
+        let Some(words) = (if option { sides.option.as_ref() } else { sides.equity.as_ref() }) else {
+            return Err(BrokerError::unsupported(format!("{} ({}) does not trade {}", self.name, self.m.api, if option { "options" } else { "shares" })));
+        };
+        let held: f64 = positions.iter().filter(|p| p.symbol == symbol).map(|p| p.qty).sum();
+        let intent = Intent::of(symbol, side, qty, held)?;
+        intent.word(words).cloned().ok_or_else(|| {
+            BrokerError::rejected(format!("{} {qty} `{symbol}` would {}; {} does not do that through this connection", side.as_str(), intent.describe(), self.m.api))
+        })
     }
 
-    fn quote(&mut self, symbol: &str) -> Result<Quote> {
-        let e = self.spec.quote.clone();
-        let vars = Vars::from([("symbol", symbol.to_owned())]);
-        let reply = self.call(&e, &vars)?;
-        let v = e.at.as_ref().and_then(|p| pick(&reply, p)).unwrap_or(&reply);
-        let bid = field_num(v, &e.map, "bid");
-        let ask = field_num(v, &e.map, "ask");
-        let last = field_num(v, &e.map, "last").or_else(|| bid.zip(ask).map(|(b, a)| (b + a) / 2.0)).filter(|x| *x > 0.0);
-        let Some(last) = last else {
-            return Err(BrokerError::unavailable(format!("no price for `{symbol}` in the quote reply")));
-        };
-        Ok(Quote { symbol: symbol.into(), bid: bid.filter(|x| *x > 0.0).unwrap_or(last), ask: ask.filter(|x| *x > 0.0).unwrap_or(last), last })
+    fn quantity(&mut self, req: &OrderRequest) -> Result<f64> {
+        let option = is_option(&req.symbol);
+        let rule = if option { self.m.quantity.option } else { self.m.quantity.equity };
+        let what = if option { "contracts" } else { "shares" };
+        let q = req.qty;
+        if !(q.is_finite() && q > 0.0) {
+            return Err(BrokerError::rejected(format!("invalid quantity {q}")));
+        }
+        match rule {
+            QtyRule::Any => Ok(q),
+            _ if q.fract() == 0.0 => Ok(q),
+            QtyRule::RoundDown if q >= 1.0 => {
+                let w = q.floor();
+                self.notes.push(format!("{} {q} `{}` rounded down to {w}: {} trades whole {what}", req.side.as_str(), req.symbol, self.m.api));
+                Ok(w)
+            }
+            _ => Err(BrokerError::rejected(format!("{} needs a whole number of {what}, not {q}", self.m.api))),
+        }
     }
 
-    fn place_order(&mut self, req: &OrderRequest) -> Result<Order> {
-        if !(req.qty.is_finite() && req.qty > 0.0) {
-            return Err(BrokerError::rejected(format!("invalid quantity {}", req.qty)));
+    /// An order already placed under this (rewritten) client id, if the brokerage can tell.
+    fn lookup(&mut self, cid: &str) -> Result<Option<Order>> {
+        let Some(e) = self.m.order_by_client_id.clone() else {
+            return Err(BrokerError::unsupported(format!("{} cannot look up orders by client id ({cid})", self.name)));
+        };
+        let reply = self.call(&e, &vars([("client_id", cid.to_owned())]))?;
+        match &e.find {
+            Some(field) => {
+                let hit = list_at(&reply, e.at.as_deref()).into_iter().find(|o| pick(o, field).and_then(text).as_deref() == Some(cid));
+                hit.map(|o| self.parse_order(&o, None)).transpose()
+            }
+            None => {
+                let item = self.at(&e, &reply, "lookup")?;
+                let o = self.parse_order(item, None)?;
+                if o.client_id == cid {
+                    Ok(Some(o))
+                } else {
+                    Err(BrokerError::unavailable(format!("the lookup for client id {cid} answered with another order")))
+                }
+            }
         }
-        let p = self.spec.place_order.clone();
-        let voc = &self.spec.vocab;
-        let side = match req.side {
-            Side::Buy => voc.buy.clone().unwrap_or_else(|| "buy".into()),
-            Side::Sell => voc.sell.clone().unwrap_or_else(|| "sell".into()),
-        };
-        let tif = match req.tif {
-            Tif::Day => voc.day.clone().unwrap_or_else(|| "day".into()),
-            Tif::Gtc => voc.gtc.clone().unwrap_or_else(|| "gtc".into()),
-        };
-        let mut vars = Vars::from([
-            ("symbol", req.symbol.clone()),
-            ("side", side),
-            ("qty", num_text(req.qty)),
-            ("tif", tif),
-            ("client_id", req.client_id.clone()),
-        ]);
-        let template = match req.kind {
-            Kind::Market => &p.market,
-            Kind::Limit { limit } => {
-                vars.insert("limit", num_text(limit));
-                &p.limit
+    }
+
+    /// Send an order; shared by single and multi-leg orders.
+    fn submit(&mut self, client_id: &str, cid: &str, s: Submit, body: Value, fallback: Option<&OrderRequest>) -> Result<Order> {
+        if s.lookup_first {
+            if let Some(existing) = self.lookup(cid)? {
+                self.notes.push(format!("order {client_id} was already placed ({} order {}); not sending it again", self.m.api, existing.id));
+                return Ok(Order { client_id: client_id.to_owned(), ..existing });
             }
-            Kind::Stop { stop } => {
-                vars.insert("stop", num_text(stop));
-                &p.stop
-            }
-        };
-        let body = render_value(template, &vars).map_err(BrokerError::rejected)?;
-        let url = self.url(&p.path, &vars, &BTreeMap::new())?;
-        let sent = self.send(&p.method, &url, Some((p.body_format, body)));
-        let reply = match sent {
+        }
+        let url = self.url(&s.path, &Vars::new(), &BTreeMap::new())?;
+        let reply = match self.send(&s.method, &url, Some((s.format, body))) {
             Ok(r) => r,
-            // Unknown outcome (it may have been accepted) or a refusal that could be "already placed":
-            // ask the brokerage whether it knows this client id, and only then give up.
+            // The outcome is unknown (it may have been accepted), or a refusal could
+            // mean "already placed": ask the brokerage whether it knows this client
+            // id before giving up. A placement itself is never sent twice.
             Err(e) if matches!(e.kind, ErrorKind::Unavailable | ErrorKind::Rejected) => {
-                if let Some(lookup) = self.spec.order_by_client_id.clone() {
-                    let v = Vars::from([("client_id", req.client_id.clone())]);
-                    if let Ok(found) = self.call(&lookup, &v) {
-                        let item = lookup.at.as_ref().and_then(|p| pick(&found, p)).unwrap_or(&found);
-                        if let Ok(o) = self.parse_order(item, Some(req)) {
-                            if o.client_id == req.client_id || o.client_id.is_empty() {
-                                return Ok(o);
-                            }
-                        }
+                if self.m.order_by_client_id.is_some() {
+                    if let Ok(Some(o)) = self.lookup(cid) {
+                        self.notes.push(format!("order {client_id}: the reply was lost, but {} has it as order {}", self.m.api, o.id));
+                        return Ok(Order { client_id: client_id.to_owned(), ..o });
                     }
                 }
                 if e.kind == ErrorKind::Unavailable {
-                    return Err(BrokerError::unavailable(format!("{} (the order may or may not have been placed; client id {})", e.message, req.client_id)));
+                    return Err(BrokerError::unavailable(format!("{} (the order may or may not have been placed; client id {client_id})", e.message)));
                 }
                 return Err(e);
             }
             Err(e) => return Err(e),
         };
-        let v = p.at.as_ref().and_then(|a| pick(&reply, a)).unwrap_or(&reply);
-        let placed = self.parse_order(v, Some(req))?;
-        if p.refetch {
-            if let Ok(o) = self.order(&placed.id) {
-                return Ok(Order { client_id: req.client_id.clone(), kind: req.kind, tif: req.tif, symbol: if o.symbol.is_empty() { req.symbol.clone() } else { o.symbol }, qty: if o.qty > 0.0 { o.qty } else { req.qty }, ..o });
+        let v = s.at.as_deref().and_then(|a| pick(&reply, a)).unwrap_or(&reply);
+        let placed = self.parse_order(v, fallback)?;
+        if s.refetch {
+            // The reply is only an acknowledgement: read the order back for its real state.
+            return match self.order(&placed.id) {
+                Ok(o) => Ok(Order { client_id: client_id.to_owned(), ..o }),
+                Err(e) => Err(BrokerError::unavailable(format!("order {} was placed but its state could not be read ({e}); client id {client_id}", placed.id))),
+            };
+        }
+        Ok(Order { client_id: client_id.to_owned(), ..placed })
+    }
+
+    /// The contract size of `symbol`: reported by the brokerage (with the quote) when the
+    /// mapping maps it, else 100 for an option and 1 for a share.
+    fn size_of(&mut self, symbol: &str) -> f64 {
+        if !is_option(symbol) {
+            return 1.0;
+        }
+        if let Some(s) = self.sizes.get(symbol) {
+            return *s;
+        }
+        if self.m.quote.map.contains_key("contract_size") {
+            match self.quote(symbol) {
+                Ok(q) if q.contract_size.is_some() => return q.multiplier(),
+                Ok(_) => {}
+                Err(e) => self.notes.push(format!("could not read the contract size of `{symbol}` ({e}); assuming {CONTRACT_SIZE}")),
             }
         }
-        Ok(placed)
+        CONTRACT_SIZE
+    }
+}
+
+/// Where and how an order is sent.
+struct Submit {
+    method: String,
+    path: String,
+    format: BodyFormat,
+    at: Option<String>,
+    refetch: bool,
+    lookup_first: bool,
+}
+
+impl Broker for RestBroker {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn environment(&self) -> Environment {
+        self.environment
+    }
+
+    fn find_by_client_id(&mut self, client_id: &str) -> Result<Option<Order>> {
+        // A list lookup (`find`) only sees what the brokerage lists (often today's orders).
+        let cid = self.m.client_id.apply(client_id);
+        Ok(self.lookup(&cid)?.map(|o| Order { client_id: client_id.to_owned(), ..o }))
+    }
+
+    fn account(&mut self) -> Result<Account> {
+        let e = self.m.account.clone();
+        let reply = self.call(&e, &Vars::new())?;
+        let v = self.at(&e, &reply, "account")?;
+        let cash = field_num(v, &e.map, "cash").ok_or_else(|| BrokerError::unavailable(format!("the account reply has no cash: {}", self.redact(short(v)))))?;
+        let equity = field_num(v, &e.map, "equity").unwrap_or(cash);
+        let buying_power = field_num(v, &e.map, "buying_power").unwrap_or(cash);
+        let currency = field_text(v, &e.map, "currency").unwrap_or_else(|| "USD".into());
+        Ok(Account { cash, equity, buying_power, currency })
+    }
+
+    fn positions(&mut self) -> Result<Vec<Position>> {
+        let e = self.m.positions.clone();
+        let reply = self.call(&e, &Vars::new())?;
+        let mut out = Vec::new();
+        for item in list_at(&reply, e.at.as_deref()) {
+            let Some(symbol) = field_text(&item, &e.map, "symbol") else { continue };
+            let qty = field_num(&item, &e.map, "qty").unwrap_or(0.0);
+            if qty.abs() < 1e-12 {
+                continue;
+            }
+            // Some APIs give the total cost instead of the price per unit (an option unit is a contract).
+            let avg_cost = match field_num(&item, &e.map, "avg_cost") {
+                Some(a) => a,
+                None => match field_num(&item, &e.map, "cost_basis") {
+                    Some(c) => (c / (qty * self.size_of(&symbol))).abs(),
+                    None => 0.0,
+                },
+            };
+            let market_value = field_num(&item, &e.map, "market_value").unwrap_or(0.0);
+            out.push(Position { symbol, qty, avg_cost, market_value });
+        }
+        Ok(out)
+    }
+
+    fn quote(&mut self, symbol: &str) -> Result<Quote> {
+        let e = self.m.quote.clone();
+        let reply = self.call(&e, &vars([("symbol", symbol.to_owned()), ("underlying", underlying(symbol))]))?;
+        let found;
+        let v = match &e.find {
+            Some(field) => {
+                found = list_at(&reply, e.at.as_deref()).into_iter().find(|q| pick(q, field).and_then(text).as_deref() == Some(symbol));
+                found.as_ref().ok_or_else(|| BrokerError::rejected(format!("{} has no quote for `{symbol}`", self.m.api)))?
+            }
+            None => self.at(&e, &reply, "quote")?,
+        };
+        let bid = field_num(v, &e.map, "bid").filter(|x| *x > 0.0);
+        let ask = field_num(v, &e.map, "ask").filter(|x| *x > 0.0);
+        let last = field_num(v, &e.map, "last").filter(|x| *x > 0.0).or_else(|| bid.zip(ask).map(|(b, a)| (b + a) / 2.0));
+        let Some(last) = last else {
+            return Err(BrokerError::unavailable(format!("no price for `{symbol}` in the quote reply")));
+        };
+        let option = is_option(symbol);
+        let contract_size = field_num(v, &e.map, "contract_size").filter(|x| option && *x > 0.0);
+        let expires_at = field_text(v, &e.map, "expires_at").filter(|_| option);
+        if let Some(s) = contract_size {
+            self.sizes.insert(symbol.to_owned(), s);
+        }
+        Ok(Quote { contract_size, expires_at, ..Quote::new(symbol, bid.unwrap_or(last), ask.unwrap_or(last), last) })
+    }
+
+    fn place_order(&mut self, req: &OrderRequest) -> Result<Order> {
+        let qty = self.quantity(req)?;
+        let option = is_option(&req.symbol);
+        let positions = if self.m.sides.is_some() { self.positions()? } else { Vec::new() };
+        let side = self.side_word(&req.symbol, req.side, qty, &positions)?;
+        let p = self.m.place_order.clone();
+        let voc = &self.m.vocab;
+        let class = if option { voc.option.clone().unwrap_or_else(|| "option".into()) } else { voc.equity.clone().unwrap_or_else(|| "equity".into()) };
+        let cid = self.m.client_id.apply(&req.client_id);
+        let mut v = vars([
+            ("symbol", req.symbol.clone()),
+            ("underlying", underlying(&req.symbol)),
+            ("option_symbol", if option { req.symbol.clone() } else { String::new() }),
+            ("class", class),
+            ("side", side),
+            ("qty", num_text(qty)),
+            ("tif", self.tif_word(req.tif)),
+            ("client_id", cid.clone()),
+        ]);
+        let template = match req.kind {
+            Kind::Market => &p.market,
+            Kind::Limit { limit } => {
+                v.insert("limit".into(), self.price(limit));
+                &p.limit
+            }
+            Kind::Stop { stop } => {
+                v.insert("stop".into(), self.price(stop));
+                &p.stop
+            }
+        };
+        let body = render_value(template, &self.with_creds(v)).map_err(BrokerError::rejected)?.unwrap_or(Value::Null);
+        let fallback = OrderRequest { qty, ..req.clone() };
+        let s = Submit { method: p.method.clone(), path: p.path.clone(), format: p.body_format, at: p.at.clone(), refetch: p.refetch, lookup_first: p.lookup_first };
+        let o = self.submit(&req.client_id, &cid, s, body, Some(&fallback))?;
+        Ok(Order {
+            symbol: if o.symbol.is_empty() { req.symbol.clone() } else { o.symbol },
+            qty: if o.qty > 0.0 { o.qty } else { qty },
+            ..o
+        })
+    }
+
+    fn place_multileg(&mut self, req: &MultiLegRequest) -> Result<Order> {
+        let Some(p) = self.m.place_multileg.clone().filter(|_| self.m.supports_options()) else {
+            return Err(BrokerError::unsupported(format!("{} ({}) does not take multi-leg option orders (client id {})", self.name, self.m.api, req.client_id)));
+        };
+        req.validate()?;
+        let positions = self.positions()?;
+        let cid = self.m.client_id.apply(&req.client_id);
+        let mut v = vars([
+            ("underlying", req.underlying.clone()),
+            ("symbol", req.underlying.clone()),
+            ("class", self.m.vocab.multileg.clone().unwrap_or_else(|| "multileg".into())),
+            ("tif", self.tif_word(req.tif)),
+            ("client_id", cid.clone()),
+        ]);
+        let template = match req.price {
+            NetPrice::Market => &p.market,
+            NetPrice::Debit { price } => {
+                v.insert("price".into(), self.price(price));
+                &p.debit
+            }
+            NetPrice::Credit { price } => {
+                v.insert("price".into(), self.price(price));
+                &p.credit
+            }
+            NetPrice::Even => p.even.as_ref().ok_or_else(|| BrokerError::unsupported(format!("{} takes no even-price spreads", self.m.api)))?,
+        };
+        let v = self.with_creds(v);
+        let mut body = render_value(template, &v).map_err(BrokerError::rejected)?.unwrap_or_else(|| json!({}));
+        let mut legs = Vec::new();
+        for (i, leg) in req.legs.iter().enumerate() {
+            let side = self.side_word(&leg.symbol, leg.side, leg.qty, &positions)?;
+            let mut lv = v.clone();
+            lv.insert("i".into(), i.to_string());
+            lv.insert("leg.symbol".into(), leg.symbol.clone());
+            lv.insert("leg.side".into(), side);
+            lv.insert("leg.qty".into(), num_text(leg.qty));
+            legs.push(render_value(&p.legs.template, &lv).map_err(BrokerError::rejected)?.unwrap_or(Value::Null));
+        }
+        let obj = body.as_object_mut().ok_or_else(|| BrokerError::rejected("a multi-leg body template must be an object"))?;
+        match p.legs.style {
+            LegStyle::Indexed => {
+                for l in legs {
+                    if let Value::Object(o) = l {
+                        obj.extend(o);
+                    }
+                }
+            }
+            LegStyle::Array => {
+                obj.insert(p.legs.field.clone().unwrap_or_default(), Value::Array(legs));
+            }
+        }
+        let s = Submit { method: p.method.clone(), path: p.path.clone(), format: p.body_format, at: p.at.clone(), refetch: p.refetch, lookup_first: p.lookup_first };
+        let o = self.submit(&req.client_id, &cid, s, body, None)?;
+        let kind = match (o.kind, req.price) {
+            (Kind::Market, NetPrice::Debit { price } | NetPrice::Credit { price }) => Kind::Limit { limit: price },
+            (k, _) => k,
+        };
+        let side = match req.price {
+            NetPrice::Credit { .. } => Side::Sell,
+            NetPrice::Debit { .. } => Side::Buy,
+            _ => o.side,
+        };
+        let legs = if o.legs.is_empty() { req.legs.clone() } else { o.legs.clone() };
+        let qty = if o.qty > 0.0 { o.qty } else { req.legs.iter().map(|l| l.qty).fold(0.0, f64::max) };
+        Ok(Order { symbol: req.underlying.clone(), kind, side, legs, qty, ..o })
     }
 
     fn cancel_order(&mut self, id: &str) -> Result<Order> {
-        let e = self.spec.cancel_order.clone();
-        self.call(&e, &Vars::from([("id", id.to_owned())]))?;
+        self.check_id(id)?;
+        let e = self.m.cancel_order.clone();
+        self.call(&e, &vars([("id", id.to_owned())]))?;
         self.order(id)
     }
 
     fn order(&mut self, id: &str) -> Result<Order> {
-        let e = self.spec.order.clone();
-        let reply = self.call(&e, &Vars::from([("id", id.to_owned())]))?;
-        let v = e.at.as_ref().and_then(|p| pick(&reply, p)).unwrap_or(&reply);
+        self.check_id(id)?;
+        let e = self.m.order.clone();
+        let reply = self.call(&e, &vars([("id", id.to_owned())]))?;
+        let v = self.at(&e, &reply, "order")?;
         self.parse_order(v, None)
     }
 
     fn open_orders(&mut self) -> Result<Vec<Order>> {
-        let e = self.spec.open_orders.clone();
+        // Some APIs list the whole day's orders; only the working ones are open.
+        let e = self.m.open_orders.clone();
         let reply = self.call(&e, &Vars::new())?;
-        list_at(&reply, &e.at).iter().map(|v| self.parse_order(v, None)).collect()
+        let all = list_at(&reply, e.at.as_deref()).iter().map(|v| self.parse_order(v, None)).collect::<Result<Vec<_>>>()?;
+        Ok(all.into_iter().filter(|o| !o.state.is_done()).collect())
+    }
+
+    fn option_expirations(&mut self, underlying: &str) -> Result<Vec<String>> {
+        let Some(e) = self.m.option_expirations.clone() else {
+            return Err(BrokerError::unsupported(format!("{} ({}) does not list options (asked for `{underlying}`)", self.name, self.m.api)));
+        };
+        check_root(underlying)?;
+        let reply = self.call(&e, &vars([("underlying", underlying.to_owned()), ("symbol", underlying.to_owned())]))?;
+        if let Some(p) = &e.at {
+            if walk(&reply, p.split('|').next().unwrap_or(p).split('.').next().unwrap_or(p)).is_none() {
+                return Err(BrokerError::unavailable(format!("the expirations reply is not understood: {}", self.redact(short(&reply)))));
+            }
+        }
+        Ok(list_at(&reply, e.at.as_deref()).iter().filter_map(text).filter(|d| crate::options::day_of(d).is_some()).map(|d| d[..10].to_owned()).collect())
+    }
+
+    fn option_strikes(&mut self, underlying: &str, expiry: &str) -> Result<Vec<f64>> {
+        let Some(e) = self.m.option_strikes.clone() else {
+            return Err(BrokerError::unsupported(format!("{} ({}) does not list options (asked for `{underlying}` {expiry})", self.name, self.m.api)));
+        };
+        check_root(underlying)?;
+        if crate::options::day_of(expiry).is_none() {
+            return Err(BrokerError::rejected(format!("`{expiry}` is not a date (YYYY-MM-DD)")));
+        }
+        let reply = self.call(&e, &vars([("underlying", underlying.to_owned()), ("symbol", underlying.to_owned()), ("expiry", expiry[..10].to_owned())]))?;
+        if let Some(p) = &e.at {
+            if walk(&reply, p.split('|').next().unwrap_or(p).split('.').next().unwrap_or(p)).is_none() {
+                return Err(BrokerError::unavailable(format!("the strikes reply is not understood: {}", self.redact(short(&reply)))));
+            }
+        }
+        Ok(list_at(&reply, e.at.as_deref()).iter().filter_map(number).collect())
+    }
+
+    fn drain_notes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notes)
     }
 }
 
@@ -701,44 +933,47 @@ mod tests {
 
     #[test]
     fn paths_alternatives_and_numbers() {
-        let v = json!({"a": {"b": [{"c": "1.5"}, {"c": 2}]}, "n": null, "x": "7"});
+        let v = json!({"a": {"b": [{"c": "1.5"}, {"c": 2}]}, "n": null, "e": "", "x": "7"});
         assert_eq!(pick(&v, "a.b[0].c").and_then(number), Some(1.5));
         assert_eq!(pick(&v, "a.b[1].c").and_then(number), Some(2.0));
-        assert_eq!(pick(&v, "n|x").and_then(number), Some(7.0));
+        assert_eq!(pick(&v, "n|e|x").and_then(number), Some(7.0));
         assert!(pick(&v, "a.b[2].c").is_none());
         assert!(pick(&v, "$").is_some());
     }
 
     #[test]
-    fn lists_accept_arrays_single_objects_and_nothing() {
-        let at = Some("orders.order".to_owned());
-        assert_eq!(list_at(&json!({"orders": {"order": [1, 2]}}), &at).len(), 2);
-        assert_eq!(list_at(&json!({"orders": {"order": {"id": 1}}}), &at).len(), 1);
-        assert_eq!(list_at(&json!({"orders": "null"}), &at).len(), 0);
-        assert_eq!(list_at(&json!([1, 2, 3]), &None).len(), 3);
+    fn lists_accept_arrays_single_items_and_nothing() {
+        let at = Some("orders.order");
+        assert_eq!(list_at(&json!({"orders": {"order": [1, 2]}}), at).len(), 2);
+        assert_eq!(list_at(&json!({"orders": {"order": {"id": 1}}}), at).len(), 1);
+        assert_eq!(list_at(&json!({"orders": {"order": "2025-01-17"}}), at).len(), 1);
+        assert_eq!(list_at(&json!({"orders": "null"}), at).len(), 0);
+        assert_eq!(list_at(&json!([1, 2, 3]), None).len(), 3);
     }
 
     #[test]
-    fn templates_fill_numbers_and_strings_and_complain_about_unknowns() {
-        let vars = Vars::from([("qty", "2.5".to_owned()), ("symbol", "AAPL".to_owned())]);
-        let v = render_value(&json!({"s": "{symbol}", "q": "{qty:number}", "t": "{qty}"}), &vars).unwrap();
-        assert_eq!(v, json!({"s": "AAPL", "q": 2.5, "t": "2.5"}));
-        assert!(render_value(&json!("{limit}"), &vars).is_err());
+    fn templates_fill_numbers_strings_optional_fields_and_complain_about_unknowns() {
+        let v = vars([("qty", "2.5".to_owned()), ("symbol", "AAPL".to_owned()), ("empty", String::new()), ("i", "1".to_owned())]);
+        let out = render_value(&json!({"s": "{symbol}", "q": "{qty:number}", "t": "{qty}", "o": "{empty?}", "m": "{missing?}", "k[{i}]": "x"}), &v).unwrap().unwrap();
+        assert_eq!(out, json!({"s": "AAPL", "q": 2.5, "t": "2.5", "k[1]": "x"}));
+        assert!(render_value(&json!("{limit}"), &v).is_err());
     }
 
     #[test]
-    fn env_placeholders_resolve_and_missing_ones_are_named() {
-        let secrets = &mut Vec::new();
-        let ok = resolve_env(&json!({"h": "Bearer ${TOK}"}), &|n| (n == "TOK").then(|| "abcd1234".to_owned()), secrets).unwrap();
-        assert_eq!(ok, json!({"h": "Bearer abcd1234"}));
-        assert_eq!(secrets, &["abcd1234".to_owned()]);
-        let err = resolve_env(&json!("${NOPE}"), &|_| None, &mut vec![]).unwrap_err();
-        assert!(err.contains("NOPE"));
+    fn open_or_close_is_inferred_and_flips_are_refused() {
+        assert_eq!(Intent::of("X", Side::Buy, 1.0, 0.0).unwrap(), Intent::OpenLong);
+        assert_eq!(Intent::of("X", Side::Buy, 2.0, 3.0).unwrap(), Intent::OpenLong);
+        assert_eq!(Intent::of("X", Side::Buy, 2.0, -2.0).unwrap(), Intent::CloseShort);
+        assert_eq!(Intent::of("X", Side::Sell, 2.0, 2.0).unwrap(), Intent::CloseLong);
+        assert_eq!(Intent::of("X", Side::Sell, 1.0, 0.0).unwrap(), Intent::OpenShort);
+        assert_eq!(Intent::of("X", Side::Sell, 1.0, -1.0).unwrap(), Intent::OpenShort);
+        assert!(Intent::of("X", Side::Sell, 3.0, 2.0).is_err());
+        assert!(Intent::of("X", Side::Buy, 3.0, -2.0).is_err());
     }
 
     #[test]
-    fn specs_are_validated() {
-        assert!(Spec::parse(&json!({"name": "x"})).is_err());
-        assert!(Spec::parse(&json!({"nme": 1})).unwrap_err().contains("unknown field"));
+    fn underlyings_are_checked_before_they_reach_a_url() {
+        assert!(check_root("SPY").is_ok() && check_root("BRK.B").is_ok());
+        assert!(check_root("SPY&x=1").is_err() && check_root("").is_err());
     }
 }

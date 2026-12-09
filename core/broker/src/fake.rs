@@ -356,7 +356,9 @@ fn all_orders(f: &mut Fake) -> Vec<Order> {
 
 fn tradier_order(o: &Order) -> Value {
     json!({
-        "id": o.id.trim_start_matches('P').parse::<u64>().unwrap_or(0), "type": o.kind.describe(), "symbol": o.symbol, "side": o.side.as_str(),
+        "id": o.id.trim_start_matches('P').parse::<u64>().unwrap_or(0), "type": match o.kind { Kind::Market => "market", Kind::Limit { .. } => "limit", Kind::Stop { .. } => "stop" },
+        "price": match o.kind { Kind::Limit { limit } => Some(limit), _ => None }, "stop_price": match o.kind { Kind::Stop { stop } => Some(stop), _ => None },
+        "duration": if o.tif == Tif::Gtc { "gtc" } else { "day" }, "symbol": o.symbol, "side": o.side.as_str(),
         "quantity": o.qty, "status": status_word(Flavor::Tradier, o), "avg_fill_price": o.avg_price, "exec_quantity": o.filled_qty, "tag": o.client_id,
     })
 }
@@ -381,7 +383,8 @@ fn tradier(f: &mut Fake, r: &Req) -> (u16, Value) {
             }
         }
         ("GET", "/orders") => {
-            let items: Vec<Value> = all_orders(f).iter().filter(|o| !o.state.is_done()).map(tradier_order).collect();
+            // like Tradier: the day's orders, done ones included
+            let items: Vec<Value> = all_orders(f).iter().map(tradier_order).collect();
             match items.len() {
                 0 => (200, json!({"orders": "null"})),
                 1 => (200, json!({"orders": {"order": items[0]}})),

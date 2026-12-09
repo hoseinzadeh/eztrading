@@ -1875,9 +1875,16 @@ mod tests {
             let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join("brokers/alpaca-paper.json")).unwrap()).unwrap();
             v["name"] = "real".into();
             v["environment"] = "live".into();
-            v["base_url"] = "https://broker.invalid".into();
+            // a live connection always uses its mapping's hosts: give it a mapping whose live host goes nowhere
+            v.as_object_mut().unwrap().remove("base_url");
+            v["mapping"] = "nowhere".into();
             v["limits"] = serde_json::json!({});
             std::fs::write(dir.path().join("brokers/real.json"), v.to_string()).unwrap();
+            let mut nowhere = bk::mapping::builtin("alpaca").unwrap();
+            nowhere["api"] = "nowhere".into();
+            nowhere["environments"]["live"] = serde_json::json!({"base_url": "https://broker.invalid", "urls": {"data": "https://broker.invalid"}});
+            std::fs::create_dir_all(dir.path().join("brokers/mappings")).unwrap();
+            std::fs::write(dir.path().join("brokers/mappings/nowhere.json"), nowhere.to_string()).unwrap();
             let live = |confirm: Option<&str>, limits: bk::Limits, feed: FeedSpec| {
                 let mut r = request(THRESHOLD, feed);
                 r.execution = Execution::Broker { broker: "real".into(), limits, confirm: confirm.map(str::to_owned) };

@@ -2,13 +2,13 @@
 //!
 //! * [`Broker`] is the one trait the rest of the platform talks to.
 //! * [`PaperBroker`] is a deterministic simulated account used for backtests and paper trading.
-//! * [`RestBroker`] drives any HTTP brokerage from a JSON description (see `docs/brokers.md`).
+//! * [`RestBroker`] drives any HTTP brokerage from a [`Mapping`], a JSON description of its API (see `docs/brokers.md`).
 //! * [`Guarded`] wraps any broker with hard limits and a kill switch.
 //! * [`Recording`] / [`Replay`] make a broker-backed run recoverable after a restart.
-//! * [`TradierBroker`] is a native adapter for Tradier: shares, single options and spreads.
-//! * [`ConnectionSpec`] reads a `brokers/<name>.json` file of either kind.
+//! * [`ConnectionSpec`] is one account: a mapping, paper or live, where each credential comes from, and limits.
 
 mod connection;
+pub mod mapping;
 pub mod fake;
 mod fills;
 mod guard;
@@ -16,17 +16,16 @@ pub mod options;
 mod paper;
 mod record;
 mod rest;
-pub mod tradier;
 mod types;
 
-pub use connection::ConnectionSpec;
+pub use connection::{env_only, read_secret_file, ConnectionSpec, CredentialRef};
+pub use mapping::Mapping;
 pub use fills::{Fill, FillTracker};
 pub use guard::{Guarded, KillSwitch, Limits};
 pub use paper::PaperBroker;
 pub use record::{Call, Recording, Replay, ReplayGate, Sink};
 pub use options::{Leg, MultiLegRequest, NetPrice};
-pub use rest::{RestBroker, Spec};
-pub use tradier::{TradierBroker, TradierSpec};
+pub use rest::RestBroker;
 pub use types::*;
 
 use std::collections::BTreeMap;
