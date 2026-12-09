@@ -81,10 +81,10 @@ impl Brokers {
         serde_json::from_str(&text).map_err(|e| format!("{name}.json is not valid JSON: {e}"))
     }
 
-    pub fn spec(&self, name: &str) -> Result<Spec, String> {
-        let spec = Spec::parse(&self.read(name)?).map_err(|e| format!("{name}.json: {e}"))?;
-        if spec.name != name {
-            return Err(format!("{name}.json: `name` is `{}` but must match the file name", spec.name));
+    pub fn spec(&self, name: &str) -> Result<ConnectionSpec, String> {
+        let spec = ConnectionSpec::parse(&self.read(name)?).map_err(|e| format!("{name}.json: {e}"))?;
+        if spec.name() != name {
+            return Err(format!("{name}.json: `name` is `{}` but must match the file name", spec.name()));
         }
         Ok(spec)
     }
@@ -102,12 +102,12 @@ impl Brokers {
             out.push(match self.spec(&name) {
                 Ok(spec) => {
                     let missing: Vec<String> = spec.env_names().into_iter().filter(|n| (self.env)(n).filter(|v| !v.is_empty()).is_none()).collect();
-                    let live_blocked = spec.environment == Environment::Live && !self.allow_live;
+                    let live_blocked = spec.environment() == Environment::Live && !self.allow_live;
                     BrokerInfo {
-                        host: host_of(&spec.base_url),
-                        description: spec.description.clone(),
-                        environment: Some(spec.environment),
-                        limits: Some(spec.limits.clone()),
+                        host: host_of(&spec.base_url()),
+                        description: spec.description().to_owned(),
+                        environment: Some(spec.environment()),
+                        limits: Some(spec.limits().clone()),
                         ready: missing.is_empty() && !live_blocked,
                         error: live_blocked.then(|| "live trading is disabled; start the server with --allow-live".to_owned()),
                         missing_env: missing,
@@ -121,28 +121,29 @@ impl Brokers {
     }
 
     /// A plain connection (no safety wrapper): only for reads such as the quote feed and the test.
-    pub fn connect(&self, name: &str) -> Result<RestBroker, String> {
+    pub fn connect(&self, name: &str) -> Result<Box<dyn Broker>, String> {
         let raw = self.read(name)?;
         self.spec(name)?;
-        RestBroker::connect(&raw, &*self.env).map_err(|e| e.message)
+        ConnectionSpec::connect(&raw, &*self.env).map_err(|e| e.message)
     }
 
     /// The limits that apply: the connection's own, tightened by the deployment's.
-    pub fn effective_limits(spec: &Spec, asked: &Limits) -> Limits {
+    pub fn effective_limits(spec: &ConnectionSpec, asked: &Limits) -> Limits {
+        let own = spec.limits();
         fn min(a: Option<f64>, b: Option<f64>) -> Option<f64> {
             match (a, b) {
                 (Some(x), Some(y)) => Some(x.min(y)),
                 (x, y) => x.or(y),
             }
         }
-        let symbols = match (&spec.limits.symbols, &asked.symbols) {
+        let symbols = match (&own.symbols, &asked.symbols) {
             (Some(a), Some(b)) => Some(a.iter().filter(|s| b.contains(s)).cloned().collect()),
             (a, b) => a.clone().or_else(|| b.clone()),
         };
         Limits {
-            max_order_value: min(spec.limits.max_order_value, asked.max_order_value),
-            max_position_value: min(spec.limits.max_position_value, asked.max_position_value),
-            max_orders: match (spec.limits.max_orders, asked.max_orders) {
+            max_order_value: min(own.max_order_value, asked.max_order_value),
+            max_position_value: min(own.max_position_value, asked.max_position_value),
+            max_orders: match (own.max_orders, asked.max_orders) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             },
@@ -151,9 +152,9 @@ impl Brokers {
     }
 
     /// Checks everything that has to be true before a deployment may trade through `name`.
-    pub fn check_for_trading(&self, name: &str, asked: &Limits, confirm: Option<&str>) -> Result<(Spec, Limits), String> {
+    pub fn check_for_trading(&self, name: &str, asked: &Limits, confirm: Option<&str>) -> Result<(ConnectionSpec, Limits), String> {
         let spec = self.spec(name)?;
-        if spec.environment == Environment::Live {
+        if spec.environment() == Environment::Live {
             if !self.allow_live {
                 return Err("live trading is disabled: start the server with --allow-live to trade real money".into());
             }
@@ -162,22 +163,23 @@ impl Brokers {
             }
         }
         let limits = Self::effective_limits(&spec, asked);
-        if spec.environment == Environment::Live {
+        if spec.environment() == Environment::Live {
             limits.complete_for_live()?;
         }
         Ok((spec, limits))
     }
 
     /// The broker a deployment trades through: guarded, recorded and able to replay its own history.
-    pub fn trading(&self, name: &str, limits: Limits, sink: Sink, replay: Vec<Call>) -> Result<Box<dyn Broker>, String> {
+    /// After the replayed calls it reaches the real broker only once `gate` is open.
+    pub fn trading(&self, name: &str, limits: Limits, sink: Sink, replay: Vec<Call>, gate: ReplayGate) -> Result<Box<dyn Broker>, String> {
         let raw = self.read(name)?;
         let spec = self.spec(name)?;
-        if spec.environment == Environment::Live && !self.allow_live {
+        if spec.environment() == Environment::Live && !self.allow_live {
             return Err("live trading is disabled: start the server with --allow-live".into());
         }
-        let rest = RestBroker::connect(&raw, &*self.env).map_err(|e| e.message)?;
-        let guarded = Guarded::new(rest, limits, self.kill.clone())?;
-        Ok(Box::new(Replay::new(Recording::new(guarded, sink), replay)))
+        let conn = ConnectionSpec::connect(&raw, &*self.env).map_err(|e| e.message)?;
+        let guarded = Guarded::new(conn, limits, self.kill.clone())?;
+        Ok(Box::new(Replay::gated(Recording::new(guarded, sink), replay, gate)))
     }
 
     /// Read-only checks of a connection. Never places an order.
@@ -196,10 +198,10 @@ impl Brokers {
         };
         let mut conn = None;
         if !step("description and credentials", &mut || {
+            let s = self.spec(name)?;
             let b = self.connect(name)?;
-            let s = b.spec();
-            let env = serde_json::to_value(s.environment).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
-            let d = format!("{} ({env}) at {}", s.name, host_of(&s.base_url));
+            let env = serde_json::to_value(s.environment()).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
+            let d = format!("{} ({env}) at {}", s.name(), host_of(&s.base_url()));
             conn = Some(b);
             Ok(d)
         }) {
@@ -281,9 +283,12 @@ pub(crate) mod tests {
             }
         }
         std::fs::write(dir.path().join("brokers").join(spec_file), v.to_string()).unwrap();
-        let env: EnvFn = Arc::new(|n| match n {
+        let tradier = spec_file.starts_with("tradier");
+        let env: EnvFn = Arc::new(move |n| match n {
             "ALPACA_KEY_ID" => Some("key-123".into()),
             "ALPACA_SECRET_KEY" => Some("secret-456".into()),
+            "TRADIER_TOKEN" if tradier => Some("tok-abcdef".into()),
+            "TRADIER_ACCOUNT" if tradier => Some("ACC1".into()),
             _ => None,
         });
         let b = Brokers::new(dir.path(), false, env);
@@ -305,6 +310,20 @@ pub(crate) mod tests {
         assert!(!t.ready);
         assert_eq!(t.missing_env, ["TRADIER_ACCOUNT", "TRADIER_TOKEN"]);
         assert!(list.iter().find(|i| i.name == "broken").unwrap().error.as_ref().unwrap().contains("not valid JSON"));
+    }
+
+    #[test]
+    fn the_native_tradier_connection_is_listed_and_tested_read_only() {
+        let fake = FakeServer::start(Flavor::Tradier, "tok-abcdef", "ACC1", 7000.0);
+        fake.price("ACME", 20.0);
+        let (_d, b) = workspace_with("tradier-sandbox.json", &fake.url());
+        let info = b.list().into_iter().find(|i| i.name == "tradier-sandbox").unwrap();
+        assert!(info.ready, "{info:?}");
+        assert!(matches!(b.spec("tradier-sandbox").unwrap(), ConnectionSpec::Tradier(_)));
+        let steps = b.test("tradier-sandbox", Some("ACME"));
+        assert!(steps.iter().all(|s| s.ok), "{steps:?}");
+        assert!(steps.iter().any(|s| s.detail.contains("cash 7000")));
+        assert!(fake.requests().iter().all(|r| r.starts_with("GET")), "{:?}", fake.requests());
     }
 
     #[test]

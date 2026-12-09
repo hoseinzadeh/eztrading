@@ -505,7 +505,7 @@ impl Manager {
         let mut warning = None;
         if let Execution::Broker { broker, limits, confirm } = &req.execution {
             let (spec, effective) = self.brokers.check_for_trading(broker, limits, confirm.as_deref()).map_err(LiveError::Invalid)?;
-            if spec.environment == bk::Environment::Live && matches!(req.feed, FeedSpec::Replay { .. } | FeedSpec::Simulated { .. }) {
+            if spec.environment() == bk::Environment::Live && matches!(req.feed, FeedSpec::Replay { .. } | FeedSpec::Simulated { .. }) {
                 return Err(LiveError::Invalid("a connection that trades real money needs real prices: use a broker or Twelve Data feed, not a simulated one".into()));
             }
             // Reach the brokerage once, on a separate unrecorded connection, to check the credentials
@@ -523,7 +523,7 @@ impl Manager {
             fee_bps = 0.0;
             std::fs::create_dir_all(&dir).map_err(|e| LiveError::Internal(format!("cannot create the deployment folder: {e}")))?;
             let sink = call_sink(&dir).map_err(LiveError::Internal)?;
-            trading = Some(self.brokers.trading(broker, effective, sink, vec![]).map_err(LiveError::Invalid)?);
+            trading = Some(self.brokers.trading(broker, effective, sink, vec![], bk::ReplayGate::opened()).map_err(LiveError::Invalid)?);
         }
         let cfg = Config { machine: req.machine.clone(), params: req.params.clone(), initial_cash, fee_bps, risk: risk.clone(), client_prefix: Some(id.clone()) };
         let strategy = Arc::new(strategy);
@@ -630,6 +630,8 @@ impl Manager {
         }
 
         let mut connect_error = None;
+        // Closed until the log has been replayed: re-running old bars must never reach the broker.
+        let gate = bk::ReplayGate::closed();
         let strategy = Arc::new(strategy);
         let mut engine = match &stored.execution {
             Execution::Simulated => Engine::new(strategy, &stored.feed.symbols(), stored.bar_seconds, &cfg),
@@ -637,17 +639,17 @@ impl Manager {
                 let calls: Vec<bk::Call> = entries.iter().filter_map(|e| if let Entry::Call(c) = e { Some(c.clone()) } else { None }).collect();
                 let sink = call_sink(dir)?;
                 let live = match self.brokers.spec(broker) {
-                    Ok(spec) => spec.environment == bk::Environment::Live,
+                    Ok(spec) => spec.environment() == bk::Environment::Live,
                     Err(_) => false,
                 };
                 let effective = self.brokers.spec(broker).map(|spec| Brokers::effective_limits(&spec, limits));
-                let made = effective.and_then(|l| self.brokers.trading(broker, l, sink.clone(), calls.clone()));
+                let made = effective.and_then(|l| self.brokers.trading(broker, l, sink.clone(), calls.clone(), gate.clone()));
                 let b: Box<dyn bk::Broker> = match made {
                     Ok(b) => b,
                     Err(why) => {
                         connect_error = Some(why.clone());
                         let env = if live { bk::Environment::Live } else { bk::Environment::Paper };
-                        Box::new(bk::Replay::new(Disconnected { name: broker.clone(), environment: env, why }, calls))
+                        Box::new(bk::Replay::gated(Disconnected { name: broker.clone(), environment: env, why }, calls, gate.clone()))
                     }
                 };
                 Engine::with_broker(strategy, &stored.feed.symbols(), stored.bar_seconds, &cfg, b)
@@ -684,9 +686,13 @@ impl Manager {
                 }
             }
         }
-        if let Some(e) = replay_error {
-            stored.status = Status::Error;
-            stored.reason = format!("replaying the log failed: {e}");
+        match replay_error {
+            Some(e) => {
+                // The gate stays closed: this deployment cannot reach the broker.
+                stored.status = Status::Error;
+                stored.reason = format!("replaying the log failed: {e}");
+            }
+            None => gate.open(),
         }
         let was_running = stored.status == Status::Running;
         if !stored.status.is_final() {
@@ -815,8 +821,13 @@ impl Inner {
         if let Some(limit) = self.stored.max_drawdown_pct {
             if report.drawdown_pct >= limit && !self.dd_breached {
                 self.dd_breached = true;
-                let msg = format!("max drawdown {limit}% reached ({:.2}%): closing all positions and pausing", report.drawdown_pct);
+                let msg = format!("max drawdown {limit}% reached ({:.2}%): cancelling working orders, closing all positions and pausing", report.drawdown_pct);
                 self.event("risk", msg.clone(), None);
+                // Working orders go first, so a resting order cannot fill after the close.
+                if let Err(e) = self.cancel_working("the drawdown limit") {
+                    self.set_status(Status::Error, &e);
+                    return;
+                }
                 match self.flatten_inner() {
                     Ok(()) => self.set_status(Status::Paused, &format!("paused by the drawdown limit ({limit}%)")),
                     Err(e) => self.set_status(Status::Error, &e),
@@ -836,6 +847,18 @@ impl Inner {
         let (n, notes) = self.engine.cancel_all_orders().map_err(|e| e.to_string())?;
         for note in notes {
             self.event("warning", note, None);
+        }
+        Ok(n)
+    }
+
+    /// Cancels working orders at the broker, if this deployment trades through one.
+    fn cancel_working(&mut self, why: &str) -> Result<usize, String> {
+        if !matches!(self.stored.execution, Execution::Broker { .. }) {
+            return Ok(0);
+        }
+        let n = self.cancel_inner().map_err(|e| format!("cancelling working orders for {why} failed: {e}"))?;
+        if n > 0 {
+            self.event("cancel", format!("{why}: cancelled {n} working order(s)"), None);
         }
         Ok(n)
     }
@@ -979,12 +1002,18 @@ impl Deployment {
     pub fn pause(&self) -> Result<(), LiveError> {
         let mut g = self.lock();
         match g.stored.status {
-            Status::Running => {
-                g.set_status(Status::Paused, "paused by the user");
-                g.event("paused", "paused by the user (the bar in flight, if any, is still processed)".into(), None);
+            Status::Running | Status::Paused => {
+                if g.stored.status == Status::Running {
+                    g.set_status(Status::Paused, "paused by the user");
+                    g.event("paused", "paused by the user (the bar in flight, if any, is still processed)".into(), None);
+                }
+                // A paused strategy cannot manage its orders, so none are left working at the broker.
+                if let Err(e) = g.cancel_working("pause") {
+                    g.event("risk", format!("{e}; orders may still be working at the broker, check the account"), None);
+                    return Err(LiveError::Internal(e));
+                }
                 Ok(())
             }
-            Status::Paused => Ok(()),
             _ => Err(LiveError::Conflict("a finished deployment cannot be paused".into())),
         }
     }
@@ -1047,11 +1076,19 @@ impl Deployment {
         if g.stored.status.is_final() {
             return Ok(());
         }
+        // Nothing may stay working at the broker once the deployment is over.
+        let cancelled = g.cancel_working("stop");
         if flatten {
+            cancelled.clone().map_err(LiveError::Internal)?;
             g.flatten_inner().map_err(LiveError::Internal)?;
         }
         g.set_status(Status::Stopped, "stopped by the user");
         g.event("stopped", if flatten { "stopped; positions were closed first".into() } else { "stopped; positions were left open".into() }, None);
+        if let Err(e) = cancelled {
+            // The strategy is stopped either way; say loudly that orders may be left behind.
+            g.event("risk", format!("{e}; orders may still be working at the broker, check the account"), None);
+            return Err(LiveError::Internal(e));
+        }
         Ok(())
     }
 
@@ -1627,6 +1664,28 @@ mod tests {
         }
 
         #[test]
+        fn a_strategy_trades_through_the_native_tradier_adapter_in_whole_shares() {
+            let fake = FakeServer::start(Flavor::Tradier, "tok-abcdef", "ACC1", 50_000.0);
+            fake.price("ACME", 100.0);
+            let (dir, brokers) = workspace_with("tradier-sandbox.json", &fake.url());
+            let m = Manager::open_with(dir.path(), Arc::new(brokers)).unwrap();
+            let feed = FeedSpec::Broker { broker: "tradier-sandbox".into(), symbols: vec!["ACME".into()], tick_ms: 250 };
+            let mut r = request(THRESHOLD, feed);
+            r.execution = Execution::Broker { broker: "tradier-sandbox".into(), limits: bk::Limits::default(), confirm: None };
+            let s = m.deploy(r).unwrap();
+            assert_eq!(s.environment, Some(bk::Environment::Paper));
+            let dep = m.get(&s.id).unwrap();
+            wait_until("first bars", || bars(&dep) >= 2);
+            fake.price("ACME", 90.0);
+            wait_until("the buy to reach Tradier", || held(&fake) > 0.0);
+            assert_eq!(held(&fake), 5.0, "500 / 90 = 5.55 shares, rounded down to whole shares");
+            fake.price("ACME", 110.0);
+            wait_until("the sale", || held(&fake) == 0.0);
+            assert!(fake.cash() > 50_000.0);
+            m.shutdown();
+        }
+
+        #[test]
         fn after_a_restart_the_strategy_is_rebuilt_from_its_log_without_sending_anything_again() {
             let (fake, dir, m) = setup();
             let s = m.deploy(broker_request(THRESHOLD, bk::Limits::default())).unwrap();
@@ -1728,6 +1787,29 @@ mod tests {
             assert!(e.to_string().contains("kill switch"), "{e}");
             m.brokers().kill_switch().reset();
             assert_eq!(m.resume(&s.id).unwrap().status, Status::Running);
+            m.shutdown();
+        }
+
+        #[test]
+        fn pausing_and_stopping_cancel_working_orders_at_the_brokerage() {
+            let (fake, _dir, m) = setup();
+            let working = |dep: &Arc<Deployment>| dep.detail(&Cursor::default()).broker.map_or(0, |b| b.working_orders);
+            let s = m.deploy(broker_request(BRACKET, bk::Limits::default())).unwrap();
+            let dep = m.get(&s.id).unwrap();
+            wait_until("a resting limit order", || working(&dep) == 1);
+            dep.pause().unwrap();
+            assert_eq!(dep.status(), Status::Paused);
+            assert_eq!(working(&dep), 0, "a paused strategy leaves nothing working");
+            assert_eq!(fake.requests().iter().filter(|r| r.starts_with("DELETE")).count(), 1, "cancelled at the brokerage");
+
+            let s = m.deploy(broker_request(BRACKET, bk::Limits::default())).unwrap();
+            let dep = m.get(&s.id).unwrap();
+            wait_until("a resting limit order", || working(&dep) == 1);
+            dep.stop(false).unwrap();
+            assert_eq!(dep.status(), Status::Stopped);
+            assert_eq!(working(&dep), 0, "a stopped strategy leaves nothing working");
+            assert_eq!(fake.requests().iter().filter(|r| r.starts_with("DELETE")).count(), 2);
+            assert!(fake.positions().is_empty(), "positions were not touched");
             m.shutdown();
         }
 

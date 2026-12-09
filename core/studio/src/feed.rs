@@ -189,7 +189,7 @@ pub fn open_with(spec: &FeedSpec, bar_secs: f64, brokers: Option<&crate::brokers
         }
         FeedSpec::Broker { broker, symbols, .. } => {
             let reg = brokers.ok_or("broker quote feeds are not available here")?;
-            Box::new(BrokerFeed { broker: Box::new(reg.connect(broker)?), symbols: symbols.clone() })
+            Box::new(BrokerFeed { broker: reg.connect(broker)?, symbols: symbols.clone() })
         }
     })
 }

@@ -892,6 +892,7 @@ impl<'a> Interp<'a> {
                     avg_price: 0.0,
                     fees: 0.0,
                     message: e.message,
+                    legs: Vec::new(),
                 };
                 self.remember(&o);
                 self.st.placed.push(format!("{} {qty} {sym} ({}) was refused: {}", side.as_str().to_uppercase(), kind.describe(), o.message));
@@ -986,6 +987,7 @@ impl<'a> Interp<'a> {
                 avg_price: 0.0,
                 fees: 0.0,
                 message: why.to_owned(),
+                legs: Vec::new(),
         };
         self.remember(&o);
         id

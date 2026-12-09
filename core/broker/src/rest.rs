@@ -193,7 +193,7 @@ impl Spec {
     }
 }
 
-fn collect_env(v: &Value, out: &mut Vec<String>) {
+pub(crate) fn collect_env(v: &Value, out: &mut Vec<String>) {
     match v {
         Value::String(s) => {
             let mut rest = s.as_str();
@@ -210,7 +210,7 @@ fn collect_env(v: &Value, out: &mut Vec<String>) {
     }
 }
 
-fn resolve_env(v: &Value, env: &dyn Fn(&str) -> Option<String>, secrets: &mut Vec<String>) -> std::result::Result<Value, String> {
+pub(crate) fn resolve_env(v: &Value, env: &dyn Fn(&str) -> Option<String>, secrets: &mut Vec<String>) -> std::result::Result<Value, String> {
     Ok(match v {
         Value::String(s) => {
             let mut out = String::new();
@@ -524,6 +524,7 @@ impl RestBroker {
             avg_price: n(&m.avg_price).unwrap_or(0.0),
             fees: n(&m.fees).unwrap_or(0.0),
             message,
+            legs: Vec::new(),
         })
     }
 }
@@ -544,6 +545,21 @@ impl Broker for RestBroker {
 
     fn environment(&self) -> Environment {
         self.spec.environment
+    }
+
+    fn find_by_client_id(&mut self, client_id: &str) -> Result<Option<Order>> {
+        // Only a lookup that answers with the order counts; anything else is "cannot tell".
+        let Some(lookup) = self.spec.order_by_client_id.clone() else {
+            return Err(BrokerError::unsupported(format!("{} has no lookup by client id ({client_id})", self.spec.name)));
+        };
+        let found = self.call(&lookup, &Vars::from([("client_id", client_id.to_owned())]))?;
+        let item = lookup.at.as_ref().and_then(|p| pick(&found, p)).unwrap_or(&found);
+        let o = self.parse_order(item, None)?;
+        if o.client_id == client_id {
+            Ok(Some(o))
+        } else {
+            Err(BrokerError::unavailable(format!("the lookup for client id {client_id} answered with another order")))
+        }
     }
 
     fn account(&mut self) -> Result<Account> {

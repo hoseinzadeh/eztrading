@@ -10,7 +10,8 @@ for a brokerage with a conventional HTTP API.
 >
 > * Everything here was tested against **local imitations** of two brokerage APIs
 >   (`ezt-fakebroker`), never against a real brokerage. The shipped `alpaca-paper`
->   and `tradier-sandbox` descriptions were written from those services' public
+>   description and the native Tradier adapter (`tradier-sandbox`, see
+>   [tradier.md](tradier.md)) were written from those services' public
 >   documentation and are **unverified**. Use the **Test** button, then the paper
 >   or sandbox environment, before trusting any connection.
 > * Real-money connections are off by default and need four separate things (see
@@ -128,7 +129,7 @@ a connection could point the server at any URL). Example (abridged from
   `"null"`, since some APIs answer all three.
 * **Order bodies**: one template per order kind. `"{qty:number}"` (the whole
   string) becomes a JSON number. `"body_format": "form"` sends form-encoded data
-  (see [`brokers/tradier-sandbox.json`](../brokers/tradier-sandbox.json)).
+  (see [`core/broker/tests/fixtures/tradier-rest.json`](../core/broker/tests/fixtures/tradier-rest.json)).
   `"refetch": true` reads the order back after placing it, for APIs that answer
   with just an id.
 * **`states`** maps the brokerage's status words (lower-cased) to ours.
@@ -141,7 +142,8 @@ a connection could point the server at any URL). Example (abridged from
 Not supported by the description format: OAuth flows that need a browser or token
 refresh, websockets/streaming, FIX, multi-leg and options orders, fractional
 price increments or exchange-specific rules. For those, implement the `Broker`
-trait in `core/broker` (about eight methods).
+trait in `core/broker` (about eight methods) and give the connection file an
+`"adapter"` name, as Tradier does (`"adapter": "tradier"`, [tradier.md](tradier.md)).
 
 ## Safety
 
@@ -152,8 +154,10 @@ Several layers, all enforced by the server outside the strategy:
 | Connection `limits` + the Deploy dialog | `max_order_value`, `max_position_value`, `max_orders`, `symbols`. Both apply and the **stricter** wins; a deployment can tighten a connection's limits but never loosen them. A breach is refused before any request is sent. |
 | Kill switch | Global. While on, no deployment can **buy**; selling and cancelling still work so positions can be closed. |
 | Emergency stop | Kill switch on, every brokerage deployment paused, its working orders cancelled. Positions stay open; use **Flatten** per deployment to close them. Resuming is refused until the kill switch is turned off. |
-| Max drawdown | Closes positions and pauses (as for any deployment). |
-| Sizing | Buys are cut to the account's buying power; sells to what the strategy holds (no accidental shorting). |
+| Pause, stop | Working orders at the brokerage are cancelled first, so nothing a strategy can no longer manage is left resting. Positions are left alone unless you choose to close them. |
+| Max drawdown | Cancels working orders, closes positions and pauses (as for any deployment). |
+| Sizing | Buys are cut to the account's buying power; sells to what the strategy holds (no accidental shorting). The guard also refuses any sell larger than what the account holds **minus sells already working**, so two resting exits for the same shares (a stop and a take-profit) cannot both be placed: the second is refused. Use one exit at a time until one-cancels-other orders are supported. |
+| Options | Values are per contract (× 100); uncovered short options are refused; spreads must cover every short leg ([tradier.md](tradier.md#safety-checks-for-options)). |
 | No silent retries | Only reads are retried (once). An order is never re-sent unless the brokerage confirms it does not have it. |
 
 Limits apply per run of the server: after a restart `max_orders` counts from
@@ -182,9 +186,13 @@ brokerage and its answer is written to the deployment's `log.jsonl` next to the
 bars. After a restart the engine is rebuilt by replaying the bars with those
 **recorded answers**, so nothing is sent again and the strategy is back in the
 same state with the same positions and orders. If the log ends in the middle of a
-wake-up (a crash between sending an order and writing its answer), the unrecorded
-call is made for real with the same client id, and the adapter asks the
-brokerage whether it already has it. If the strategy now asks for something
+wake-up (a crash between sending an order and writing its answer), the replay
+**never sends it again**: it looks the order up by its client id, and uses it if
+the brokerage has it. If the brokerage has no such order, or cannot look orders
+up by client id, nothing is sent and the deployment stops with an error asking
+you to check the account. Reads and cancels past the end of the log still go
+through, since they cannot add risk. Only once the whole log has replayed does
+the deployment talk to the brokerage normally. If the strategy now asks for something
 different from what was recorded the deployment stops with "restart recovery
 diverged" rather than guess. If the credentials are missing after a restart, the
 deployment is restored (state from the log) but stays paused, saying why.

@@ -104,6 +104,9 @@ pub struct Order {
     pub fees: f64,
     #[serde(default)]
     pub message: String,
+    /// The legs of a multi-leg option order (empty for a single order).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub legs: Vec<crate::options::Leg>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
