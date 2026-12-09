@@ -74,9 +74,10 @@ struct Args {
     #[arg(long)]
     allow_live: bool,
 
-    /// Import brokerage mappings and connections from a JSON file, or from every .json file in a
-    /// folder, into the configuration store before starting (they replace ones of the same name).
-    /// Nothing is built in: see examples/brokers/ and docs/brokers.md. May be repeated.
+    /// Import brokerage mappings and connections from a JSON file (`eztrading-config` format), or
+    /// from every .json file in a folder, before starting: into the database with --db-url, into
+    /// the workspace otherwise. They replace ones of the same name. Nothing is built in: see
+    /// examples/brokers/ and docs/brokers.md. May be repeated.
     #[arg(long = "import", value_name = "PATH")]
     import: Vec<PathBuf>,
 }
@@ -95,11 +96,12 @@ async fn main() -> std::io::Result<()> {
     server::prepare_workspace(&args.dir)?;
 
     let env: studio::settings::EnvFn = Arc::new(|name: &str| std::env::var(name).ok());
-    let settings = match &args.db_url {
-        Some(url) => {
-            let cfg = com::db::DbConfig::from_url(url).and_then(|c| c.normalized()).map_err(other)?;
-            studio::db_settings::open_in_database(&cfg, env).map_err(other)?
-        }
+    let db = match &args.db_url {
+        Some(url) => Some(com::db::DbConfig::from_url(url).and_then(|c| c.normalized()).map_err(other)?),
+        None => None,
+    };
+    let settings = match &db {
+        Some(cfg) => studio::db_settings::open_in_database(cfg, env).map_err(other)?,
         None => Settings::open(&args.dir, env).map_err(other)?,
     };
     println!("Settings are kept in {}", settings.storage());
@@ -174,10 +176,15 @@ async fn main() -> std::io::Result<()> {
         }
     };
 
-    let brokers = studio::brokers::Brokers::from_process_env(&args.dir, args.allow_live);
+    // Mappings are records in the database (or files in the workspace without one); brokerage
+    // connections are a section of Settings.
+    let brokers = match &db {
+        Some(cfg) => studio::brokers::Brokers::in_database(cfg, settings.clone(), args.allow_live).map_err(other)?,
+        None => studio::brokers::Brokers::from_process_env(&args.dir, settings.clone(), args.allow_live),
+    };
     for path in &args.import {
         let docs = studio::config_store::read_import(path, brokers.max_document_bytes()).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-        let r = brokers.import(&docs);
+        let r = brokers.import_files(&docs);
         println!("Imported from {}: {} mapping(s), {} connection(s)", path.display(), r.mappings.len(), r.connections.len());
         for e in &r.errors {
             eprintln!("warning: not imported: {e}");
@@ -185,7 +192,7 @@ async fn main() -> std::io::Result<()> {
     }
     if brokers.list().is_empty() && brokers.mappings().is_empty() && args.dir.join("brokers").is_dir() {
         eprintln!(
-            "note: brokerage setups are no longer read from {0}; import them once with --import {0}/mappings --import {0}",
+            "note: brokerage setups are no longer read from {0}; import them once with --import {0}/mappings --import {0}, or set them up in Settings",
             args.dir.join("brokers").display()
         );
     }

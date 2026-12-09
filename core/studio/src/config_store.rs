@@ -1,18 +1,19 @@
-//! Where configuration documents live: brokerage mappings and connections (and anything
-//! else described as named JSON documents of a kind).
+//! Where configuration documents live, such as brokerage mappings: named JSON documents of a
+//! kind.
 //!
 //! Nothing is built in. Studio starts with an empty store, and documents get there by
 //! importing JSON files (`ezt-studio --import <file or folder>`, or `POST
-//! /api/brokers/import`) or from the dashboard. Code only talks to [`ConfigStore`], so the
-//! database layer can take over by implementing it; until then [`FileConfig`] keeps the
-//! documents in one JSON file in the workspace's `.studio/` folder.
+//! /api/brokers/import`) or from the dashboard. Code only talks to [`ConfigStore`]:
+//! [`DbConfigStore`] keeps the documents as records in the platform database (`--db-url`), shared
+//! with the servers and with `ezt-db import`; without a database, [`FileConfig`] keeps them in
+//! one JSON file in the workspace's `.studio/` folder.
 
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-/// Named JSON documents, grouped by kind (`broker_mapping`, `broker_connection`, ...).
+/// Named JSON documents, grouped by kind (`broker_mapping`, ...).
 pub trait ConfigStore: Send + Sync {
     /// The names of every document of `kind`, sorted.
     fn list(&self, kind: &str) -> Result<Vec<String>, String>;
@@ -131,6 +132,55 @@ impl ConfigStore for FileConfig {
     }
 }
 
+/// Records in the platform database (`com::db`): a document is the body of the record with that
+/// kind and name, checked by the kind's registered validator when saved.
+pub struct DbConfigStore {
+    db: Mutex<Box<dyn com::db::Store>>,
+    place: String,
+}
+
+impl DbConfigStore {
+    /// Opens the database a config describes (creating its tables if needed).
+    pub fn open(cfg: &com::db::DbConfig) -> Result<Self, String> {
+        let db = com::db::open(cfg).map_err(|e| format!("cannot open the database {}: {e}", cfg.to_url()))?;
+        Ok(Self::new(db, cfg.to_url()))
+    }
+
+    /// `place` says where the database is, for [`ConfigStore::describe`] (no password).
+    pub fn new(db: Box<dyn com::db::Store>, place: String) -> Self {
+        Self { db: Mutex::new(db), place }
+    }
+
+    fn db(&self) -> std::sync::MutexGuard<'_, Box<dyn com::db::Store>> {
+        self.db.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+impl ConfigStore for DbConfigStore {
+    fn list(&self, kind: &str) -> Result<Vec<String>, String> {
+        let mut names: Vec<String> = self.db().config_list(Some(kind)).map_err(|e| e.to_string())?.into_iter().map(|r| r.name).collect();
+        names.sort();
+        Ok(names)
+    }
+
+    fn get(&self, kind: &str, name: &str) -> Result<Option<Value>, String> {
+        Ok(self.db().config_get(kind, name).map_err(|e| e.to_string())?.map(|r| r.body))
+    }
+
+    fn put(&self, kind: &str, name: &str, doc: &Value) -> Result<(), String> {
+        let mut db = self.db();
+        com::db::Configs::new(db.as_mut()).put(kind, name, doc, None).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    fn delete(&self, kind: &str, name: &str) -> Result<bool, String> {
+        self.db().config_delete(kind, name).map_err(|e| e.to_string())
+    }
+
+    fn describe(&self) -> String {
+        format!("the database {}", self.place)
+    }
+}
+
 /// Reads the JSON documents to import from a file or every `*.json` file in a folder (not
 /// its subfolders). A file may hold one document or a list of them.
 pub fn read_import(path: &Path, max_bytes: u64) -> Result<Vec<Value>, String> {
@@ -182,10 +232,13 @@ mod tests {
     }
 
     #[test]
-    fn memory_and_file_stores_behave_alike() {
+    fn memory_file_and_database_stores_behave_alike() {
         exercise(&MemoryConfig::new());
         let dir = tempfile::tempdir().unwrap();
         exercise(&FileConfig::in_workspace(dir.path()));
+        let cfg = com::db::DbConfig::from_url(&format!("sqlite://{}/ez.db", dir.path().display())).unwrap().normalized().unwrap();
+        exercise(&DbConfigStore::open(&cfg).unwrap());
+        assert_eq!(DbConfigStore::open(&cfg).unwrap().list("a").unwrap(), ["y"]);
         // what was saved is there for the next server
         let again = FileConfig::in_workspace(dir.path());
         assert_eq!(again.list("a").unwrap(), ["y"]);

@@ -72,11 +72,11 @@ Fields of kind `secret` (API keys, passwords, tokens) are handled differently fr
   address. The same rule applies to the **Test** button.
 * **Not logged.** Secrets are never printed, and test results are scrubbed of them.
 
-**Saved secrets by id.** Code that refers to a secret by name rather than through a field (a
-brokerage connection's `{"store": "tradier-token"}`) reads it from **Settings → Saved secrets**,
-kept in the same owner-only `secrets.toml`. They are write-only too: the page lists the ids, never
-the values. In Rust, `settings.secret_store()` is the lookup function to hand over (for brokers,
-`Brokers::with_secret_store`).
+**Saved secrets by id.** Code that refers to a secret by name rather than through a field reads
+it from **Settings → Saved secrets**, kept in the same owner-only `secrets.toml`. They are
+write-only too: the page lists the ids, never the values. In Rust, `settings.secret_store()` is
+the lookup function to hand over. (Brokerage accounts don't need this: they are connections in
+the **Brokerage accounts** section, so their keys are secret fields like any other.)
 
 Secrets are not encrypted at rest: the protection is the file's permissions, the same as an
 `~/.ssh` key or a `.env` file. If you need more, use `${NAME}` references and keep the values in

@@ -700,14 +700,13 @@ impl Mapping {
             .credentials
             .iter()
             .map(|(k, s)| {
-                let sources: &[&str] = if s.secret { &["env", "file", "store"] } else { &["value", "env", "file", "store"] };
-                let help = if s.secret {
-                    let where_ = "Kept in the server's environment, a file on the server or its saved secrets; never in the connection file and never shown again";
-                    if s.help.is_empty() { format!("{where_}.") } else { format!("{}. {where_}.", s.help.trim_end_matches('.')) }
-                } else {
-                    s.help.clone()
-                };
-                json!({"key": format!("credentials.{k}"), "label": s.label, "kind": if s.secret { "secret" } else { "text" }, "required": !s.optional, "help": help, "sources": sources})
+                // Every credential is kept like a secret (an account number too): saved encrypted
+                // and never shown again, or read from an environment variable of the server.
+                let where_ = "Saved encrypted and never shown again; or type ${NAME} to read the server's environment variable NAME";
+                let help = if s.help.is_empty() { format!("{where_}.") } else { format!("{}. {where_}.", s.help.trim_end_matches('.')) };
+                // Not `required`: a connection can be saved before its keys are at hand; it is listed as
+                // not ready until they are.
+                json!({"key": format!("credentials.{k}"), "label": s.label, "kind": "secret", "required": false, "needed": !s.optional, "help": help})
             })
             .collect();
         json!({
@@ -734,7 +733,7 @@ pub fn common_fields() -> Value {
         {"key": "environment", "label": "Environment", "kind": "select", "required": true, "default": "paper", "options": ["paper", "live"], "help": "Paper uses the brokerage's test money. Live is real money and also needs the server's --allow-live and the two value limits"},
         {"key": "limits.max_order_value", "label": "Largest single order (account currency)", "kind": "number", "required": false, "required_for_live": true, "help": "Required for live"},
         {"key": "limits.max_position_value", "label": "Largest position after a fill", "kind": "number", "required": false, "required_for_live": true, "help": "Required for live"},
-        {"key": "limits.max_orders", "label": "Most orders per deployment", "kind": "number", "required": false, "help": ""},
+        {"key": "limits.max_orders", "label": "Most orders per deployment", "kind": "integer", "min": 0, "required": false, "help": ""},
         {"key": "limits.symbols", "label": "Only these symbols", "kind": "list", "required": false, "help": "Empty allows every symbol"},
         {"key": "base_url", "label": "Test server", "kind": "url", "required": false, "help": "Paper only: send every request to a local stand-in (http://127.0.0.1:...) instead of the brokerage"}
     ])
@@ -743,13 +742,13 @@ pub fn common_fields() -> Value {
 /// The brokerage section of a settings page, in the same shape as the database's
 /// (`com::db::settings_schema`): one entry per mapping under `backends`, the settings every
 /// connection has under `common`, and the actions. `key` is the field that picks the
-/// mapping; `multiple` says a page holds several connections (one file each).
+/// mapping; `multiple` says a page holds several connections.
 ///
 /// ```json
 /// { "section": "brokers", "title": "Brokerage accounts", "key": "mapping", "multiple": true,
 ///   "backends": [ { "name": "tradier", "label": "Tradier", "help": "...",
 ///                   "fields": [ { "key": "credentials.token", "label": "Access token", "kind": "secret",
-///                                 "required": true, "help": "...", "sources": ["env", "file", "store"] } ],
+///                                 "required": false, "needed": true, "help": "..." } ],
 ///                   "environments": [ { "id": "paper", "label": "...", "real_money": false, "hosts": ["sandbox.tradier.com"], "default": true } ],
 ///                   "capabilities": { "options": true, "multileg": true, ... } } ],
 ///   "common": [ ...fields every connection has... ],

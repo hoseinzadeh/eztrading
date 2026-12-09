@@ -4,7 +4,7 @@ EZTrading trades through [Tradier](https://tradier.com)'s brokerage API with a
 mapping, read by the same generic adapter as every other brokerage ([brokers.md](brokers.md#connections-and-mappings)).
 It trades US stocks, single options and option spreads of 2 to 4 legs, and starts
 in Tradier's **sandbox** (paper money). Nothing about Tradier is built into
-EZTrading: you import the example mapping and connection, or write your own.
+EZTrading: you import the example file, or write your own mapping.
 
 > **Status:** tested against a local stand-in written from Tradier's public API
 > documentation (`core/broker/tests/tradier.rs`), **not yet against the real
@@ -13,36 +13,40 @@ EZTrading: you import the example mapping and connection, or write your own.
 ## 1. Credentials (local only)
 
 Create a sandbox account at <https://developer.tradier.com> and copy its access
-token and account number. Put them in your shell or in a `.env` file, which is
-git-ignored (start from [`.env.example`](../.env.example)):
+token and account number. Either type them into Settings later (they are saved
+encrypted and never shown again), or keep them in your shell or a `.env` file,
+which is git-ignored (start from [`.env.example`](../.env.example)):
 
 ```sh
 cp .env.example .env          # then edit .env
 set -a; . ./.env; set +a      # export TRADIER_TOKEN and TRADIER_ACCOUNT
 ```
 
-The example connection [`tradier-sandbox.json`](../examples/brokers/connections/tradier-sandbox.json)
-only names the variables (`"credentials": {"token": "TRADIER_TOKEN", "account":
-"TRADIER_ACCOUNT"}`), never their values. The token is sent only to Tradier's
-hosts and is redacted from every error.
+The example connection in [`tradier.json`](../examples/brokers/tradier.json) only
+names the variables (`"credentials.token": {"env": "TRADIER_TOKEN"}`), never their
+values. The token is sent only to Tradier's hosts and is redacted from every error.
 
 ## 2. Try it
 
 ```sh
-# once: save the example mapping and sandbox connection in Studio's configuration store
-cargo run -p studio -- --import examples/brokers/mappings/tradier.json \
-  --import examples/brokers/connections/tradier-sandbox.json
+# once: save the Tradier mapping and the tradier-sandbox connection in the configuration store
+cargo run -p studio -- --import examples/brokers/tradier.json
 # later starts need no --import
 cargo run -p studio            # http://127.0.0.1:8787
 ```
 
-The mapping is [`examples/brokers/mappings/tradier.json`](../examples/brokers/mappings/tradier.json);
-you can also import both from the dashboard (`POST /api/brokers/import`).
+[`examples/brokers/tradier.json`](../examples/brokers/tradier.json) holds the
+mapping (a `broker_mapping` record) and the sandbox connection (a `brokers`
+record); see [brokers.md](brokers.md#the-import-file). You can also import it from
+the dashboard (`POST /api/brokers/import`), and add or edit Tradier accounts under
+Settings → **Brokerage accounts**, where the token can be typed in or given as
+`${TRADIER_TOKEN}`.
 
-Open **Live → Brokerage connections → tradier-sandbox → Test**. The test only
-reads (balances, positions, open orders, a quote) and never places an order.
-Then deploy a strategy with *Orders go to: tradier-sandbox* and a broker price
-feed. The sandbox's market data is delayed, so fills will not match live prices.
+Open **Live → Brokerage connections → tradier-sandbox → Test** (or **Test** on the
+connection in Settings). The test only reads (balances, positions, open orders, a
+quote) and never places an order. Then deploy a strategy with *Orders go to:
+tradier-sandbox* and a broker price feed. The sandbox's market data is delayed, so
+fills will not match live prices.
 
 ## What the mapping does
 
@@ -79,9 +83,10 @@ A spread is placed with `Broker::place_multileg` (`MultiLegRequest`: legs, a net
 
 Live trading needs all of these, on purpose:
 
-1. copy [`tradier-live.json.example`](../examples/brokers/connections/tradier-live.json.example)
-   somewhere outside the repository, import it (`--import <that file>`), and set
-   `TRADIER_LIVE_TOKEN` and `TRADIER_LIVE_ACCOUNT` (separate from the sandbox ones);
+1. add a live connection: import [`tradier-live.json.example`](../examples/brokers/tradier-live.json.example)
+   after `tradier.json` (`--import examples/brokers/tradier-live.json.example`) and set
+   `TRADIER_LIVE_TOKEN` and `TRADIER_LIVE_ACCOUNT` (separate from the sandbox ones),
+   or add one in Settings with environment *live* and type its token there;
 2. start Studio with `--allow-live`;
 3. keep both `max_order_value` and `max_position_value` set;
 4. use a real price feed and type `tradier-live` in the Deploy dialog.

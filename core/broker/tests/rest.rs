@@ -1,20 +1,18 @@
 //! The mapping-driven adapter against the two stand-in brokerages, using the
-//! example mappings in `examples/brokers/mappings/` with only the host swapped for the
+//! example mappings in `examples/brokers/` with only the host swapped for the
 //! local stand-in (a paper connection's `base_url`).
 
 use ezt_broker::fake::{FakeServer, Flavor};
 use ezt_broker::*;
 use serde_json::{json, Value};
 
-fn mapping(api: &str) -> Value {
-    let text = std::fs::read_to_string(format!("{}/../../examples/brokers/mappings/{api}.json", env!("CARGO_MANIFEST_DIR"))).unwrap();
-    serde_json::from_str(&text).unwrap()
-}
+mod common;
+use common::mapping;
 
 /// An example connection, pointed at a local stand-in.
 fn connection(file: &str, base: &str) -> ConnectionSpec {
-    let text = std::fs::read_to_string(format!("{}/../../examples/brokers/connections/{file}", env!("CARGO_MANIFEST_DIR"))).unwrap();
-    let mut v: Value = serde_json::from_str(&text).unwrap();
+    let (f, name) = file.split_once(':').unwrap();
+    let mut v: Value = common::connection(f, name);
     v["base_url"] = base.into();
     ConnectionSpec::load(&v, &|api| Ok(mapping(api))).unwrap()
 }
@@ -40,8 +38,8 @@ fn req(side: Side, qty: f64, kind: Kind, id: &str) -> OrderRequest {
 fn both() -> Vec<(FakeServer, RestBroker)> {
     let a = FakeServer::start(Flavor::Alpaca, "key-123", "", 10_000.0);
     let t = FakeServer::start(Flavor::Tradier, "tok-abcdef", "ACC1", 10_000.0);
-    let ab = connect(&connection("alpaca-paper.json", &a.url()));
-    let tb = connect(&connection("tradier-sandbox.json", &t.url()));
+    let ab = connect(&connection("alpaca.json:alpaca-paper", &a.url()));
+    let tb = connect(&connection("tradier.json:tradier-sandbox", &t.url()));
     for s in [&a, &t] {
         s.price("ACME", 50.0);
     }
@@ -51,11 +49,12 @@ fn both() -> Vec<(FakeServer, RestBroker)> {
 #[test]
 fn example_connections_parse_and_name_their_credential_sources() {
     for (file, names) in [
-        ("alpaca-paper.json", vec!["ALPACA_KEY_ID", "ALPACA_SECRET_KEY"]),
-        ("tradier-sandbox.json", vec!["TRADIER_ACCOUNT", "TRADIER_TOKEN"]),
-        ("tradier-live.json.example", vec!["TRADIER_LIVE_ACCOUNT", "TRADIER_LIVE_TOKEN"]),
+        ("alpaca.json:alpaca-paper", vec!["ALPACA_KEY_ID", "ALPACA_SECRET_KEY"]),
+        ("tradier.json:tradier-sandbox", vec!["TRADIER_ACCOUNT", "TRADIER_TOKEN"]),
+        ("tradier-live.json.example:tradier-live", vec!["TRADIER_LIVE_ACCOUNT", "TRADIER_LIVE_TOKEN"]),
     ] {
-        let v: Value = serde_json::from_str(&std::fs::read_to_string(format!("{}/../../examples/brokers/connections/{file}", env!("CARGO_MANIFEST_DIR"))).unwrap()).unwrap();
+        let (f, name) = file.split_once(':').unwrap();
+        let v = common::connection(f, name);
         let c = ConnectionSpec::load(&v, &|api| Ok(mapping(api))).unwrap_or_else(|e| panic!("{file}: {e}"));
         assert_eq!(c.env_names(), names);
         assert!(c.limits().max_order_value.is_some() && c.limits().max_position_value.is_some());
@@ -122,7 +121,7 @@ fn brokerage_refusals_and_outages_are_told_apart() {
 #[test]
 fn wrong_credentials_are_an_auth_error_and_secrets_never_leak() {
     let a = FakeServer::start(Flavor::Alpaca, "other-key", "", 1.0);
-    let c = connection("alpaca-paper.json", &a.url());
+    let c = connection("alpaca.json:alpaca-paper", &a.url());
     let mut b = connect(&c);
     let e = b.account().unwrap_err();
     assert_eq!(e.kind, ErrorKind::Auth);
@@ -165,7 +164,7 @@ fn a_lost_reply_is_recovered_by_client_id_and_never_sent_twice() {
 fn a_guarded_connection_enforces_limits_before_any_request_is_sent() {
     let a = FakeServer::start(Flavor::Alpaca, "key-123", "", 100_000.0);
     a.price("ACME", 50.0);
-    let c = connection("alpaca-paper.json", &a.url());
+    let c = connection("alpaca.json:alpaca-paper", &a.url());
     let mut g = Guarded::new(c.connect(&env_only(&env)).unwrap(), c.limits().clone(), KillSwitch::default()).unwrap();
     let e = g.place_order(&req(Side::Buy, 100.0, Kind::Market, "big")).unwrap_err(); // 5000 > 2000
     assert_eq!(e.kind, ErrorKind::Blocked);
@@ -176,7 +175,7 @@ fn a_guarded_connection_enforces_limits_before_any_request_is_sent() {
 #[test]
 fn a_mapping_without_options_refuses_them_and_listing_calls() {
     let a = FakeServer::start(Flavor::Alpaca, "key-123", "", 10_000.0);
-    let mut b = connect(&connection("alpaca-paper.json", &a.url()));
+    let mut b = connect(&connection("alpaca.json:alpaca-paper", &a.url()));
     let o = OrderRequest { symbol: "SPY250117C00500000".into(), ..req(Side::Buy, 1.0, Kind::Market, "o") };
     assert_eq!(b.place_order(&o).unwrap_err().kind, ErrorKind::Unsupported);
     assert_eq!(b.option_expirations("SPY").unwrap_err().kind, ErrorKind::Unsupported);

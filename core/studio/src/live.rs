@@ -417,8 +417,10 @@ fn call_sink(dir: &Path) -> Result<bk::Sink, String> {
 impl Manager {
     /// Opens (creating if needed) the store under `<root>/.live`, restores every
     /// deployment and resumes the ones that were running.
+    /// Its brokerage connections are those of the workspace's own settings.
     pub fn open(root: &Path) -> Result<Arc<Manager>, String> {
-        Self::open_with(root, Arc::new(Brokers::from_process_env(root, false)))
+        let settings = crate::settings::Settings::open(root, Arc::new(|n: &str| std::env::var(n).ok()))?;
+        Self::open_with(root, Arc::new(Brokers::from_process_env(root, settings, false)))
     }
 
     pub fn open_with(root: &Path, brokers: Arc<Brokers>) -> Result<Arc<Manager>, String> {
@@ -1676,7 +1678,7 @@ mod tests {
 
     mod brokerage {
         use super::*;
-        use crate::brokers::{tests::{add_live_connection, store_of, workspace_with}, Brokers, EnvFn};
+        use crate::brokers::{tests::{add_live_connection, reopen, workspace_with}, EnvFn};
         use ezt_broker::fake::{FakeServer, Flavor};
 
         const BRACKET: &str = include_str!("../../../examples/bracket.sm");
@@ -1766,7 +1768,7 @@ mod tests {
             drop(dep);
             drop(m);
 
-            let brokers = Brokers::new(store_of(dir.path()), false, Arc::new(|n: &str| match n {
+            let brokers = reopen(dir.path(), false, Arc::new(|n: &str| match n {
                 "ALPACA_KEY_ID" => Some("key-123".to_owned()),
                 "ALPACA_SECRET_KEY" => Some("secret-456".to_owned()),
                 _ => None,
@@ -1806,7 +1808,7 @@ mod tests {
             let kept: Vec<&str> = text.lines().take(cut).collect();
             std::fs::write(&path, kept.join("\n") + "\n").unwrap();
 
-            let (_d, brokers) = (0, Brokers::new(store_of(dir.path()), false, Arc::new(|n: &str| match n {
+            let (_d, brokers) = (0, reopen(dir.path(), false, Arc::new(|n: &str| match n {
                 "ALPACA_KEY_ID" => Some("key-123".to_owned()),
                 "ALPACA_SECRET_KEY" => Some("secret-456".to_owned()),
                 _ => None,
@@ -1917,7 +1919,7 @@ mod tests {
             drop(dep);
             drop(m);
             let no_env: EnvFn = Arc::new(|_| None);
-            let m = Manager::open_with(dir.path(), Arc::new(Brokers::new(store_of(dir.path()), false, no_env))).unwrap();
+            let m = Manager::open_with(dir.path(), Arc::new(reopen(dir.path(), false, no_env))).unwrap();
             let dep = m.get(&s.id).unwrap();
             assert_eq!(dep.status(), Status::Paused);
             let d = dep.detail(&Cursor::default());
@@ -1943,7 +1945,7 @@ mod tests {
             m.shutdown();
 
             let env: EnvFn = Arc::new(|_| Some("value1234".into()));
-            let m = Manager::open_with(dir.path(), Arc::new(Brokers::new(store_of(dir.path()), true, env))).unwrap();
+            let m = Manager::open_with(dir.path(), Arc::new(reopen(dir.path(), true, env))).unwrap();
             assert!(m.deploy(live(None, lim.clone(), quotes())).unwrap_err().to_string().contains("type its name"));
             assert!(m.deploy(live(Some("real"), bk::Limits::default(), quotes())).unwrap_err().to_string().contains("max_order_value"));
             assert!(m.deploy(live(Some("real"), lim, csv_feed(&[1.0, 2.0], 50))).unwrap_err().to_string().contains("real prices"));

@@ -12,8 +12,9 @@
 //! environment variable (`"TRADIER_TOKEN"` or `{"env": "TRADIER_TOKEN"}`), a file on
 //! the server (`{"file": "/etc/eztrading/tradier-token"}`) or a secret saved by the
 //! server (`{"store": "id"}`). A credential the mapping marks as not secret (an
-//! account number) may also be given as it is (`{"value": "VA12345678"}`). The
-//! mapping cannot name any of these.
+//! account number) may also be given as it is (`{"value": "VA12345678"}`). A connection kept in
+//! Studio's settings refers to its own saved value (`{"setting": "token"}`), which Studio
+//! resolves. The mapping cannot name any of these.
 
 use crate::mapping::{check_url, host, valid_name};
 use crate::*;
@@ -32,6 +33,9 @@ pub enum CredentialRef {
     Store(String),
     /// The value itself; only for a credential the mapping marks `"secret": false`.
     Value(String),
+    /// A value saved with the connection in the dashboard's settings (encrypted when secret);
+    /// the program that holds the settings resolves it.
+    Setting(String),
 }
 
 impl CredentialRef {
@@ -41,6 +45,7 @@ impl CredentialRef {
             CredentialRef::File(p) => format!("the file `{p}`"),
             CredentialRef::Store(k) => format!("the saved secret `{k}`"),
             CredentialRef::Value(_) => "the value in the connection".into(),
+            CredentialRef::Setting(k) => format!("the {k} saved in Settings"),
         }
     }
 }
@@ -63,15 +68,18 @@ struct RawSource {
     store: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    setting: Option<String>,
 }
 
 impl RawSource {
     fn one(&self) -> Option<CredentialRef> {
-        match (&self.env, &self.file, &self.store, &self.value) {
-            (Some(n), None, None, None) => Some(CredentialRef::Env(n.clone())),
-            (None, Some(p), None, None) => Some(CredentialRef::File(p.clone())),
-            (None, None, Some(k), None) => Some(CredentialRef::Store(k.clone())),
-            (None, None, None, Some(v)) => Some(CredentialRef::Value(v.clone())),
+        match (&self.env, &self.file, &self.store, &self.value, &self.setting) {
+            (Some(n), None, None, None, None) => Some(CredentialRef::Env(n.clone())),
+            (None, Some(p), None, None, None) => Some(CredentialRef::File(p.clone())),
+            (None, None, Some(k), None, None) => Some(CredentialRef::Store(k.clone())),
+            (None, None, None, Some(v), None) => Some(CredentialRef::Value(v.clone())),
+            (None, None, None, None, Some(k)) => Some(CredentialRef::Setting(k.clone())),
             _ => None,
         }
     }
@@ -79,12 +87,13 @@ impl RawSource {
 
 impl Serialize for CredentialRef {
     fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
-        let mut r = RawSource { env: None, file: None, store: None, value: None };
+        let mut r = RawSource { env: None, file: None, store: None, value: None, setting: None };
         match self {
             CredentialRef::Env(n) => r.env = Some(n.clone()),
             CredentialRef::File(p) => r.file = Some(p.clone()),
             CredentialRef::Store(k) => r.store = Some(k.clone()),
             CredentialRef::Value(v) => r.value = Some(v.clone()),
+            CredentialRef::Setting(k) => r.setting = Some(k.clone()),
         }
         r.serialize(s)
     }
@@ -190,6 +199,7 @@ impl ConnectionSpec {
                 CredentialRef::Env(n) if !env_name_ok(n) => return Err(format!("`credentials.{slot}`: `{n}` is not an environment variable name (A-Z, 0-9, _)")),
                 CredentialRef::Store(k) if !valid_name(k) => return Err(format!("`credentials.{slot}`: `{k}` is not a saved-secret id")),
                 CredentialRef::File(p) if !file_ok(p) => return Err(format!("`credentials.{slot}`: `{p}` must be an absolute file path")),
+                CredentialRef::Setting(k) if k != slot => return Err(format!("`credentials.{slot}`: a saved setting can only be the connection's own `{slot}`")),
                 CredentialRef::Value(_) if mapping.credentials[slot].secret => {
                     return Err(format!("`credentials.{slot}` ({}) is a secret: name an environment variable, a file or a saved secret that holds it, never the value", mapping.credentials[slot].label))
                 }
@@ -345,7 +355,7 @@ pub fn env_only(env: &dyn Fn(&str) -> Option<String>) -> impl Fn(&CredentialRef)
     move |r| match r {
         CredentialRef::Env(n) => env(n),
         CredentialRef::File(p) => read_secret_file(p),
-        CredentialRef::Store(_) => None,
+        CredentialRef::Store(_) | CredentialRef::Setting(_) => None,
         CredentialRef::Value(v) => Some(v.clone()),
     }
 }
@@ -355,9 +365,10 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// The example Tradier mapping (`examples/brokers/mappings/tradier.json`); nothing is built in.
+    /// The example Tradier mapping (in `examples/brokers/tradier.json`); nothing is built in.
     fn tradier() -> Value {
-        serde_json::from_str(include_str!("../../../examples/brokers/mappings/tradier.json")).unwrap()
+        let file: Value = serde_json::from_str(include_str!("../../../examples/brokers/tradier.json")).unwrap();
+        file["configs"].as_array().unwrap().iter().find(|r| r["kind"] == "broker_mapping").unwrap()["body"].clone()
     }
 
     fn mapping(api: &str) -> std::result::Result<Value, String> {
@@ -387,8 +398,9 @@ mod tests {
         assert!(envs.iter().any(|e| e["id"] == "paper" && e["real_money"] == false && e["default"] == true));
         let field = |k: &str| schema["fields"].as_array().unwrap().iter().find(|c| c["key"] == k).unwrap().clone();
         let token = field("credentials.token");
-        assert_eq!((token["kind"].clone(), token["required"].clone(), token["sources"].clone()), (json!("secret"), json!(true), json!(["env", "file", "store"])));
-        assert_eq!(field("credentials.account")["kind"], "text");
+        assert_eq!((token["kind"].clone(), token["required"].clone(), token["needed"].clone()), (json!("secret"), json!(false), json!(true)));
+        assert!(token["help"].as_str().unwrap().contains("${NAME}"));
+        assert_eq!(field("credentials.account")["kind"], "secret");
         // the same section shape as the database settings
         let section = crate::mapping::settings_schema(std::slice::from_ref(&live.mapping));
         assert_eq!((section["section"].clone(), section["key"].clone(), section["backends"][0]["name"].clone()), (json!("brokers"), json!("mapping"), json!("tradier")));

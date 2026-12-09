@@ -1,0 +1,26 @@
+{
+  "format": "eztrading-config",
+  "version": 1,
+  "configs": [
+    {
+      "kind": "brokers",
+      "name": "tradier-live",
+      "body": {
+        "type": "tradier",
+        "values": {
+          "description": "Tradier REAL MONEY account. To use it: copy this file to tradier-live.json, set TRADIER_LIVE_TOKEN and TRADIER_LIVE_ACCOUNT, import it (ezt-studio --import tradier-live.json, after tradier.json), start Studio with --allow-live, and type the connection name in the Deploy dialog. Keep the limits small.",
+          "environment": "live",
+          "limits.max_order_value": 500,
+          "limits.max_position_value": 1000,
+          "limits.max_orders": 20,
+          "credentials.token": {
+            "env": "TRADIER_LIVE_TOKEN"
+          },
+          "credentials.account": {
+            "env": "TRADIER_LIVE_ACCOUNT"
+          }
+        }
+      }
+    }
+  ]
+}

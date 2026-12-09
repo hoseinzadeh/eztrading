@@ -1271,12 +1271,12 @@ async function testConnection() {
 
 const SAVED_SECRETS = '@secrets';
 
-// Secrets saved by id, for connections that refer to one (a brokerage's {"store": "id"}).
+// Secrets saved by id, for code that refers to one by name.
 // Write-only: the page only ever learns the ids.
 function renderSavedSecrets(body) {
   const ids = settingsUi.data.saved_secrets || [];
   body.append(el('h2', { textContent: 'Saved secrets' }),
-    el('p', { className: 'hint', textContent: 'Secrets that other settings refer to by id, such as a brokerage connection whose token is saved here. Kept in this workspace in an owner-only file, never shown again after saving. Type ${NAME} to read an environment variable instead.' }));
+    el('p', { className: 'hint', textContent: 'Secrets that other settings refer to by id. Kept in this workspace in an owner-only file, never shown again after saving. Type ${NAME} to read an environment variable instead.' }));
   const ul = el('ul', { className: 'conn-list' });
   for (const id of ids) {
     const li = el('li', {}, el('div', { className: 'ct' }, el('b', { textContent: id }), el('span', { className: 'badge set', textContent: 'set' })));
@@ -1546,7 +1546,7 @@ function renderBrokers() {
     if (c.missing_env && c.missing_env.length) li.append(el('div', { className: 'bw', textContent: 'Set in the server\'s environment: ' + c.missing_env.join(', ') }));
     ul.append(li);
   }
-  if (!b.list.length) ul.append(el('li', { className: 'muted', textContent: 'None yet. Import a mapping and a connection (ezt-studio --import, or POST /api/brokers/import); see docs/brokers.md.' }));
+  if (!b.list.length) ul.append(el('li', { className: 'muted', textContent: 'None yet. Import a brokerage file such as examples/brokers/tradier.json (ezt-studio --import, or POST /api/brokers/import), then add or edit accounts under Settings → Brokerage accounts; see docs/brokers.md.' }));
 }
 
 async function toggleKill() {

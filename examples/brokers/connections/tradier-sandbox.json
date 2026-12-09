@@ -1,8 +1,0 @@
-{
-  "name": "tradier-sandbox",
-  "mapping": "tradier",
-  "environment": "paper",
-  "description": "Tradier sandbox (paper money): US stocks, single options and option spreads (see docs/tradier.md).",
-  "credentials": { "token": "TRADIER_TOKEN", "account": "TRADIER_ACCOUNT" },
-  "limits": { "max_order_value": 2000, "max_position_value": 5000, "max_orders": 200 }
-}

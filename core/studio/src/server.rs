@@ -779,12 +779,15 @@ async fn broker_mapping_delete(state: web::Data<AppState>, api: web::Path<String
     Ok(HttpResponse::Ok().json(json!({ "deleted": api.into_inner() })))
 }
 
-/// Adds or replaces a connection; its `name` must be the name in the address. Credentials
-/// are named (an environment variable, a file on the server or a saved secret), never sent.
+/// Adds or changes a connection (`{"type": <mapping>, "values": {...}}`, as in Settings; values
+/// left out are kept). A `name` in the body must be the name in the address. A credential is its
+/// value, saved encrypted and never sent back, or `{"env": NAME}`.
 async fn broker_connection_put(state: web::Data<AppState>, name: web::Path<String>, body: web::Json<Value>) -> ApiResult {
-    let (name, doc) = (name.into_inner(), body.into_inner());
-    if doc.get("name").and_then(Value::as_str) != Some(name.as_str()) {
-        return Err(ApiError::bad(format!("the connection's `name` must be `{name}`")));
+    let (name, mut doc) = (name.into_inner(), body.into_inner());
+    match doc.get("name") {
+        None if doc.is_object() => doc["name"] = Value::String(name.clone()),
+        Some(n) if n.as_str() == Some(name.as_str()) => {}
+        _ => return Err(ApiError::bad(format!("the connection's `name` must be `{name}`"))),
     }
     let brokers = state.live.brokers().clone();
     let saved = web::block(move || brokers.save_connection(&doc)).await.map_err(|e| ApiError::internal(e.to_string()))?.map_err(ApiError::bad)?;
@@ -977,6 +980,10 @@ mod tests {
         prepare_workspace(dir).unwrap();
         // The compiler binary is not needed by these tests (compile is exercised in the CLI tests).
         let checker = Arc::new(Checker::new(PathBuf::from("/nonexistent/compile"), PathBuf::from("/nonexistent/libs")));
+        // Brokerage connections are a section of the same settings, as in `main`.
+        let settings = test_settings();
+        let mappings = Arc::new(crate::config_store::FileConfig::in_workspace(dir));
+        let brokers = crate::brokers::Brokers::new(mappings, settings.clone(), false, Arc::new(|_| None));
         let st = web::Data::new(AppState {
             dir: dir.to_path_buf(),
             checker,
@@ -985,9 +992,9 @@ mod tests {
             model: "test-model".into(),
             stdlib: String::new(),
             allowed_hosts: vec!["studio.example".into()],
-            live: live::Manager::open(dir).unwrap(),
+            live: live::Manager::open_with(dir, Arc::new(brokers)).unwrap(),
             cluster: crate::cluster::Cluster::new(None),
-            settings: test_settings(),
+            settings,
         });
         config::wire(&st.settings, st.live.clone(), st.cluster.clone());
         st
@@ -1371,33 +1378,36 @@ mod tests {
         let m: Value = atest::call_and_read_body_json(&app, get("/api/brokers/schema").to_request()).await;
         assert_eq!(m["backends"], json!([]));
 
-        // one import: an API and an account on it
-        let body = json!([example("connections/tradier-sandbox.json"), example("mappings/tradier.json"), {"name": "odd"}]);
+        // one import file: an API and an account on it (plus something that is neither)
+        let body = json!([example("tradier.json"), {"name": "odd"}]);
         let r: Value = atest::call_and_read_body_json(&app, post("/api/brokers/import", body).to_request()).await;
         assert_eq!((r["mappings"].clone(), r["connections"].clone(), r["errors"].as_array().unwrap().len()), (json!(["tradier"]), json!(["tradier-sandbox"]), 1), "{r}");
         let m: Value = atest::call_and_read_body_json(&app, get("/api/brokers/mappings/tradier").to_request()).await;
         assert_eq!(m["api"], "tradier");
+        // the account is a connection of the Settings page, which tells the browser no secret
+        let v: Value = atest::call_and_read_body_json(&app, get("/api/settings").to_request()).await;
+        assert_eq!(v["sections"]["brokers"]["connections"][0]["name"], "tradier-sandbox", "{v}");
 
-        // edit a connection, and add one with a non-secret value written in it
-        let mut c = example("connections/tradier-sandbox.json");
-        c["description"] = "edited".into();
-        let ok = atest::call_service(&app, put_doc("/api/brokers/connections/tradier-sandbox", c.clone()).to_request()).await;
+        // edit a connection, and add one with its token typed in
+        let edit = json!({"type": "tradier", "values": {"description": "edited"}});
+        let ok = atest::call_service(&app, put_doc("/api/brokers/connections/tradier-sandbox", edit.clone()).to_request()).await;
         assert_eq!(ok.status(), StatusCode::OK);
-        let wrong = atest::call_service(&app, put_doc("/api/brokers/connections/other", c.clone()).to_request()).await;
-        assert_eq!(wrong.status(), StatusCode::BAD_REQUEST);
-        c["name"] = "mine".into();
-        c["credentials"]["token"] = json!({"value": "pasted-token"});
-        let refused = atest::call_service(&app, put_doc("/api/brokers/connections/mine", c.clone()).to_request()).await;
-        assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "a secret's value is never stored");
-        c["credentials"]["token"] = json!({"store": "tradier-token"});
-        c["credentials"]["account"] = json!({"value": "VA123"});
-        let ok = atest::call_service(&app, put_doc("/api/brokers/connections/mine", c).to_request()).await;
+        let mut wrong = edit.clone();
+        wrong["name"] = "other".into();
+        assert_eq!(atest::call_service(&app, put_doc("/api/brokers/connections/tradier-sandbox", wrong).to_request()).await.status(), StatusCode::BAD_REQUEST);
+        let mine = json!({"type": "tradier", "values": {"credentials.token": "pasted-token-1", "credentials.account": {"env": "MY_ACCOUNT"}}});
+        let ok = atest::call_service(&app, put_doc("/api/brokers/connections/mine", mine).to_request()).await;
         assert_eq!(ok.status(), StatusCode::OK);
-        let reserved = json!({"name": "schema", "mapping": "tradier", "credentials": {"token": "T", "account": "A"}});
+        let reserved = json!({"type": "tradier", "values": {}});
         assert_eq!(atest::call_service(&app, put_doc("/api/brokers/connections/schema", reserved).to_request()).await.status(), StatusCode::BAD_REQUEST);
         let l: Value = atest::call_and_read_body_json(&app, get("/api/brokers").to_request()).await;
         assert_eq!(l["brokers"].as_array().unwrap().len(), 2, "{l}");
-        assert_eq!(l["brokers"][1]["description"], "edited");
+        assert_eq!(l["brokers"][0]["description"], "edited");
+        let shown = atest::call_and_read_body(&app, get("/api/brokers/mine/settings").to_request()).await;
+        let v = atest::call_and_read_body(&app, get("/api/settings").to_request()).await;
+        for text in [l.to_string(), String::from_utf8_lossy(&shown).into_owned(), String::from_utf8_lossy(&v).into_owned()] {
+            assert!(!text.contains("pasted-token-1"), "{text}");
+        }
 
         // a mapping in use stays until its connections go; then it can be removed
         assert_eq!(atest::call_service(&app, delete_at("/api/brokers/mappings/tradier").to_request()).await.status(), StatusCode::CONFLICT);
@@ -1409,7 +1419,7 @@ mod tests {
         assert_eq!(atest::call_service(&app, get("/api/brokers/mappings/tradier").to_request()).await.status(), StatusCode::NOT_FOUND);
 
         // a write from another web page is refused
-        let foreign = put_doc("/api/brokers/mappings/tradier", example("mappings/tradier.json")).insert_header((header::ORIGIN, "https://evil.example")).to_request();
+        let foreign = put_doc("/api/brokers/mappings/tradier", crate::brokers::tests::example_mapping("tradier")).insert_header((header::ORIGIN, "https://evil.example")).to_request();
         assert!(atest::call_service(&app, foreign).await.status().is_client_error());
         st.live.shutdown();
     }

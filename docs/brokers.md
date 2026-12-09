@@ -2,16 +2,17 @@
 
 Strategy Studio can send a strategy's orders to a brokerage instead of its
 built-in simulated account. Every brokerage is described by a **mapping** (a JSON
-description of its API) and each account by a **connection** (which mapping, paper
-or live, where its credentials come from, and its limits). No code is needed for a
-brokerage with a conventional HTTP API; see [Connections and mappings](#connections-and-mappings).
+description of its API) and each account by a **connection** in Settings (which
+mapping, paper or live, its credentials and its limits). Both are kept in the
+platform's configuration store, the database when one is set up. No code is needed
+for a brokerage with a conventional HTTP API; see [Connections and mappings](#connections-and-mappings).
 
 ![A deployment trading through a brokerage connection](img/studio-broker-live.png)
 
 > **Read this first.**
 >
 > * Nothing is built in: Studio starts with no brokerage at all, and you add the
->   mappings and connections you want (by importing JSON or in the dashboard).
+>   mappings and connections you want (by importing JSON, or in Settings).
 > * Everything here was tested against **local imitations** of two brokerage APIs
 >   (`ezt-fakebroker`), never against a real brokerage. The example Alpaca and
 >   Tradier mappings in [`examples/brokers/`](../examples/brokers/) (see [tradier.md](tradier.md))
@@ -30,14 +31,19 @@ brokerage with a conventional HTTP API; see [Connections and mappings](#connecti
 ```sh
 cargo run -p broker --bin ezt-fakebroker -- --flavor alpaca --key demo --price ACME=100 &
 cat > /tmp/demo.json <<'JSON'
-{ "name": "demo", "mapping": "alpaca", "environment": "paper", "base_url": "http://127.0.0.1:18900",
-  "credentials": { "key_id": "ALPACA_KEY_ID", "secret_key": "ALPACA_SECRET_KEY" } }
+{ "format": "eztrading-config", "version": 1, "configs": [
+  { "kind": "brokers", "name": "demo", "body": { "type": "alpaca", "values": {
+      "environment": "paper", "base_url": "http://127.0.0.1:18900",
+      "credentials.key_id": { "env": "ALPACA_KEY_ID" },
+      "credentials.secret_key": { "env": "ALPACA_SECRET_KEY" } } } } ] }
 JSON
 ALPACA_KEY_ID=demo ALPACA_SECRET_KEY=x cargo run -p studio -- \
-  --import examples/brokers/mappings/alpaca.json --import /tmp/demo.json
+  --import examples/brokers/alpaca.json --import /tmp/demo.json
 ```
 
-The import is saved, so later starts need no `--import`.
+The import is saved, so later starts need no `--import`. `alpaca.json` brings the
+Alpaca mapping and an `alpaca-paper` connection; `/tmp/demo.json` adds `demo`,
+pointed at the local stand-in.
 
 Open **Live → Brokerage connections → Test**, deploy a strategy with *Orders go
 to: demo*, and move the market:
@@ -157,79 +163,115 @@ does) leaves the hour to `expiry_hour_utc`.
 
 ## Connections and mappings
 
-Two kinds of JSON document describe a brokerage, and neither holds a secret.
-
 * A **mapping** describes one brokerage's API: where it lives, which credentials it
-  needs, and how its requests and replies look. It is saved under its `api` name.
+  needs, and how its requests and replies look. It is a configuration record of kind
+  `broker_mapping`, named after its `api`.
 * A **connection** is one account at one brokerage: which mapping, paper or live,
-  where its credentials come from, and its limits. It is saved under its `name`.
+  its credentials and its limits. It is a connection in the **Brokerage accounts**
+  section of Settings (section `brokers`), so the Settings page adds, edits, tests
+  and removes them like any other connection there, and its record in the store is
+  of kind `brokers` with the body `{"type": "<mapping api>", "values": {...}}`.
 
-**Nothing is built in.** Both are kept in Studio's configuration store, read when
-Studio starts and changed while it runs. There are three ways to put them there,
-and each checks a document before saving it (a broken one is refused with the
-reason, and the others still go in):
+**Nothing is built in.** Both live in the configuration store: the database when
+Studio is started with `--db-url` (see [database.md](database.md)), otherwise
+files in the workspace's `.studio` folder (mappings in `.studio/config.json`,
+connections with the rest of Settings). Studio registers the two kinds with the
+store, so every record of either kind that Studio saves is checked first: a broken
+mapping or a connection with unknown keys is refused with the reason. `ezt-db
+import` runs in its own process and stores records without that check; Studio then
+lists a broken one with its error and never trades through it.
 
-* `ezt-studio --import <file or folder>` (may be repeated) imports a JSON file, or
-  every `.json` file in a folder; a file may hold one document or a list. A
-  document with an `api` is a mapping, one with a `mapping` is a connection, and
-  mappings go in first, so an API and its accounts can come in one file.
-* `POST /api/brokers/import` takes the same JSON from the dashboard.
-* The dashboard adds, edits and removes them one at a time (see [API](#api)).
+There are four ways to put them there:
 
-A mapping that a connection still uses cannot be removed, and neither can a
-connection a running deployment trades or reads quotes through. A document may be
-at most 64 KiB (`Brokers::with_max_document_bytes` changes this). The example
-mappings and connections in [`examples/brokers/`](../examples/brokers/) are only
-examples: nothing loads them unless you import them.
+* `ezt-studio --import <file or folder>` (may be repeated), for files in the
+  format below. A folder imports every `.json` file in it.
+* `POST /api/brokers/import` takes the same JSON from the dashboard (a `file`
+  credential is refused there: only the command line reads files on the server).
+* `ezt-db import`, which writes any configuration records into the database.
+* Settings → **Brokerage accounts** adds, edits, tests and removes connections;
+  `PUT /api/brokers/mappings/{api}` adds or replaces a mapping (see [API](#api)).
 
-Until the database layer's configuration store is available, the store is a JSON
-file in the workspace, `.studio/config.json` (git-ignored). Code reaches it only
-through the `ConfigStore` trait (`core/studio/src/config_store.rs`), so switching
-to the database changes one constructor. A workspace from before this change still
-has a `brokers/` folder; Studio no longer reads it and says how to import it once:
-`--import strategies/brokers/mappings --import strategies/brokers`.
+The example files in [`examples/brokers/`](../examples/brokers/) are only examples:
+nothing loads them unless you import them. [`tradier.json`](../examples/brokers/tradier.json)
+and [`alpaca.json`](../examples/brokers/alpaca.json) each hold a mapping and a paper
+connection; [`tradier-live.json.example`](../examples/brokers/tradier-live.json.example)
+is a real-money Tradier connection, to import after `tradier.json` (see [tradier.md](tradier.md)).
+
+### The import file
+
+```json
+{
+  "format": "eztrading-config",
+  "version": 1,
+  "configs": [
+    { "kind": "broker_mapping", "name": "tradier", "body": { "api": "tradier", "format": 1, "...": "..." } },
+    { "kind": "brokers", "name": "tradier-sandbox", "body": {
+        "type": "tradier",
+        "values": {
+          "environment": "paper",
+          "description": "Tradier sandbox (paper money)",
+          "credentials.token":   { "env": "TRADIER_TOKEN" },
+          "credentials.account": { "env": "TRADIER_ACCOUNT" },
+          "limits.max_order_value": 2000, "limits.max_position_value": 5000, "limits.max_orders": 200 } } }
+  ],
+  "secrets": { "my-token": "..." }
+}
+```
+
+Mappings are saved first, so an API and its accounts can come in one file. Records
+of other kinds are skipped with a note (import them with `ezt-db import` or in
+Settings). A file may also hold a single `{kind, name, body}` record, a list of them,
+or an older mapping (it has an `api`) or connection (it has a `mapping`) document.
+
+A connection's `values` are the fields of its Settings form, keyed by their dotted
+name:
+
+| Value | Meaning |
+| --- | --- |
+| `environment` | `paper` (the default; sandbox money) or `live` (real money, see [Real money](#real-money)). It picks the mapping's matching environment and its hosts. |
+| `credentials.<slot>` | One per credential slot the mapping declares. See below. |
+| `limits.max_order_value`, `limits.max_position_value`, `limits.max_orders`, `limits.symbols` | See [Safety](#safety). |
+| `description` | Shown in the dashboard. |
+| `base_url` | Optional, **paper only**: sends every request (and every named URL of the mapping) to a test server instead, such as `ezt-fakebroker`. It must be `http://127.0.0.1`, `http://localhost` or an `https` host that is not one of the mapping's live hosts. A live connection always uses the mapping's own hosts. Changing it clears the connection's saved credentials. |
+
+Credentials are kept like every other secret in Settings. In the form, or in a
+file's `values`, a credential is one of:
+
+* `{"env": "NAME"}` or `"${NAME}"`: read from the Studio server's environment
+  variable `NAME` each time it is needed. Nothing is saved.
+* a value typed into the form, or `{"value": "..."}` / `{"$secret": "my-token"}`
+  (a key of the file's `secrets`) in a file: saved **encrypted** with the
+  database's master key (or, without a database, in an owner-only file), and never
+  shown again.
+* `{"file": "/abs/path"}`, command-line import only: the file is read once (at
+  most 16 KiB, surrounding whitespace ignored) and its contents saved as above.
+
+Credentials are read only from what the connection gives: a mapping cannot read
+the server's environment (a `${NAME}` in a mapping is refused) or use a slot it did
+not declare. Values are sent only to the hosts the mapping declares for that
+environment, never in a redirect (redirects are not followed), never written to a
+log, file or recording, and never sent to the browser; they are removed from every
+error message, including their URL-encoded form. Studio shows which credentials are
+missing, by name. An older connection document's `{"store": "KEY"}` credential is
+refused on import; type the value in Settings instead.
 
 Every brokerage, Tradier included, goes through the same generic adapter
 (`RestBroker`, `core/broker/src/rest.rs`) driven by its mapping. There is no
 brokerage-specific code.
 
-### A connection
-
-```json
-{
-  "name": "tradier-sandbox",
-  "mapping": "tradier",
-  "environment": "paper",
-  "description": "Tradier sandbox (paper money)",
-  "credentials": { "token": "TRADIER_TOKEN", "account": "TRADIER_ACCOUNT" },
-  "limits": { "max_order_value": 2000, "max_position_value": 5000, "max_orders": 200 }
-}
-```
-
-| Field | Meaning |
-| --- | --- |
-| `mapping` | The `api` name of a mapping, or a whole mapping object inline. |
-| `environment` | `paper` (the default; sandbox money) or `live` (real money, see [Real money](#real-money)). It picks the mapping's matching environment and its hosts. |
-| `credentials` | For each credential slot the mapping declares, **where its value comes from**: a plain string or `{"env": "NAME"}` is an environment variable of the Studio server; `{"file": "/abs/path"}` is a file on the server holding it (at most 16 KiB, surrounding whitespace ignored); `{"store": "KEY"}` is a secret the server keeps (for example one typed into the dashboard's settings). Never a secret's value: only a credential the mapping marks `"secret": false` (an account number) may be given as `{"value": "..."}`. |
-| `limits` | `max_order_value`, `max_position_value`, `max_orders`, `symbols` (see [Safety](#safety)). |
-| `base_url` | Optional, **paper only**: sends every request (and every named URL of the mapping) to a test server instead, such as `ezt-fakebroker`. It must be `http://127.0.0.1`, `http://localhost` or an `https` host that is not one of the mapping's live hosts. A live connection always uses the mapping's own hosts. |
-
-Credentials are read only from the names the connection gives: a mapping cannot
-read the server's environment (a `${NAME}` in a mapping is refused) or use a slot it
-did not declare, and an environment variable name must look like one (capitals,
-digits and `_`), so a token pasted in its place is refused. A connection in
-the older format (`"adapter"` or `${NAME}` placeholders) is refused with a message
-saying so. Values are sent only to the hosts the
-mapping declares for that environment, never in a redirect (redirects are not
-followed), never written to a log, file or recording, and never sent to the
-browser; they are removed from every error message, including their URL-encoded
-form. Studio shows which credentials are missing, by name.
+A mapping that a connection still uses cannot be removed through the API, and
+neither can a connection a running deployment trades or reads quotes through. (The
+Settings page's **Remove** does not yet check running deployments: pause them
+first.) A document may be at most 64 KiB (`Brokers::with_max_document_bytes`
+changes this). A workspace from before configuration moved to the store may still
+have a `brokers/` folder; Studio no longer reads it and says so once, and its files
+can be imported with `--import`.
 
 ### Writing a mapping
 
-A mapping is JSON with `"format": 1`. Start from the example
-[`alpaca.json`](../examples/brokers/mappings/alpaca.json) (stocks, JSON bodies) or
-[`tradier.json`](../examples/brokers/mappings/tradier.json) (stocks, options and spreads,
+A mapping is JSON with `"format": 1` (the `body` of a `broker_mapping` record). Start from the example
+[`alpaca.json`](../examples/brokers/alpaca.json) (stocks, JSON bodies) or
+[`tradier.json`](../examples/brokers/tradier.json) (stocks, options and spreads,
 form bodies). Studio checks a mapping when it is imported or saved and names the
 field at fault; an unknown field or placeholder is an error, not ignored.
 
@@ -358,18 +400,20 @@ been placed" and the deployment stops.
 (OAuth), streaming APIs (websockets), FIX, and request signing (HMAC). A brokerage
 that needs one of these needs Rust code: implement the `Broker` trait (see below).
 
-### In the dashboard's settings
+### In Settings
 
-Every mapping describes the form for its connections, so a settings page can list
-brokerages and add, edit, test and remove accounts without knowing any of them.
-The section has the same shape as the database's (`com::db::settings_schema`), so
-one page can draw both:
+Every mapping describes the form for its connections, so Settings lists
+brokerages and adds, edits, tests and removes accounts without knowing any of
+them. Studio registers the **Brokerage accounts** section with one backend per
+stored mapping, and registers it again whenever a mapping is saved or removed.
 
-* `GET /api/brokers/schema` gives the brokerage section, one backend per stored mapping;
-* `GET /api/brokers/{name}/settings` gives one connection's current values
-  (credential *sources*, never values);
-* `PUT /api/brokers/connections/{name}` saves the form, `DELETE` removes it;
-* `POST /api/brokers/{name}/test` is the `test_connection` action.
+* `GET /api/settings` shows the section and its connections (a credential shows
+  only where it comes from and whether it is set, never its value);
+* `POST /api/settings/brokers/connections`, `PUT` and `DELETE
+  /api/settings/brokers/connections/{name}` add, edit and remove one;
+* `POST /api/settings/brokers/connections/{name}/test` runs the read-only
+  connection test below;
+* `GET /api/brokers/schema` gives the section on its own, in the same shape:
 
 ```json
 {
@@ -377,10 +421,9 @@ one page can draw both:
   "backends": [
     { "name": "tradier", "label": "Tradier", "help": "...",
       "fields": [
-        { "key": "credentials.token", "label": "Access token", "kind": "secret", "required": true,
-          "help": "...", "sources": ["env", "file", "store"] },
-        { "key": "credentials.account", "label": "Account number", "kind": "text", "required": true,
-          "help": "...", "sources": ["value", "env", "file", "store"] }
+        { "key": "credentials.token", "label": "Access token", "kind": "secret", "required": false, "needed": true,
+          "help": "... Saved encrypted and never shown again; or type ${NAME} to read the server's environment variable NAME" },
+        { "key": "credentials.account", "label": "Account number", "kind": "secret", "required": false, "needed": true, "help": "..." }
       ],
       "environments": [
         { "id": "paper", "label": "Sandbox (paper money)", "real_money": false, "hosts": ["sandbox.tradier.com"], "default": true },
@@ -389,26 +432,21 @@ one page can draw both:
       "capabilities": { "options": true, "multileg": true, "lookup_by_client_id": true, "option_listings": true } }
   ],
   "common": [
-    { "key": "name", "kind": "text", "required": true, ... },
     { "key": "environment", "kind": "select", "options": ["paper", "live"], "default": "paper", ... },
     { "key": "limits.max_order_value", "kind": "number", "required_for_live": true, ... },
+    { "key": "limits.max_orders", "kind": "integer", "min": 0, ... },
     ...
   ],
-  "actions": [ { "id": "test_connection", "label": "Test connection" } ],
-  "errors": [ ...mapping files that could not be read... ]
+  "actions": [ { "id": "test_connection", "label": "Test connection" } ]
 }
 ```
 
-Field kinds are the database's (`text`, `number`, `secret`, `path`, `bool`, `select`,
-`map`) plus `list` (`limits.symbols`) and `url` (`base_url`); a field's `key` is its
-place in the connection file (`limits.max_orders`). The largest connection or mapping
-file Studio reads is a setting too (`Brokers::with_max_file_bytes`, 64 KiB by default).
-A `secret` field is never shown back. Its `sources` list where the value may live,
-and a page saves the source, never the value: a variable name, a file path, or a
-secret it has handed to the server's secret store (`Brokers::with_secret_store`),
-saved as `{"store": "KEY"}`. `ConnectionSpec::to_file()` gives the JSON to save, and
-`ConnectionSpec::settings_view()` the values to fill a form with
-(`{name, description, mapping, environment, real_money, hosts, credentials, limits}`).
+A credential is `required: false` so a connection can be saved before its keys are
+at hand; `needed: true` marks the ones it cannot trade without, which the
+dashboard lists as missing. Every credential is a `secret` field, account numbers
+included. `GET /api/brokers/{name}/settings` gives one connection's current values
+(`{name, description, mapping, environment, real_money, hosts, credentials,
+limits, missing}`, credential sources only).
 
 ## Safety
 
@@ -467,10 +505,10 @@ deployment is restored (state from the log) but stays paused, saying why.
 | Request | Purpose |
 | --- | --- |
 | `GET /api/brokers` | Connections (mapping, paper or live, hosts, limits), readiness, missing credentials, `kill_switch`, `allow_live` |
-| `GET /api/brokers/schema` | The brokerage section of the settings page: every mapping's form ([above](#in-the-dashboards-settings)) |
+| `GET /api/brokers/schema` | The Brokerage accounts section of Settings: every mapping's form ([above](#in-settings)) |
 | `GET /api/brokers/{name}/settings` | One connection's settings: credential sources, never values |
-| `POST /api/brokers/import` `doc or [docs]` | Save mappings and connections from JSON; replies with what was saved and what was refused, and why |
-| `PUT /api/brokers/connections/{name}` `connection` | Add or replace a connection (its `name` must match) |
+| `POST /api/brokers/import` `file or [files]` | Save mappings and connections from `eztrading-config` JSON; replies with what was saved and what was refused, and why |
+| `PUT /api/brokers/connections/{name}` `{"type", "values"}` | Add or edit a connection (a `name` in the body must match); values left out are kept |
 | `DELETE /api/brokers/connections/{name}` | Remove a connection no running deployment uses |
 | `GET` / `PUT` / `DELETE /api/brokers/mappings/{api}` | Read, add or replace (its `api` must match), or remove a mapping no connection uses |
 | `POST /api/brokers/{name}/test` `{"symbol"?}` | Read-only check: credentials, account, positions, open orders, a quote. Never places an order. |
