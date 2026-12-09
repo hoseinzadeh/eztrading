@@ -19,8 +19,8 @@ struct Args {
     #[arg(long, default_value_t = String::from("root"))]
     db_user: String,
 
-    /// The password of Database Server
-    #[arg(long, default_value_t = String::from("12345678"))]
+    /// The password of Database Server (srvman sets EZTRADING_DB_PASSWORD)
+    #[arg(long, env = "EZTRADING_DB_PASSWORD", hide_env_values = true, default_value_t = String::from("12345678"))]
     db_password: String,
 
     /// Number of schedulers
@@ -28,11 +28,11 @@ struct Args {
     capacity: usize,
 
     /// The workspace directory
-    #[arg(short, long, default_value_t = String::from("/tmp/eztrading"))]
+    #[arg(short, long, env = "EZT_JOBSRV_WORKSPACE", default_value_t = String::from("/tmp/eztrading"))]
     workspace: String,
 
-    /// Path to scheduler.dylib
-    #[arg(long, default_value_t = String::from("package/common/scheduler.dylib"))]
+    /// Path to the scheduler library (scheduler.so, or scheduler.dylib on macOS)
+    #[arg(long, env = "EZT_SCHEDULER_LIB", default_value_t = default_sch_lib())]
     sch_lib: String,
 
     /// The IP address of the SrvMan (e.g., "127.0.0.1:2030")
@@ -42,6 +42,11 @@ struct Args {
     /// An id assigned by the SrvMan (required when using `srvman`)
     #[arg(long)]
     id: Option<usize>,
+}
+
+fn default_sch_lib() -> String {
+    let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+    format!("package/common/scheduler.{ext}")
 }
 
 fn main() -> Result<(), Status> {

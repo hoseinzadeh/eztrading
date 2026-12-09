@@ -7,8 +7,8 @@ use clap::Parser;
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
 struct Args {
-    /// The IP address of CodeSrv
-    #[arg(long, default_value_t = String::from("127.0.0.1:2022"))]
+    /// The address CodeSrv listens on
+    #[arg(long, env = "EZT_CODESRV_ADDR", default_value_t = String::from("127.0.0.1:2024"))]
     ip: String,
 
     /// The IP address of Database Server
@@ -19,20 +19,20 @@ struct Args {
     #[arg(long, default_value_t = String::from("root"))]
     db_user: String,
 
-    /// The password of Database Server
-    #[arg(long, default_value_t = String::from("12345678"))]
+    /// The password of Database Server (srvman sets EZTRADING_DB_PASSWORD)
+    #[arg(long, env = "EZTRADING_DB_PASSWORD", hide_env_values = true, default_value_t = String::from("12345678"))]
     db_password: String,
 
-    /// Path to the workspace directory
-    #[arg(long, short('w'))]
+    /// Path to the workspace directory (default /tmp/eztrading/codesrv)
+    #[arg(long, short('w'), env = "EZT_CODESRV_WORKSPACE")]
     workspace: Option<String>,
 
-    /// Path to the code template directory
-    #[arg(long, short('t'))]
+    /// Path to the code template directory (default package)
+    #[arg(long, short('t'), env = "EZT_CODESRV_TEMPLATE")]
     template: Option<String>,
 
-    /// Path to the build script
-    #[arg(long, short('b'))]
+    /// Path to the build script (default ./pack.sh)
+    #[arg(long, short('b'), env = "EZT_CODESRV_BUILD_SCRIPT")]
     build_script: Option<String>,
 
     /// The IP address of SrvMan (e.g., "127.0.0.1:2030")

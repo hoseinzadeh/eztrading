@@ -162,6 +162,9 @@ pub fn configure(cfg: &mut web::ServiceConfig, state: web::Data<AppState>) {
                 .route("/api/live/{id}/limits", web::put().to(live_limits))
                 .route("/api/live/{id}/{action}", web::post().to(live_action))
                 .route("/api/settings", web::get().to(settings_get))
+                // `saved-secrets` can't be a section id (ids have no `-`)
+                .route("/api/settings/saved-secrets/{id}", web::put().to(secret_put))
+                .route("/api/settings/saved-secrets/{id}", web::delete().to(secret_remove))
                 .route("/api/settings/{section}", web::put().to(settings_put))
                 .route("/api/settings/{section}/test", web::post().to(settings_test))
                 .route("/api/settings/{section}/connections", web::post().to(settings_add))
@@ -579,6 +582,24 @@ async fn settings_remove(state: web::Data<AppState>, req: actix_web::HttpRequest
     Ok(HttpResponse::Ok().json(r))
 }
 
+#[derive(Deserialize)]
+struct SecretBody {
+    value: String,
+}
+
+/// Saves a secret under an id. Write-only: no route ever returns its value.
+async fn secret_put(state: web::Data<AppState>, req: actix_web::HttpRequest, id: web::Path<String>, body: web::Json<SecretBody>) -> ApiResult {
+    may_write(&state, &req)?;
+    let r = state.settings.set_secret(&id, &body.value).map_err(settings_err)?;
+    Ok(HttpResponse::Ok().json(r))
+}
+
+async fn secret_remove(state: web::Data<AppState>, req: actix_web::HttpRequest, id: web::Path<String>) -> ApiResult {
+    may_write(&state, &req)?;
+    let r = state.settings.remove_secret(&id).map_err(settings_err)?;
+    Ok(HttpResponse::Ok().json(r))
+}
+
 /// Tests values from the form before they are saved (a saved connection's secrets are used for
 /// fields left empty, as long as its address did not change).
 async fn settings_test(state: web::Data<AppState>, req: actix_web::HttpRequest, section: web::Path<String>, body: web::Json<SettingsBody>) -> ApiResult {
@@ -945,6 +966,17 @@ mod tests {
         assert!(!text.contains("sk-very-secret"));
         let v: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v["sections"]["assistant"]["values"]["api_key"]["set"], true);
+
+        // saved secrets: write-only, listed by id
+        let r = atest::call_service(&app, put("/api/settings/saved-secrets/broker-token", json!({"value": "tok-very-secret"})).to_request()).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let r = atest::call_service(&app, put("/api/settings/saved-secrets/bad%20id", json!({"value": "x"})).to_request()).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let body = atest::read_body(atest::call_service(&app, get("/api/settings").to_request()).await).await;
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("broker-token") && !text.contains("tok-very-secret"));
+        let r = atest::call_service(&app, atest::TestRequest::delete().uri("/api/settings/saved-secrets/broker-token").insert_header((header::HOST, "127.0.0.1:8787")).to_request()).await;
+        assert_eq!(r.status(), StatusCode::OK);
     }
 
     #[actix_web::test]

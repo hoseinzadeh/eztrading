@@ -33,7 +33,7 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 pub type EnvFn = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FieldKind {
     Text,
@@ -51,6 +51,8 @@ pub enum FieldKind {
     Path,
     /// A list of strings.
     List,
+    /// Names mapped to text (for example table names). Stored as a JSON object of strings.
+    Map,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -228,7 +230,64 @@ impl Field {
                 };
                 Ok(json!(items.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>()))
             }
+            FieldKind::Map => {
+                let pairs: Vec<(String, String)> = match v {
+                    Value::Object(o) => o.iter().map(|(k, x)| Ok((k.trim().to_owned(), text(x)?))).collect::<Result<_, String>>()?,
+                    // "name = value" lines, as the page sends them
+                    Value::String(s) => s
+                        .lines()
+                        .filter(|l| !l.trim().is_empty())
+                        .map(|l| l.split_once('=').map(|(k, x)| (k.trim().to_owned(), x.trim().to_owned())).ok_or_else(|| format!("{name}: write one `name = value` per line")))
+                        .collect::<Result<_, String>>()?,
+                    _ => return Err(format!("{name} must be a list of name = value pairs")),
+                };
+                let mut out = Map::new();
+                for (k, x) in pairs {
+                    if k.is_empty() || k.len() > 200 || k.chars().any(|c| c.is_control()) {
+                        return Err(format!("{name}: `{k}` is not a valid name"));
+                    }
+                    out.insert(k, Value::String(x));
+                }
+                Ok(Value::Object(out))
+            }
         }
+    }
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+impl Field {
+    /// A field from its JSON description (see [`Section::from_json`]).
+    pub fn from_json(v: &Value) -> Result<Field, String> {
+        let key = v.get("key").and_then(Value::as_str).ok_or("a settings field needs `key`")?;
+        // `.` for nested settings, e.g. `credentials.token`
+        if key.is_empty() || key.len() > 64 || key.starts_with('.') || key.ends_with('.') || key.contains("..") || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.') {
+            return Err(format!("`{key}` is not a valid field key"));
+        }
+        let kind_name = v.get("kind").and_then(Value::as_str).unwrap_or("text");
+        let kind: FieldKind = serde_json::from_value(json!(kind_name)).map_err(|_| format!("field `{key}`: unknown kind `{kind_name}`"))?;
+        let mut f = Field::new(key, v.get("label").and_then(Value::as_str).unwrap_or(key), kind);
+        let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
+        f.help = s("help");
+        f.placeholder = s("placeholder");
+        f.env = v.get("env").and_then(Value::as_str).map(str::to_owned);
+        f.required = v.get("required").and_then(Value::as_bool).unwrap_or(false);
+        f.restart = v.get("restart").and_then(Value::as_bool).unwrap_or(false);
+        f.min = v.get("min").and_then(Value::as_f64);
+        f.max = v.get("max").and_then(Value::as_f64);
+        f.options = v.get("options").and_then(Value::as_array).map(|a| a.iter().filter_map(|o| o.as_str().map(str::to_owned)).collect()).unwrap_or_default();
+        if f.kind == FieldKind::Select && f.options.is_empty() {
+            return Err(format!("field `{key}`: a select needs `options`"));
+        }
+        if let Some(d) = v.get("default").filter(|d| !d.is_null()) {
+            if f.kind == FieldKind::Secret {
+                return Err(format!("field `{key}`: a secret cannot have a default"));
+            }
+            f.default = f.validate(d).map_err(|e| format!("field `{key}`: default: {e}"))?;
+        }
+        Ok(f)
     }
 }
 
@@ -271,7 +330,12 @@ impl ConnectionType {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SectionKind {
     Single { fields: Vec<Field> },
-    Connections { types: Vec<ConnectionType> },
+    Connections {
+        types: Vec<ConnectionType>,
+        /// At most this many connections (1 for "pick one backend", like the database).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        max_connections: Option<usize>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -293,7 +357,7 @@ impl Section {
         Self { id: id.into(), title: title.into(), description: String::new(), order: 100, kind: SectionKind::Single { fields }, testable: false }
     }
     pub fn connections(id: &str, title: &str, types: Vec<ConnectionType>) -> Self {
-        Self { id: id.into(), title: title.into(), description: String::new(), order: 100, kind: SectionKind::Connections { types }, testable: false }
+        Self { id: id.into(), title: title.into(), description: String::new(), order: 100, kind: SectionKind::Connections { types, max_connections: None }, testable: false }
     }
     pub fn description(mut self, d: &str) -> Self {
         self.description = d.into();
@@ -303,11 +367,66 @@ impl Section {
         self.order = o;
         self
     }
+    /// Limits a connections section to `n` entries (1 for a section where you pick one backend).
+    pub fn max_connections(mut self, n: usize) -> Self {
+        if let SectionKind::Connections { max_connections, .. } = &mut self.kind {
+            *max_connections = Some(n.max(1));
+        }
+        self
+    }
+
+    /// Builds a section from a JSON description, for parts of the platform that describe their
+    /// settings as data instead of depending on this crate (see docs/settings.md). Two shapes:
+    ///
+    /// * `{"section", "title", "key", "backends": [{"name", "label", "help", "fields"}], "common": [fields],
+    ///   "actions": [{"id": "test_connection"}], "multiple": false}`: choose one backend (or keep a
+    ///   list of named ones when `multiple` is true); `common` fields are added to every backend;
+    /// * `{"section", "title", "fields": [fields]}`: one form.
+    ///
+    /// A field is `{"key", "label", "kind", "required", "default", "help", "options", "placeholder",
+    /// "env", "min", "max", "restart"}`; kinds are those of [`FieldKind`] (`text`, `number`,
+    /// `integer`, `bool`, `select`, `secret`, `url`, `address`, `path`, `list`, `map`).
+    pub fn from_json(v: &Value) -> Result<Section, String> {
+        let id = v.get("section").or_else(|| v.get("id")).and_then(Value::as_str).ok_or("a settings section needs `section`")?;
+        if !valid_id(id) {
+            return Err(format!("`{id}` is not a valid section id (lowercase letters, digits and _)"));
+        }
+        let title = v.get("title").and_then(Value::as_str).unwrap_or(id);
+        let fields_of = |list: Option<&Value>| -> Result<Vec<Field>, String> {
+            list.and_then(Value::as_array).map(|a| a.iter().map(Field::from_json).collect()).unwrap_or(Ok(vec![]))
+        };
+        let testable = v.get("actions").and_then(Value::as_array).map_or(false, |a| a.iter().any(|x| x.get("id").and_then(Value::as_str) == Some("test_connection")));
+        let mut sec = if let Some(backends) = v.get("backends").and_then(Value::as_array) {
+            // every connection already has a name of its own; `to_json` hands it back as `name`
+            let common: Vec<Field> = fields_of(v.get("common"))?.into_iter().filter(|f| f.key != "name").collect();
+            let mut types = vec![];
+            for b in backends {
+                let bid = b.get("name").or_else(|| b.get("id")).and_then(Value::as_str).ok_or("a backend needs `name`")?;
+                let mut fields = fields_of(b.get("fields"))?;
+                fields.extend(common.iter().filter(|c| !fields.iter().any(|f| f.key == c.key)).cloned().collect::<Vec<_>>());
+                let mut ty = ConnectionType::new(bid, b.get("label").and_then(Value::as_str).unwrap_or(bid), fields);
+                ty.description = b.get("help").or_else(|| b.get("description")).and_then(Value::as_str).unwrap_or("").into();
+                ty.testable = testable;
+                types.push(ty);
+            }
+            let s = Section::connections(id, title, types);
+            if v.get("multiple").and_then(Value::as_bool).unwrap_or(false) { s } else { s.max_connections(1) }
+        } else {
+            let mut s = Section::single(id, title, fields_of(v.get("fields"))?);
+            s.testable = testable;
+            s
+        };
+        sec.description = v.get("help").or_else(|| v.get("description")).and_then(Value::as_str).unwrap_or("").into();
+        if let Some(o) = v.get("order").and_then(Value::as_i64) {
+            sec.order = o as i32;
+        }
+        Ok(sec)
+    }
 
     fn fields(&self, conn_type: Option<&str>) -> Option<&[Field]> {
         match (&self.kind, conn_type) {
             (SectionKind::Single { fields }, None) => Some(fields),
-            (SectionKind::Connections { types }, Some(t)) => types.iter().find(|ct| ct.id == t).map(|ct| ct.fields.as_slice()),
+            (SectionKind::Connections { types, .. }, Some(t)) => types.iter().find(|ct| ct.id == t).map(|ct| ct.fields.as_slice()),
             _ => None,
         }
     }
@@ -323,6 +442,34 @@ pub struct Resolved {
 }
 
 impl Resolved {
+    /// The values as one JSON object (a dotted key like `limits.max_orders` nested), with the
+    /// type under `type_key` and, for a connection, its name under `name` (unless a field is
+    /// called that), e.g. `{"backend": "mysql", "host": …}`, ready to deserialize into the owner's own config struct. Holds secrets: never log it.
+    pub fn to_json(&self, type_key: &str) -> Value {
+        // dotted keys become nested objects: `credentials.token` -> {"credentials": {"token": …}}
+        let mut m = Map::new();
+        for (k, v) in &self.values {
+            let mut parts: Vec<&str> = k.split('.').collect();
+            let last = parts.pop().unwrap_or_default();
+            let mut at = &mut m;
+            for p in parts {
+                let slot = at.entry(p).or_insert_with(|| Value::Object(Map::new()));
+                if !slot.is_object() {
+                    *slot = Value::Object(Map::new());
+                }
+                at = slot.as_object_mut().expect("an object");
+            }
+            at.insert(last.into(), v.clone());
+        }
+        if !self.name.is_empty() && !self.kind.is_empty() {
+            m.entry("name").or_insert_with(|| Value::String(self.name.clone()));
+        }
+        if !type_key.is_empty() && !self.kind.is_empty() {
+            m.insert(type_key.into(), Value::String(self.kind.clone()));
+        }
+        Value::Object(m)
+    }
+
     pub fn str(&self, key: &str) -> String {
         match self.values.get(key) {
             Some(Value::String(s)) => s.clone(),
@@ -394,6 +541,10 @@ struct Data {
 }
 
 const MAX_CONNECTIONS: usize = 100;
+/// The bucket in `secrets.toml` for saved secrets that code looks up by id (no section id can
+/// contain `@`).
+const SAVED: &str = "@saved";
+const MAX_SAVED: usize = 200;
 
 pub fn valid_connection_name(n: &str) -> bool {
     !n.is_empty() && n.len() <= 40 && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
@@ -511,6 +662,12 @@ impl Settings {
         s.sort_by(|a, b| (a.order, &a.title).cmp(&(b.order, &b.title)));
     }
 
+    /// Registers a section described as JSON (see [`Section::from_json`]).
+    pub fn register_json(&self, v: &Value) -> Result<(), String> {
+        self.register(Section::from_json(v)?);
+        Ok(())
+    }
+
     /// Adds a connection type to a connections section (creating the section if needed).
     pub fn register_type(&self, section_id: &str, title: &str, ty: ConnectionType) {
         let mut s = self.sections.write().unwrap_or_else(|p| p.into_inner());
@@ -518,7 +675,7 @@ impl Settings {
             s.push(Section::connections(section_id, title, vec![]));
         }
         if let Some(sec) = s.iter_mut().find(|x| x.id == section_id) {
-            if let SectionKind::Connections { types } = &mut sec.kind {
+            if let SectionKind::Connections { types, .. } = &mut sec.kind {
                 types.retain(|t| t.id != ty.id);
                 types.push(ty);
             }
@@ -533,8 +690,8 @@ impl Settings {
             if let Some(sec) = s.iter_mut().find(|x| x.id == section_id) {
                 match &mut sec.kind {
                     SectionKind::Single { .. } => sec.testable = true,
-                    SectionKind::Connections { types } => {
-                        if let Some(t) = types.iter_mut().find(|t| t.id == conn_type) {
+                    SectionKind::Connections { types, .. } => {
+                        for t in types.iter_mut().filter(|t| conn_type.is_empty() || t.id == conn_type) {
                             t.testable = true;
                         }
                     }
@@ -758,6 +915,7 @@ impl Settings {
             "restart_pending": lock(&self.restart_pending).iter().cloned().collect::<Vec<_>>(),
             "schema": sections,
             "sections": out,
+            "saved_secrets": data.secrets.get(SAVED).map(|m| m.keys().cloned().collect::<Vec<_>>()).unwrap_or_default(),
         })
     }
 
@@ -801,6 +959,11 @@ impl Settings {
         }
         if list.len() >= MAX_CONNECTIONS {
             return Err(SettingsError::Conflict(format!("at most {MAX_CONNECTIONS} connections per section")));
+        }
+        if let SectionKind::Connections { max_connections: Some(max), .. } = &sec.kind {
+            if list.len() >= *max {
+                return Err(SettingsError::Conflict(format!("{} holds at most {max} connection(s); edit or remove the one there", sec.title)));
+            }
         }
         let mut next = data.clone();
         let mut conn = StoredConn { name: name.into(), kind: kind.into(), values: Map::new() };
@@ -879,6 +1042,65 @@ impl Settings {
         Ok(json!({ "ok": true }))
     }
 
+    // ---- saved secrets ---------------------------------------------------------
+
+    /// A secret saved under an id (for code that refers to secrets by id, like a brokerage
+    /// connection's `{"store": "id"}`). A saved `${NAME}` reads the environment variable.
+    pub fn secret(&self, id: &str) -> Option<String> {
+        let v = lock(&self.data).secrets.get(SAVED)?.get(id)?.clone();
+        match env_ref(&v) {
+            Some(name) => (self.env)(&name),
+            None => v.as_str().map(str::to_owned),
+        }
+        .filter(|s| !s.is_empty())
+    }
+
+    /// [`Settings::secret`] as a function to hand to other code.
+    pub fn secret_store(self: &Arc<Self>) -> Arc<dyn Fn(&str) -> Option<String> + Send + Sync> {
+        let s = self.clone();
+        Arc::new(move |id| s.secret(id))
+    }
+
+    /// The ids of the saved secrets (never their values).
+    pub fn secret_ids(&self) -> Vec<String> {
+        lock(&self.data).secrets.get(SAVED).map(|m| m.keys().cloned().collect()).unwrap_or_default()
+    }
+
+    /// Saves (or replaces) a secret under an id: 1 to 40 letters, digits, `-` or `_`.
+    pub fn set_secret(&self, id: &str, value: &str) -> Res<Value> {
+        if !valid_connection_name(id) {
+            return Err(SettingsError::Invalid("a secret's id is 1 to 40 letters, digits, - or _".into()));
+        }
+        if value.is_empty() || value.len() > 16 * 1024 || value.contains('\0') {
+            return Err(SettingsError::Invalid("a secret is 1 byte to 16 KiB of text".into()));
+        }
+        let mut data = lock(&self.data);
+        let mut next = data.clone();
+        let saved = next.secrets.entry(SAVED.into()).or_default();
+        if !saved.contains_key(id) && saved.len() >= MAX_SAVED {
+            return Err(SettingsError::Conflict(format!("at most {MAX_SAVED} saved secrets")));
+        }
+        saved.insert(id.into(), Value::String(value.into()));
+        self.save(&next)?;
+        *data = next;
+        drop(data);
+        self.notify(SAVED);
+        Ok(json!({ "ok": true }))
+    }
+
+    pub fn remove_secret(&self, id: &str) -> Res<Value> {
+        let mut data = lock(&self.data);
+        let mut next = data.clone();
+        if next.secrets.get_mut(SAVED).and_then(|m| m.remove(id)).is_none() {
+            return Err(SettingsError::NotFound(format!("there is no saved secret `{id}`")));
+        }
+        self.save(&next)?;
+        *data = next;
+        drop(data);
+        self.notify(SAVED);
+        Ok(json!({ "ok": true }))
+    }
+
     /// Runs the registered test on a saved connection (or single section when `name` is `None`).
     pub fn test(&self, section: &str, name: Option<&str>) -> Res<Value> {
         let (resolved, kind) = match name {
@@ -923,12 +1145,14 @@ impl Settings {
     }
 
     fn run_test(&self, section: &str, kind: &str, resolved: &Resolved) -> Res<Value> {
-        let tester = self
-            .testers
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
+        let testers = self.testers.read().unwrap_or_else(|p| p.into_inner());
+        // a tester registered with an empty type covers every type of the section
+        let tester = testers
             .get(&(section.to_owned(), kind.to_owned()))
-            .cloned()
+            .or_else(|| testers.get(&(section.to_owned(), String::new())))
+            .cloned();
+        drop(testers);
+        let tester = tester
             .ok_or_else(|| SettingsError::NotFound("there is no test for this connection type".into()))?;
         let mut steps = tester(resolved);
         // A tester must never echo a secret; scrub any that slipped into a detail.
@@ -1296,5 +1520,121 @@ mod tests {
         s.on_change("limits", Arc::new(move |st: &Settings| *seen2.lock().unwrap() = st.int("limits", "max_running")));
         s.update("limits", &obj(json!({ "max_running": 9 }))).unwrap();
         assert_eq!(*seen.lock().unwrap(), 9);
+    }
+
+    /// The shape the database code publishes (com::db::settings_schema) renders as a
+    /// one-connection section whose backends carry the common fields too.
+    fn database_schema() -> Value {
+        json!({
+            "section": "database", "title": "Database", "key": "backend",
+            "backends": [
+                { "name": "mysql", "label": "MySQL / MariaDB", "help": "One server for the cluster", "fields": [
+                    { "key": "host", "label": "Host", "kind": "text", "required": true, "default": "127.0.0.1", "help": "" },
+                    { "key": "port", "label": "Port", "kind": "number", "required": false, "default": 3306, "help": "" },
+                    { "key": "user", "label": "User", "kind": "text", "required": true, "help": "" },
+                    { "key": "password", "label": "Password", "kind": "secret", "required": false, "help": "" },
+                    { "key": "tls", "label": "TLS", "kind": "select", "required": false, "default": "prefer", "help": "", "options": ["prefer", "require", "disable"] }
+                ] },
+                { "name": "sqlite", "label": "SQLite", "help": "", "fields": [
+                    { "key": "path", "label": "Database file", "kind": "path", "required": true, "help": "" }
+                ] }
+            ],
+            "common": [
+                { "key": "tables", "label": "Table names", "kind": "map", "required": false, "help": "" },
+                { "key": "init_schema", "label": "Create tables", "kind": "bool", "required": false, "help": "" }
+            ],
+            "actions": [ { "id": "test_connection", "label": "Test connection" } ]
+        })
+    }
+
+    #[test]
+    fn sections_described_as_json() {
+        let s = Settings::in_memory(env_of(&[]));
+        s.register_json(&database_schema()).unwrap();
+        let view = s.view();
+        let sec = view["schema"].as_array().unwrap().iter().find(|x| x["id"] == "database").unwrap().clone();
+        assert_eq!(sec["kind"], "connections");
+        assert_eq!(sec["max_connections"], 1);
+        let mysql = &sec["types"][0];
+        assert_eq!(mysql["testable"], true);
+        let keys: Vec<_> = mysql["fields"].as_array().unwrap().iter().map(|f| f["key"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(keys, ["host", "port", "user", "password", "tls", "tables", "init_schema"]);
+        s.register_tester("database", "", Arc::new(|c: &Resolved| {
+            let j = c.to_json("backend");
+            vec![TestStep { name: "connect".into(), ok: j["backend"] == "mysql" && j["password"] == "pw" && j["tables"]["bots"] == "ezt_bots", detail: String::new() }]
+        }));
+        s.add_connection("database", "main", "mysql", &obj(json!({ "user": "ezt", "password": "pw", "tables": "bots = ezt_bots\nusers=ezt_users" }))).unwrap();
+        let c = s.connection("database", "main").unwrap();
+        assert_eq!(c.int("port"), 3306);
+        assert_eq!(c.values["tables"], json!({ "bots": "ezt_bots", "users": "ezt_users" }));
+        assert_eq!(s.test("database", Some("main")).unwrap()["ok"], true);
+        // pick one backend: a second connection is refused
+        assert!(matches!(s.add_connection("database", "other", "sqlite", &obj(json!({ "path": "/tmp/x.db" }))), Err(SettingsError::Conflict(_))));
+        assert!(s.add_connection("database", "main2", "mysql", &obj(json!({ "user": "u", "tables": "no equals sign" }))).is_err());
+    }
+
+    #[test]
+    fn bad_json_sections_are_refused() {
+        for bad in [
+            json!({ "title": "No id" }),
+            json!({ "section": "Bad Id" }),
+            json!({ "section": "x", "fields": [{ "key": "a", "kind": "colour" }] }),
+            json!({ "section": "x", "fields": [{ "key": "a", "kind": "select" }] }),
+            json!({ "section": "x", "fields": [{ "key": "a", "kind": "secret", "default": "pw" }] }),
+            json!({ "section": "x", "fields": [{ "key": "a", "kind": "number", "default": "ten" }] }),
+        ] {
+            assert!(Section::from_json(&bad).is_err(), "{bad}");
+        }
+        let single = Section::from_json(&json!({ "section": "ai", "title": "AI", "fields": [{ "key": "model", "kind": "text" }], "actions": [{ "id": "test_connection" }] })).unwrap();
+        assert!(single.testable);
+        let multi = Section::from_json(&json!({ "section": "brokers", "multiple": true, "backends": [{ "name": "tradier", "fields": [] }] })).unwrap();
+        assert!(matches!(multi.kind, SectionKind::Connections { max_connections: None, .. }));
+    }
+
+    #[test]
+    fn saved_secrets_by_id_never_reach_the_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Settings::open(dir.path(), env_of(&[("TOKEN_VAR", "from-env-1")])).unwrap();
+        s.set_secret("tradier-token", "very-secret-1").unwrap();
+        s.set_secret("from-env", "${TOKEN_VAR}").unwrap();
+        assert!(s.set_secret("bad/id", "x").is_err());
+        assert!(s.set_secret("empty", "").is_err());
+        let store = s.secret_store();
+        assert_eq!(store("tradier-token").as_deref(), Some("very-secret-1"));
+        assert_eq!(store("from-env").as_deref(), Some("from-env-1"));
+        assert_eq!(store("missing"), None);
+        let view = s.view().to_string();
+        assert!(view.contains("tradier-token") && !view.contains("very-secret-1"), "{view}");
+        // kept across restarts, in the owner-only file only
+        let again = Settings::open(dir.path(), env_of(&[])).unwrap();
+        assert_eq!(again.secret("tradier-token").as_deref(), Some("very-secret-1"));
+        assert!(!std::fs::read_to_string(dir.path().join("settings.toml")).unwrap_or_default().contains("very-secret-1"));
+        again.remove_secret("tradier-token").unwrap();
+        assert_eq!(again.secret("tradier-token"), None);
+        assert!(again.remove_secret("tradier-token").is_err());
+    }
+
+    #[test]
+    fn brokerage_schema_with_dotted_keys() {
+        let s = Settings::in_memory(env_of(&[]));
+        s.register_json(&json!({
+            "section": "brokers", "title": "Brokerage accounts", "key": "mapping", "multiple": true,
+            "backends": [{ "name": "tradier", "label": "Tradier", "fields": [
+                { "key": "credentials.token", "label": "Access token", "kind": "secret", "required": true, "sources": ["env", "file", "store"] }
+            ], "environments": [], "capabilities": {} }],
+            "common": [
+                { "key": "name", "label": "Connection name", "kind": "text", "required": true },
+                { "key": "environment", "label": "Environment", "kind": "select", "required": true, "default": "paper", "options": ["paper", "live"] },
+                { "key": "limits.max_order_value", "label": "Largest order", "kind": "number", "required_for_live": true }
+            ],
+            "actions": [{ "id": "test_connection", "label": "Test connection" }]
+        })).unwrap();
+        s.add_connection("brokers", "sandbox", "tradier", &obj(json!({ "credentials.token": "tok-12345", "limits.max_order_value": 2000 }))).unwrap();
+        s.add_connection("brokers", "second", "tradier", &obj(json!({ "credentials.token": "tok-2" }))).unwrap();
+        let j = s.connection("brokers", "sandbox").unwrap().to_json("mapping");
+        assert_eq!((j["name"].clone(), j["mapping"].clone(), j["environment"].clone()), (json!("sandbox"), json!("tradier"), json!("paper")));
+        assert_eq!((j["credentials"]["token"].clone(), j["limits"]["max_order_value"].clone()), (json!("tok-12345"), json!(2000.0)));
+        assert!(!s.view().to_string().contains("tok-12345"));
+        assert!(Field::from_json(&json!({ "key": "a..b" })).is_err());
     }
 }

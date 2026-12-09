@@ -927,6 +927,10 @@ function settingsInput(f, view, opts = {}) {
     input = el('select', { id });
     for (const o of f.options) input.append(el('option', { value: o, textContent: o === '' ? '(not set)' : o }));
     input.value = current == null ? '' : String(current);
+  } else if (f.kind === 'map') {
+    input = el('textarea', { id, rows: 4, spellcheck: false });
+    input.value = current && typeof current === 'object' ? Object.entries(current).map(([k, v]) => `${k} = ${v}`).join('\n') : '';
+    input.placeholder = f.placeholder || 'one name = value per line';
   } else if (f.kind === 'secret') {
     input = el('input', { type: 'password', id, autocomplete: 'new-password', spellcheck: false });
     input.placeholder = view && view.set ? 'saved: leave empty to keep' : (f.placeholder || 'not set');
@@ -972,10 +976,18 @@ function settingsInput(f, view, opts = {}) {
     if (f.kind === 'bool') v = input.checked;
     else if (f.kind === 'integer' || f.kind === 'number') v = input.value.trim() === '' ? null : Number(input.value);
     else if (f.kind === 'list') v = input.value.split(/[,\n]/).map((s) => s.trim()).filter(Boolean);
+    else if (f.kind === 'map') {
+      v = {};
+      for (const line of input.value.split('\n')) {
+        const i = line.indexOf('=');
+        if (line.trim() && i > 0) v[line.slice(0, i).trim()] = line.slice(i + 1).trim();
+      }
+    }
     else v = input.value.trim() === '' ? null : input.value.trim();
     if (opts.always) return v;
     const before = current == null ? null : current;
-    return JSON.stringify(v) === JSON.stringify(f.kind === 'list' && before == null ? [] : before) ? undefined : v;
+    const empty = f.kind === 'list' ? [] : f.kind === 'map' ? {} : null;
+    return JSON.stringify(v) === JSON.stringify(before == null ? empty : before) ? undefined : v;
   };
   const row = el('div', { className: 'set-field' });
   const label = el('label', { className: 'fl', htmlFor: id, textContent: f.label });
@@ -1024,7 +1036,7 @@ async function openSettings(sectionId) {
   try { await loadSettings(); } catch (e) { say('Cannot load the settings: ' + e.message, 'err'); return; }
   const sections = settingsUi.data.schema;
   if (!sections.length) return;
-  if (sectionId || !settingsSection(settingsUi.section)) settingsUi.section = sectionId || sections[0].id;
+  if (sectionId || (settingsUi.section !== SAVED_SECRETS && !settingsSection(settingsUi.section))) settingsUi.section = sectionId || sections[0].id;
   renderSettings();
 }
 
@@ -1061,10 +1073,15 @@ function renderSettings() {
     b.addEventListener('click', () => { settingsUi.section = s.id; renderSettings(); });
     nav.append(el('li', {}, b));
   }
+  const sb = el('button', { type: 'button', className: settingsUi.section === SAVED_SECRETS ? 'active' : '', textContent: 'Saved secrets' });
+  sb.append(el('span', { className: 'count', textContent: String((d.saved_secrets || []).length) }));
+  sb.addEventListener('click', () => { settingsUi.section = SAVED_SECRETS; renderSettings(); });
+  nav.append(el('li', {}, sb));
   renderSettingsBanner();
-  const s = settingsSection(settingsUi.section);
   const body = $('set-body');
   body.textContent = '';
+  if (settingsUi.section === SAVED_SECRETS) { renderSavedSecrets(body); return; }
+  const s = settingsSection(settingsUi.section);
   body.append(el('h2', { textContent: s.title }));
   if (s.description) body.append(el('p', { className: 'hint', textContent: s.description }));
   if (s.kind === 'single') renderSingleSection(s, body);
@@ -1150,8 +1167,9 @@ function renderConnectionSection(s, body) {
     ul.append(li);
   }
   body.append(ul);
-  if (settingsUi.data.editable) {
-    const add = el('button', { type: 'button', className: 'btn primary', textContent: 'Add connection' });
+  const full = s.max_connections != null && list.length >= s.max_connections;
+  if (settingsUi.data.editable && !full) {
+    const add = el('button', { type: 'button', className: 'btn primary', textContent: s.max_connections === 1 ? 'Set up' : 'Add connection' });
     add.addEventListener('click', () => openConnection(s, null));
     body.append(el('div', { className: 'row' }, add));
   }
@@ -1217,6 +1235,48 @@ async function testConnection() {
     const r = await api('POST', `/api/settings/${encodeURIComponent(s.id)}/test`, { name: existing ? existing.name : undefined, type: $('cn-type').value, values: collect(inputs) });
     renderSteps(ul, r);
   } catch (e) { ul.textContent = ''; ul.append(el('li', { className: 'no', textContent: e.message })); }
+}
+
+const SAVED_SECRETS = '@secrets';
+
+// Secrets saved by id, for connections that refer to one (a brokerage's {"store": "id"}).
+// Write-only: the page only ever learns the ids.
+function renderSavedSecrets(body) {
+  const ids = settingsUi.data.saved_secrets || [];
+  body.append(el('h2', { textContent: 'Saved secrets' }),
+    el('p', { className: 'hint', textContent: 'Secrets that other settings refer to by id, such as a brokerage connection whose token is saved here. Kept in this workspace in an owner-only file, never shown again after saving. Type ${NAME} to read an environment variable instead.' }));
+  const ul = el('ul', { className: 'conn-list' });
+  for (const id of ids) {
+    const li = el('li', {}, el('div', { className: 'ct' }, el('b', { textContent: id }), el('span', { className: 'badge set', textContent: 'set' })));
+    if (settingsUi.data.editable) {
+      const rm = el('button', { type: 'button', className: 'linkish', textContent: 'Remove' });
+      rm.addEventListener('click', async () => {
+        const ok = await choose({ title: `Remove the secret ${id}?`, text: 'Anything that refers to it stops working until you save it again.', options: [{ id: 'remove', label: 'Remove', cls: 'danger' }] });
+        if (!ok) return;
+        try { await api('DELETE', `/api/settings/saved-secrets/${encodeURIComponent(id)}`); say(`Removed ${id}.`, 'ok'); await openSettings(SAVED_SECRETS); } catch (e) { say(e.message, 'err'); }
+      });
+      li.firstChild.append(rm);
+    }
+    ul.append(li);
+  }
+  if (!ids.length) ul.append(el('li', { className: 'muted', textContent: 'No saved secrets yet.' }));
+  body.append(ul);
+  if (!settingsUi.data.editable) return;
+  const name = el('input', { type: 'text', placeholder: 'id, e.g. tradier-token', spellcheck: false, maxLength: 40 });
+  const value = el('input', { type: 'password', placeholder: 'secret (or ${NAME})', autocomplete: 'new-password', spellcheck: false });
+  const save = el('button', { type: 'button', className: 'btn primary', textContent: 'Save secret' });
+  save.addEventListener('click', async () => {
+    const id = name.value.trim();
+    if (!id || !value.value) { say('Give an id and a value.', 'err'); return; }
+    save.disabled = true;
+    try {
+      await api('PUT', `/api/settings/saved-secrets/${encodeURIComponent(id)}`, { value: value.value });
+      value.value = '';
+      say(`Saved ${id}.`, 'ok');
+      await openSettings(SAVED_SECRETS);
+    } catch (e) { say(e.message, 'err'); } finally { save.disabled = false; }
+  });
+  body.append(el('div', { className: 'row' }, name, value, save));
 }
 
 async function removeConnection(s, c) {

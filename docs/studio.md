@@ -29,9 +29,13 @@ Run it from the repository root (it reads the standard library from
 example strategies and their tests; point `--dir` somewhere else to use your own
 folder.
 
+Everything below, and more (limits, timeouts, the AI client), can also be set in
+the **Settings** page; see [settings.md](settings.md). A flag overrides what is
+saved there, and an environment variable is used when nothing is saved.
+
 | Option | Environment | Default | Meaning |
 | --- | --- | --- | --- |
-| `--dir` | | `strategies` | Workspace folder with your `.sm` and `.test.json` files |
+| `--dir` | | `strategies` | Workspace folder with your `.sm` and `.test.json` files. Settings are kept in its `.studio` folder. |
 | `--host`, `--port` | | `127.0.0.1`, `8787` | Where to listen. Keep it on loopback (see [Security](#security)). |
 | `--allow-host` | | | Extra `Host` name to accept (behind a reverse proxy). Repeatable. |
 | `--compiler` | `EZT_COMPILER` | `compile` next to `ezt-studio`, then `PATH` | SML compiler binary |
@@ -40,7 +44,8 @@ folder.
 | `--no-ai` | | | Disable the AI tab even if a key is set |
 | `--srvman` | `EZT_SRVMAN` | | Address of the server cluster's srvman: adds the Cluster tab and deploy button ([cluster.md](cluster.md)) |
 | `--allow-live` | | | Allow brokerage connections that trade real money ([brokers.md](brokers.md)) |
-| | `ANTHROPIC_API_KEY` | | Enables the AI tab |
+| | `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL` | | API key (enables the AI tab) and API address |
+| | `EZT_SETTINGS_TOKEN` | | Lets the Settings page make changes when Studio listens beyond loopback ([settings.md](settings.md#who-can-change-settings)) |
 
 The page loads three libraries from the jsDelivr CDN at pinned versions, so
 **the first load needs internet access**: [Monaco](https://microsoft.github.io/monaco-editor/)
@@ -151,7 +156,7 @@ The same files are checked in CI for the shipped examples
 
 ## AI tab
 
-With `ANTHROPIC_API_KEY` set, the tab can **generate** a strategy from a
+With an API key set (in Settings, or `ANTHROPIC_API_KEY`), the tab can **generate** a strategy from a
 description, **fix** the problems in the editor, or **explain** the strategy and
 its risks. It is the [`ezt-agent`](agent.md) loop: the model proposes, the real
 compiler checks, the model repairs, and only an accepted strategy comes back.
@@ -170,7 +175,10 @@ Studio is a local development tool with no login.
   carries an `Origin` header must come from one of Studio's own origins, which
   also covers the cross-site "simple" requests that skip preflight.
 * It reads and writes only `*.sm` and `*.test.json` files **directly inside** the
-  workspace folder (no subfolders, no `..`), at most 256 KiB each.
+  workspace folder (no subfolders, no `..`), at most 256 KiB each (adjustable in Settings).
+* Settings can be changed from the page only on loopback, or with `EZT_SETTINGS_TOKEN`.
+  Secrets entered there are write-only and kept in an owner-only file
+  ([settings.md](settings.md#secrets)).
 * Diagram labels are escaped and rendered by Mermaid in strict mode; all other
   text is inserted into the page as text.
 * The AI tab uses your API key on your behalf, so do not expose Studio to other
@@ -190,6 +198,7 @@ endpoints are in [live.md](live.md#http-api)):
 | `POST /api/backtest` `{source, params, data, bar_seconds, initial_cash, fee_bps}` | Simulate; returns the backtest and a captured test |
 | `POST /api/test` `{source, tests}` | Run a `.test.json` document against a strategy |
 | `GET /api/ai/status`, `POST /api/ai/{generate,fix,explain}` | AI features |
+| `GET /api/settings` and the routes in [settings.md](settings.md#http-api) | Settings |
 
 Domain errors (a strategy that cannot be simulated) come back as HTTP 200 with
 `"ok": false` and a message; malformed requests are HTTP 400.

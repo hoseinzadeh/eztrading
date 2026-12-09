@@ -47,23 +47,54 @@ You need: Rust, `g++` (C++20), `clang`, OpenSSL, `ssh`, and MySQL or MariaDB.
 3. **SSH**: srvman starts servers with `ssh user@host`. For one machine, make
    `ssh localhost true` work without a password (a key in `authorized_keys`).
 
-4. **Configure**: copy `system.example.toml` to `system.toml` in the repository root, fill in the MySQL
-   password, your user, and **absolute paths** (the commands run in the SSH user's home directory).
-   Set the data server's `apikey` (or `TWELVEDATA_API_KEY`) and the `symbols` it streams: bots can only
-   listen to symbols the data server streams.
+4. **Configure**: copy `system.example.toml` to `system.toml` in the repository root, fill in your
+   user and **absolute paths** (the commands run in the SSH user's home directory). Give the MySQL
+   password as `pswd` in `[database]`. Set the data
+   server's `apikey` (or `TWELVEDATA_API_KEY`) and the `symbols` it streams: bots can only listen to
+   symbols the data server streams. All options are under [Configuration](#configuration).
 
 5. **Start**:
 
    ```sh
-   scripts/cluster.sh up           # starts srvman, which starts the rest; logs in ~/.eztrading/
+   scripts/cluster.sh up           # starts srvman, which starts the rest; logs in ~/.eztrading/ (log_dir)
    cargo run -p cli -- -s 127.0.0.1:2022
    ```
 
    Without a Twelve Data account you can use the local stand-in
    (`pip install websockets; python3 tools/fake_twelvedata.py`) and tell the data server where it is with
-   `TWELVEDATA_API_URL=http://127.0.0.1:3030` and `TWELVEDATA_WS_URL=ws://127.0.0.1:3030` in the SSH
-   user's environment (for example `/etc/environment` when PAM is enabled). The stand-in imitates the
-   shape of the API; it is not the service.
+   `TWELVEDATA_API_URL = "http://127.0.0.1:3030"` and `TWELVEDATA_WS_URL = "ws://127.0.0.1:3030"`
+   under `[env]` (or `[servers.datasrv.env]`) in `system.toml`. The stand-in imitates the shape of the
+   API; it is not the service.
+
+## Configuration
+
+srvman reads `system.toml` from the directory it starts in, or the file given as its first argument
+or in `EZT_SYSTEM_CONFIG`. `system.example.toml` lists every key with its default. Beyond the servers
+themselves:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `system.log_dir` | `~/.eztrading` | Folder on each server machine for logs (`<name>.out`, `.err`) and pid files |
+| `system.startup_grace` | 300 | Seconds a new server gets to send its first heartbeat |
+| `system.restart_grace` | 30 | Seconds a restarted server gets before it can be restarted again |
+| `system.ssh`, `system.ssh_options` | `ssh`, none | The ssh program and extra arguments (a key, `BatchMode=yes`, a port) |
+| `system.tls_cert`, `system.tls_key` | `secret/cert.pem`, `secret/key.pem` | Certificate and key of srvman's HTTPS API |
+| `database.pswd` | | The MySQL password |
+| `[env]` | | Environment variables for every server, e.g. `EZT_LISTEN_BACKLOG` |
+| `[servers.<kind>.env]` | | Environment variables for one server (`[servers.jobsrv.1.env]`) |
+
+**Secrets do not go on command lines.** srvman hands the database password and the data server's
+API key to each server as environment variables (`EZTRADING_DB_PASSWORD`, `TWELVEDATA_API_KEY`),
+together with the `env` tables, over the ssh connection's standard input. They no longer show in
+`ps` on the server machines or in ssh logs. An `apikey` or `env` value written as `"${NAME}"` is
+copied from srvman's own environment, so it doesn't have to be in `system.toml`.
+
+Every server's listen backlog is `EZT_LISTEN_BACKLOG` (default 128; it used to be 2, which refused
+connections under any burst), and servers can listen on IPv6 addresses. Run by hand, `jobsrv` and
+`codesrv` read the password from `EZTRADING_DB_PASSWORD`, and take `EZT_JOBSRV_WORKSPACE`, `EZT_SCHEDULER_LIB` (default `scheduler.so`, `.dylib` on macOS),
+`EZT_CODESRV_ADDR` (default `127.0.0.1:2024`, no longer srvman's 2022), `EZT_CODESRV_WORKSPACE`,
+`EZT_CODESRV_TEMPLATE` and `EZT_CODESRV_BUILD_SCRIPT`. The CLI takes `EZT_SERVER` for `-s` and
+keeps its history in `EZT_HOME` (default `~/.eztrading`).
 
 ## Use it from the CLI
 
@@ -85,7 +116,7 @@ stop 3                                    # a bot id from `list bots`
 Start Studio with the srvman address:
 
 ```sh
-cargo run -p studio -- --srvman 127.0.0.1:2022      # or EZT_SRVMAN=...
+cargo run -p studio -- --srvman 127.0.0.1:2022      # or EZT_SRVMAN=..., or Settings > Service cluster
 ```
 
 ![The Cluster tab](img/studio-cluster.png)

@@ -701,6 +701,31 @@ pub trait Server {
     }
 }
 
+/// Connections that may wait to be accepted, unless `EZT_LISTEN_BACKLOG` says otherwise.
+/// (It used to be 2, which refused connections under any burst.)
+pub const DEFAULT_LISTEN_BACKLOG: i32 = 128;
+
+/// Reads a backlog value as given in `EZT_LISTEN_BACKLOG`: a whole number from 1 to 65535.
+pub fn parse_listen_backlog(value: Option<&str>) -> i32 {
+    value
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .filter(|n| (1..=65535).contains(n))
+        .unwrap_or(DEFAULT_LISTEN_BACKLOG)
+}
+
+/// The listen backlog for every server socket (environment variable `EZT_LISTEN_BACKLOG`).
+pub fn listen_backlog() -> i32 {
+    static BACKLOG: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *BACKLOG.get_or_init(|| {
+        let raw = std::env::var("EZT_LISTEN_BACKLOG").ok();
+        let n = parse_listen_backlog(raw.as_deref());
+        if raw.as_deref().map_or(false, |r| r.trim() != n.to_string()) {
+            eprintln!("warning: EZT_LISTEN_BACKLOG must be a whole number from 1 to 65535; using {n}");
+        }
+        n
+    })
+}
+
 pub fn listen_impl(
     addr: &str,
     file: &'static str,
@@ -708,11 +733,14 @@ pub fn listen_impl(
     kind: ErrorCode,
 ) -> Result<TcpListener, Status> {
     use net2::{unix::UnixTcpBuilderExt, TcpBuilder};
-    let builder = Status::convert(TcpBuilder::new_v4(), file, line, kind)?;
+    use std::net::ToSocketAddrs;
+    // Bind IPv6 addresses (e.g. [::]:9231) too, not only IPv4.
+    let v6 = addr.to_socket_addrs().ok().and_then(|mut a| a.next()).map_or(false, |a| a.is_ipv6());
+    let builder = Status::convert(if v6 { TcpBuilder::new_v6() } else { TcpBuilder::new_v4() }, file, line, kind)?;
     let builder = Status::convert(builder.reuse_address(true), file, line, kind)?;
     let builder = Status::convert(builder.reuse_port(true), file, line, kind)?;
     let builder = Status::convert(builder.bind(addr), file, line, kind)?;
-    Status::convert(builder.listen(2), file, line, kind)
+    Status::convert(builder.listen(listen_backlog()), file, line, kind)
 }
 
 pub fn connect_impl(
@@ -756,4 +784,29 @@ macro_rules! listen {
             $crate::status::ErrorCode::Generic,
         )
     };
+}
+
+#[cfg(test)]
+mod listen_tests {
+    use super::*;
+
+    #[test]
+    fn backlog_defaults_and_bounds() {
+        assert_eq!(parse_listen_backlog(None), DEFAULT_LISTEN_BACKLOG);
+        assert_eq!(parse_listen_backlog(Some(" 512 ")), 512);
+        for bad in ["0", "-3", "70000", "many", ""] {
+            assert_eq!(parse_listen_backlog(Some(bad)), DEFAULT_LISTEN_BACKLOG, "{bad}");
+        }
+    }
+
+    #[test]
+    fn listens_on_ipv4_and_ipv6() {
+        let l = listen_impl("127.0.0.1:0", file!(), line!(), ErrorCode::Generic).unwrap();
+        assert!(l.local_addr().unwrap().is_ipv4());
+        // Not every machine has IPv6 loopback; only check it where it does.
+        if std::net::TcpListener::bind("[::1]:0").is_ok() {
+            let l = listen_impl("[::1]:0", file!(), line!(), ErrorCode::Generic).unwrap();
+            assert!(l.local_addr().unwrap().is_ipv6());
+        }
+    }
 }

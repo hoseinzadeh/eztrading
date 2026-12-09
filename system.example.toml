@@ -24,11 +24,34 @@ interval  = 30
 # The number of seconds to call a server dead (shoud be a multiply of interval)
 timeout = 300
 
+# Everything below in [system] is optional; the values shown are the defaults.
+# Folder on each server machine for the servers' logs and pid files
+# log_dir = "~/.eztrading"
+# Seconds a newly started server gets to send its first heartbeat
+# startup_grace = 300
+# Seconds a server restarted after a timeout gets before it can be restarted again
+# restart_grace = 30
+# The ssh program and extra arguments for it (e.g. a key or BatchMode)
+# ssh = "ssh"
+# ssh_options = ["-o", "BatchMode=yes", "-i", "/home/you/.ssh/eztrading"]
+# TLS certificate and key of the HTTPS API (relative to where srvman starts)
+# tls_cert = "secret/cert.pem"
+# tls_key = "secret/key.pem"
+
+# Environment variables for every server. They are sent over the ssh connection's input, not the
+# command line, so they do not show in `ps` on the servers. "${NAME}" copies srvman's own variable.
+# Servers also take an `env` table of their own, e.g. [servers.datasrv.env].
+[env]
+# EZT_LISTEN_BACKLOG = "128"     # connections that may wait to be accepted (default 128)
+# TWELVEDATA_API_URL = "http://127.0.0.1:8765"   # when testing with tools/fake_twelvedata.py
+
 [database]
 host = "127.0.0.1"
 port = 3306
 user = "root"
-pswd = "change-me" # your MySQL password
+# Your MySQL password. srvman hands it to the servers over ssh, not as an argument.
+# (The database settings are being reworked to read it from the environment instead.)
+pswd = "change-me"
 
 # srvman starts every server over SSH (key-based login to `user@host` must work), so use absolute
 # paths in `exec`, `schlib`, `template` and `build_script`: they are resolved on the target machine.
@@ -39,7 +62,8 @@ port = 2021
 user = "your-user"
 exec = "/path/to/eztrading/target/debug/datasrv"
 # Your Twelve Data key (https://twelvedata.com). Omit this line to use the
-# TWELVEDATA_API_KEY environment variable instead.
+# TWELVEDATA_API_KEY environment variable of the data server's machine, or write
+# apikey = "${TWELVEDATA_API_KEY}" to pass on srvman's own.
 apikey = "YOUR_TWELVEDATA_API_KEY"
 workspace = "/tmp/eztrading/data"
 # Symbols streamed in real time (the data server subscribes to these; bots can only listen to them)
