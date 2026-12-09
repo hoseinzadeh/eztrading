@@ -20,13 +20,13 @@ void Scheduler::run() {
     pool_m.lock();
     snapshot = jobs;
     pool_m.unlock();
-    acquire();
+    // `sig` is a binary semaphore that starts closed (live-ticks): each process signals it when
+    // it hands back with notify(), so wait for exactly one signal per process woken.
     for (Worker *job : snapshot) {
         if (!job->is_running()) continue;
         job->release(); // the process runs one state ...
         acquire();      // ... and hands back with notify()
     }
-    release();
 }
 
 extern "C" Scheduler *ezt_step_new() { return new Scheduler(); }
