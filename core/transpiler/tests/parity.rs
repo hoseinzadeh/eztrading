@@ -7,6 +7,9 @@
 //! never by a real provider: no keys and no network.
 //!
 //! The test needs a C++20 compiler (`g++`, or `$CXX`). Without one it is skipped with a note.
+//! The runtime and the strategies are built in parallel, and the objects and plugins are kept
+//! in target/tmp/parity between runs (keyed by a hash of their sources, the headers, the flags
+//! and the compiler's version), so a run where nothing changed builds nothing.
 
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
@@ -32,86 +35,183 @@ fn cxx() -> String {
     std::env::var("CXX").unwrap_or_else(|_| "g++".into())
 }
 
-/// Directory with the runtime objects, built once per test run. None when no compiler is found.
-fn runtime() -> Option<&'static (PathBuf, Vec<PathBuf>)> {
-    static RT: OnceLock<Option<(PathBuf, Vec<PathBuf>)>> = OnceLock::new();
-    RT.get_or_init(|| {
-        if Command::new(cxx()).arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
-            eprintln!("note: no C++ compiler ({}) found, so the Studio/engine parity tests are skipped", cxx());
-            return None;
+/// The strategies in tests/parity. They are all built together, before the first test runs.
+const STRATEGIES: [&str; 4] = ["language", "indicators", "ai", "errors"];
+
+/// The runtime sources each plugin is linked with.
+const RUNTIME: [&str; 7] = [
+    "package/common/account.cpp",
+    "package/common/contents.cpp",
+    "package/common/eztrading.cpp",
+    "package/common/json.cpp",
+    "package/common/sml.cpp",
+    "package/libs/std.cpp",
+    "package/test/step_scheduler.cpp",
+];
+
+const CXXFLAGS: [&str; 5] = ["-std=c++20", "-O1", "-fPIC", "-pthread", "-c"];
+
+/// A stable hash (FNV-1a), so cache keys stay the same between runs and Rust versions.
+#[derive(Clone, Copy)]
+struct Key(u64);
+impl Key {
+    fn new() -> Self {
+        Key(0xcbf2_9ce4_8422_2325)
+    }
+    fn add(mut self, bytes: &[u8]) -> Self {
+        for b in bytes.iter().chain(&[0xff]) {
+            self.0 = (self.0 ^ *b as u64).wrapping_mul(0x100_0000_01b3);
         }
-        let root = root();
-        let dir = std::env::temp_dir().join(format!("ezt-parity-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        // package/libs/std.cpp and std.h are generated (and git-ignored): the compiler writes
-        // them when it first compiles a strategy that uses the standard library.
-        let warmup = dir.join("std-warmup");
-        std::fs::create_dir_all(&warmup).unwrap();
-        std::fs::copy(root.join("tests/parity/language.sm"), warmup.join("language.sm")).unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_compile")).current_dir(&warmup).arg("-I").arg(root.join("package/libs")).arg("language.sm").output().unwrap();
-        assert!(root.join("package/libs/std.cpp").exists(), "the SML compiler did not generate the standard library:\n{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-        let sources = [
-            "package/common/account.cpp",
-            "package/common/contents.cpp",
-            "package/common/eztrading.cpp",
-            "package/common/json.cpp",
-            "package/common/sml.cpp",
-            "package/libs/std.cpp",
-            "package/test/step_scheduler.cpp",
-        ];
-        let mut objects = vec![];
-        for src in sources {
-            let obj = dir.join(Path::new(src).file_stem().unwrap()).with_extension("o");
-            let out = Command::new(cxx())
-                .args(["-std=c++20", "-O1", "-fPIC", "-pthread", "-c"])
-                .arg("-I").arg(root.join("package/inc"))
-                .arg("-I").arg(root.join("package/libs"))
-                .arg(root.join(src))
-                .arg("-o").arg(&obj)
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "{src} does not build:\n{}", String::from_utf8_lossy(&out.stderr));
-            objects.push(obj);
-        }
-        Some((dir, objects))
-    })
-    .as_ref()
+        self
+    }
+    /// A file's name and contents (not its folder, which differs between runs).
+    fn file(self, path: &Path) -> Self {
+        self.add(path.file_name().unwrap_or_default().to_string_lossy().as_bytes()).add(&std::fs::read(path).unwrap_or_default())
+    }
+    fn hex(self) -> String {
+        format!("{:016x}", self.0)
+    }
 }
 
-/// Compile `tests/parity/<name>.sm` and link it with the runtime into a plugin.
-fn plugin(name: &str) -> Option<PathBuf> {
-    let (dir, objects) = runtime()?;
-    static BUILT: OnceLock<Mutex<std::collections::BTreeMap<String, PathBuf>>> = OnceLock::new();
-    let built = BUILT.get_or_init(Default::default);
-    let mut built = built.lock().unwrap();
-    if let Some(p) = built.get(name) {
-        return Some(p.clone());
+/// Run a command and panic with its output if it fails.
+fn run(cmd: &mut Command, what: &str) {
+    let out = cmd.output().unwrap_or_else(|e| panic!("{what}: {e}"));
+    assert!(out.status.success(), "{what}:\n{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+}
+
+/// Compile a C++ file to `obj` unless the cache already has it. Writes go to a temporary name
+/// first, so an interrupted build never leaves a broken object behind.
+fn cxx_object(src: &Path, obj: &Path, includes: &[&Path]) {
+    if obj.exists() {
+        return;
     }
-    let root = root();
-    let work = dir.join(name);
-    std::fs::create_dir_all(&work).unwrap();
-    std::fs::copy(root.join(format!("tests/parity/{name}.sm")), work.join(format!("{name}.sm"))).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_compile"))
-        .current_dir(&work)
-        .arg("-I")
-        .arg(root.join("package/libs"))
-        .arg(format!("{name}.sm"))
-        .output()
-        .unwrap();
-    assert!(out.status.success() && work.join(format!("{name}.cpp")).exists(), "the SML compiler rejected {name}.sm:\n{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    let so = work.join(format!("{name}.so"));
-    let out = Command::new(cxx())
-        .args(["-std=c++20", "-O1", "-fPIC", "-shared", "-pthread"])
-        .arg("-I").arg(root.join("package/inc"))
-        .arg("-I").arg(&work)
-        .arg(work.join(format!("{name}.cpp")))
-        .args(objects)
-        .arg("-o").arg(&so)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "the C++ for {name}.sm does not build:\n{}", String::from_utf8_lossy(&out.stderr));
-    built.insert(name.into(), so.clone());
-    Some(so)
+    let tmp = obj.with_extension(format!("tmp{}", std::process::id()));
+    let mut cmd = Command::new(cxx());
+    cmd.args(CXXFLAGS);
+    for i in includes {
+        cmd.arg("-I").arg(i);
+    }
+    run(cmd.arg(src).arg("-o").arg(&tmp), &format!("{} does not build", src.display()));
+    std::fs::rename(&tmp, obj).unwrap();
+}
+
+/// Build every plugin once per test run, reusing what earlier runs built.
+///
+/// The SML compiler runs first, one strategy at a time, because it (re)writes the generated
+/// standard library in package/libs. Then the runtime and the strategies are compiled with
+/// C++ in parallel and linked. Objects and plugins are kept under target/tmp, keyed by a hash
+/// of their sources and headers, the flags and the compiler's version, so a run where nothing
+/// changed only checks the hashes.
+fn plugins() -> Option<&'static std::collections::BTreeMap<String, PathBuf>> {
+    static BUILT: OnceLock<Option<std::collections::BTreeMap<String, PathBuf>>> = OnceLock::new();
+    BUILT
+        .get_or_init(|| {
+            let version = match Command::new(cxx()).arg("--version").output() {
+                Ok(o) if o.status.success() => o.stdout,
+                _ => {
+                    eprintln!("note: no C++ compiler ({}) found, so the Studio/engine parity tests are skipped", cxx());
+                    return None;
+                }
+            };
+            let root = root();
+            let cache = Path::new(env!("CARGO_TARGET_TMPDIR")).join("parity");
+            let (inc, libs) = (root.join("package/inc"), root.join("package/libs"));
+
+            // 1. SML to C++, in a scratch folder per strategy (fast; generates package/libs/std.*)
+            let gen = cache.join(format!("gen-{}", std::process::id()));
+            for name in STRATEGIES {
+                let work = gen.join(name);
+                std::fs::create_dir_all(&work).unwrap();
+                std::fs::copy(root.join(format!("tests/parity/{name}.sm")), work.join(format!("{name}.sm"))).unwrap();
+                run(Command::new(env!("CARGO_BIN_EXE_compile")).current_dir(&work).arg("-I").arg(&libs).arg(format!("{name}.sm")), &format!("the SML compiler rejected {name}.sm"));
+                assert!(work.join(format!("{name}.cpp")).exists(), "the SML compiler wrote no C++ for {name}.sm");
+            }
+            assert!(libs.join("std.cpp").exists(), "the SML compiler did not generate the standard library");
+
+            // 2. cache keys: every header the runtime and the generated code can include
+            let mut headers = Key::new().add(&version).add(CXXFLAGS.join(" ").as_bytes());
+            let mut names: Vec<PathBuf> = std::fs::read_dir(&inc).unwrap().map(|e| e.unwrap().path()).collect();
+            names.push(libs.join("std.h"));
+            names.sort();
+            for h in &names {
+                headers = headers.file(h);
+            }
+            let objects = cache.join("objects");
+            let plugins = cache.join("plugins");
+            std::fs::create_dir_all(&objects).unwrap();
+            std::fs::create_dir_all(&plugins).unwrap();
+            let runtime: Vec<(PathBuf, PathBuf)> = RUNTIME
+                .iter()
+                .map(|src| {
+                    let src = root.join(src);
+                    let stem = src.file_stem().unwrap().to_string_lossy().into_owned();
+                    let obj = objects.join(format!("{stem}-{}.o", headers.file(&src).hex()));
+                    (src, obj)
+                })
+                .collect();
+            let runtime_key = runtime.iter().fold(headers, |k, (_, o)| k.add(o.to_string_lossy().as_bytes()));
+            let strategies: Vec<(String, PathBuf, PathBuf, PathBuf)> = STRATEGIES
+                .iter()
+                .map(|name| {
+                    let work = gen.join(name);
+                    let cpp = work.join(format!("{name}.cpp"));
+                    let key = headers.file(&cpp).file(&work.join(format!("{name}.h"))).hex();
+                    (name.to_string(), work, objects.join(format!("{name}-{key}.o")), plugins.join(format!("{name}-{}.so", runtime_key.file(&cpp).hex())))
+                })
+                .collect();
+
+            // 3. C++: runtime and strategies compile in parallel, then each plugin links
+            std::thread::scope(|s| {
+                let (inc, libs) = (&inc, &libs);
+                for (src, obj) in &runtime {
+                    s.spawn(move || cxx_object(src, obj, &[inc, libs]));
+                }
+                for (name, work, obj, _) in &strategies {
+                    s.spawn(move || cxx_object(&work.join(format!("{name}.cpp")), obj, &[inc, work]));
+                }
+            });
+            let mut built = std::collections::BTreeMap::new();
+            std::thread::scope(|s| {
+                let handles: Vec<_> = strategies
+                    .iter()
+                    .map(|(name, _, obj, so)| {
+                        let runtime = &runtime;
+                        s.spawn(move || {
+                            if !so.exists() {
+                                let tmp = so.with_extension(format!("tmp{}", std::process::id()));
+                                let mut cmd = Command::new(cxx());
+                                cmd.args(["-shared", "-pthread"]).arg(obj).args(runtime.iter().map(|(_, o)| o)).arg("-o").arg(&tmp);
+                                run(&mut cmd, &format!("the plugin for {name}.sm does not link"));
+                                std::fs::rename(&tmp, so).unwrap();
+                            }
+                            (name.clone(), so.clone())
+                        })
+                    })
+                    .collect();
+                for h in handles {
+                    let (name, so) = h.join().unwrap();
+                    built.insert(name, so);
+                }
+            });
+            let _ = std::fs::remove_dir_all(&gen);
+            // drop what no build has used for a day (older sources), so the cache stays small
+            let keep: Vec<&PathBuf> = runtime.iter().map(|(_, o)| o).chain(strategies.iter().flat_map(|(_, _, o, so)| [o, so])).collect();
+            for dir in [&objects, &plugins] {
+                for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                    let old = entry.metadata().and_then(|m| m.modified()).map(|t| t.elapsed().map(|e| e.as_secs() > 86_400).unwrap_or(false)).unwrap_or(false);
+                    if old && !keep.contains(&&entry.path()) {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
+                }
+            }
+            Some(built)
+        })
+        .as_ref()
+}
+
+/// The plugin built from `tests/parity/<name>.sm`. None when no C++ compiler is found.
+fn plugin(name: &str) -> Option<PathBuf> {
+    Some(plugins()?.get(name).unwrap_or_else(|| panic!("{name} is not in STRATEGIES")).clone())
 }
 
 /// What the engine printed, with Studio's "bar N: " prefix on ordinary lines.
@@ -153,7 +253,9 @@ fn run_engine(so: &Path, machine: &str, closes: &[f64], ai: Ai, stopped: bool) -
     // hooks) start empty. The library is never closed: its process threads stay parked.
     static RUN: AtomicU64 = AtomicU64::new(1);
     let run = RUN.fetch_add(1, Ordering::SeqCst);
-    let copy = so.with_file_name(format!("run{run}.so"));
+    let copies = std::env::temp_dir().join(format!("ezt-parity-{}", std::process::id()));
+    std::fs::create_dir_all(&copies).unwrap();
+    let copy = copies.join(format!("run{run}.so"));
     std::fs::copy(so, &copy).unwrap();
     let lib = Box::leak(Box::new(dlopen::raw::Library::open(&copy).expect("the plugin loads")));
     let out: &'static Output = Box::leak(Box::default());
