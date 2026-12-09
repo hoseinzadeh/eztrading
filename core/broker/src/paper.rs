@@ -143,6 +143,10 @@ impl Broker for PaperBroker {
         }
     }
 
+    fn find_by_client_id(&mut self, client_id: &str) -> Result<Option<Order>> {
+        Ok(self.by_client.get(client_id).map(|&i| self.orders[i].clone()))
+    }
+
     fn place_order(&mut self, req: &OrderRequest) -> Result<Order> {
         if let Some(&i) = self.by_client.get(&req.client_id) {
             return Ok(self.orders[i].clone());

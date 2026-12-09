@@ -458,6 +458,14 @@ impl Broker for TradierBroker {
         Ok(Quote { symbol: symbol.into(), bid: bid.unwrap_or(last), ask: ask.unwrap_or(last), last })
     }
 
+    fn find_by_client_id(&mut self, client_id: &str) -> Result<Option<Order>> {
+        // Tradier lists today's orders and open GTC ones, so an older filled order is
+        // not found; callers that must not send twice treat "none" from here as final
+        // only for today.
+        let tag = tag_of(client_id);
+        self.find_tagged(&tag)
+    }
+
     fn place_order(&mut self, req: &OrderRequest) -> Result<Order> {
         let option = is_option(&req.symbol);
         // Tradier trades whole shares. A strategy sized in fractions gets the whole part

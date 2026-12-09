@@ -86,6 +86,34 @@ impl<B: Broker> Guarded<B> {
         }
     }
 
+    /// What working orders already commit for `symbol`, as (unfilled sells, unfilled buys).
+    /// A spread's legs count too. Fills that have happened are already in the positions.
+    fn pending(&mut self, symbol: &str) -> Result<(f64, f64)> {
+        let orders = match self.inner.open_orders() {
+            Ok(o) => o,
+            Err(e) => return self.block(format!("cannot read working orders ({e})")),
+        };
+        let (mut sells, mut buys) = (0.0, 0.0);
+        for o in orders.iter().filter(|o| !o.state.is_done()) {
+            let left = (o.qty - o.filled_qty).max(0.0);
+            let mut add = |side: Side, qty: f64| match side {
+                Side::Sell => sells += qty,
+                Side::Buy => buys += qty,
+            };
+            if o.legs.is_empty() {
+                if o.symbol == symbol {
+                    add(o.side, left);
+                }
+            } else {
+                let frac = if o.qty > 0.0 { left / o.qty } else { 1.0 };
+                for l in o.legs.iter().filter(|l| l.symbol == symbol) {
+                    add(l.side, l.qty * frac);
+                }
+            }
+        }
+        Ok((sells, buys))
+    }
+
     fn allowed_symbol(&self, symbol: &str) -> bool {
         match &self.limits.symbols {
             None => true,
@@ -122,10 +150,19 @@ impl<B: Broker> Guarded<B> {
         self.count_check()?;
         // A sell may only close what the account holds: never open a short position
         // (for an option that would be an uncovered, unlimited-risk short).
+        // Sells already working count against the position, so two resting sells
+        // can never add up to more than the account holds.
         if req.side == Side::Sell {
             let held = self.held(&req.symbol)?;
-            if req.qty > held + 1e-9 {
-                return self.block(format!("selling {} `{}` would open a short position (the account holds {held})", req.qty, req.symbol));
+            let (pending_sells, _) = self.pending(&req.symbol)?;
+            let free = held - pending_sells;
+            if req.qty > free + 1e-9 {
+                let detail = if pending_sells > 1e-9 {
+                    format!("the account holds {held} and {pending_sells} is already in working sell orders")
+                } else {
+                    format!("the account holds {held}")
+                };
+                return self.block(format!("selling {} `{}` would open a short position ({detail})", req.qty, req.symbol));
             }
         }
         let mult = crate::options::multiplier(&req.symbol);
@@ -162,11 +199,22 @@ impl<B: Broker> Guarded<B> {
             Ok(p) => p,
             Err(e) => return self.block(format!("cannot read positions ({e})")),
         };
+        let mut pending = BTreeMap::new();
+        for l in &req.legs {
+            if !pending.contains_key(&l.symbol) {
+                let p = self.pending(&l.symbol)?;
+                pending.insert(l.symbol.clone(), p);
+            }
+        }
         let held = |sym: &str| positions.iter().filter(|p| p.symbol == sym).map(|p| p.qty).sum::<f64>();
-        // A leg closes when it reduces a position the account already has.
-        let closes = |l: &Leg| match l.side {
-            Side::Sell => held(&l.symbol) >= l.qty - 1e-9,
-            Side::Buy => -held(&l.symbol) >= l.qty - 1e-9,
+        // A leg closes when it reduces a position the account already has, after
+        // what working orders already commit to closing.
+        let closes = |l: &Leg| {
+            let (sells, buys) = pending.get(&l.symbol).copied().unwrap_or((0.0, 0.0));
+            match l.side {
+                Side::Sell => held(&l.symbol) - sells >= l.qty - 1e-9,
+                Side::Buy => -held(&l.symbol) - buys >= l.qty - 1e-9,
+            }
         };
         let all_close = req.legs.iter().all(|l| closes(l));
         if self.kill.is_tripped() && !all_close {
@@ -244,6 +292,9 @@ impl<B: Broker> Broker for Guarded<B> {
     fn open_orders(&mut self) -> Result<Vec<Order>> {
         self.inner.open_orders()
     }
+    fn find_by_client_id(&mut self, client_id: &str) -> Result<Option<Order>> {
+        self.inner.find_by_client_id(client_id)
+    }
     fn place_multileg(&mut self, req: &MultiLegRequest) -> Result<Order> {
         self.check_multileg(req)?;
         self.placed += 1;
@@ -312,6 +363,24 @@ mod tests {
         g.place_order(&req(Side::Buy, "A", 3.0, "2")).unwrap();
         assert!(g.place_order(&req(Side::Sell, "A", 4.0, "3")).is_err());
         assert!(g.place_order(&req(Side::Sell, "A", 3.0, "4")).is_ok());
+    }
+
+    #[test]
+    fn working_sells_count_against_the_position() {
+        let mut g = Guarded::new(paper(), Limits::default(), KillSwitch::default()).unwrap();
+        g.place_order(&req(Side::Buy, "A", 10.0, "buy")).unwrap();
+        // a resting stop and a resting take-profit, each for the whole position: the second would go short
+        let stop = OrderRequest { kind: Kind::Stop { stop: 8.0 }, ..req(Side::Sell, "A", 10.0, "stop") };
+        let o = g.place_order(&stop).unwrap();
+        let take = OrderRequest { kind: Kind::Limit { limit: 12.0 }, ..req(Side::Sell, "A", 10.0, "take") };
+        let e = g.place_order(&take).unwrap_err();
+        assert!(e.message.contains("working sell orders"), "{e}");
+        // partial sells up to what is left are fine
+        let half = OrderRequest { kind: Kind::Limit { limit: 12.0 }, ..req(Side::Sell, "A", 0.0, "none") };
+        assert!(g.place_order(&OrderRequest { qty: 1.0, ..half.clone() }).is_err());
+        // once the stop is cancelled the take-profit fits
+        g.cancel_order(&o.id).unwrap();
+        assert!(g.place_order(&take).is_ok());
     }
 
     #[test]

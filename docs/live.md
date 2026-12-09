@@ -71,9 +71,9 @@ of each process at a glance). The detail view shows:
 
 | Action | Effect |
 | --- | --- |
-| **Pause** / **Resume** | Stops/restarts the clock. The bar being fetched at that moment is still processed. |
+| **Pause** / **Resume** | Stops/restarts the clock. The bar being fetched at that moment is still processed. Pausing a brokerage deployment cancels its working orders. |
 | **Flatten** | Sells every open position at the latest price; the strategy keeps running (and may open new positions). |
-| **Stop…** | Final. Choose to close positions first or leave them open in the record. A stopped deployment cannot be resumed; deploy it again. |
+| **Stop…** | Final. Working orders at the brokerage are cancelled first. Choose to close positions first or leave them open in the record. A stopped deployment cannot be resumed; deploy it again. |
 | **Limits** | Change the drawdown and position limits while running. |
 | **Open source** | Loads the deployed snapshot into the editor (as an unsaved buffer). |
 | **Delete** | Removes a finished deployment and its history from the server. |

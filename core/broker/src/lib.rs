@@ -23,7 +23,7 @@ pub use connection::ConnectionSpec;
 pub use fills::{Fill, FillTracker};
 pub use guard::{Guarded, KillSwitch, Limits};
 pub use paper::PaperBroker;
-pub use record::{Call, Recording, Replay, Sink};
+pub use record::{Call, Recording, Replay, ReplayGate, Sink};
 pub use options::{Leg, MultiLegRequest, NetPrice};
 pub use rest::{RestBroker, Spec};
 pub use tradier::{TradierBroker, TradierSpec};
@@ -49,6 +49,14 @@ pub trait Broker: Send {
     /// Brokers without option support refuse it.
     fn place_multileg(&mut self, req: &MultiLegRequest) -> Result<Order> {
         Err(BrokerError::unsupported(format!("{} does not support multi-leg option orders (client id {})", self.name(), req.client_id)))
+    }
+
+    /// The order placed earlier under this client id, if the brokerage has one.
+    /// `Ok(None)` only when the brokerage can say for sure it has none; an error
+    /// whenever it cannot tell. Restart recovery uses it to find an order instead
+    /// of sending it again.
+    fn find_by_client_id(&mut self, client_id: &str) -> Result<Option<Order>> {
+        Err(BrokerError::unsupported(format!("{} cannot look up orders by client id ({client_id})", self.name())))
     }
 
     /// A new bar closed. Simulated brokers use it to work resting orders;
@@ -91,6 +99,9 @@ impl Broker for Box<dyn Broker> {
     }
     fn place_multileg(&mut self, req: &MultiLegRequest) -> Result<Order> {
         (**self).place_multileg(req)
+    }
+    fn find_by_client_id(&mut self, client_id: &str) -> Result<Option<Order>> {
+        (**self).find_by_client_id(client_id)
     }
     fn on_bar(&mut self, candles: &BTreeMap<String, Candle>) {
         (**self).on_bar(candles)

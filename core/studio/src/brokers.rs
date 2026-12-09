@@ -170,7 +170,8 @@ impl Brokers {
     }
 
     /// The broker a deployment trades through: guarded, recorded and able to replay its own history.
-    pub fn trading(&self, name: &str, limits: Limits, sink: Sink, replay: Vec<Call>) -> Result<Box<dyn Broker>, String> {
+    /// After the replayed calls it reaches the real broker only once `gate` is open.
+    pub fn trading(&self, name: &str, limits: Limits, sink: Sink, replay: Vec<Call>, gate: ReplayGate) -> Result<Box<dyn Broker>, String> {
         let raw = self.read(name)?;
         let spec = self.spec(name)?;
         if spec.environment() == Environment::Live && !self.allow_live {
@@ -178,7 +179,7 @@ impl Brokers {
         }
         let conn = ConnectionSpec::connect(&raw, &*self.env).map_err(|e| e.message)?;
         let guarded = Guarded::new(conn, limits, self.kill.clone())?;
-        Ok(Box::new(Replay::new(Recording::new(guarded, sink), replay)))
+        Ok(Box::new(Replay::gated(Recording::new(guarded, sink), replay, gate)))
     }
 
     /// Read-only checks of a connection. Never places an order.

@@ -547,6 +547,21 @@ impl Broker for RestBroker {
         self.spec.environment
     }
 
+    fn find_by_client_id(&mut self, client_id: &str) -> Result<Option<Order>> {
+        // Only a lookup that answers with the order counts; anything else is "cannot tell".
+        let Some(lookup) = self.spec.order_by_client_id.clone() else {
+            return Err(BrokerError::unsupported(format!("{} has no lookup by client id ({client_id})", self.spec.name)));
+        };
+        let found = self.call(&lookup, &Vars::from([("client_id", client_id.to_owned())]))?;
+        let item = lookup.at.as_ref().and_then(|p| pick(&found, p)).unwrap_or(&found);
+        let o = self.parse_order(item, None)?;
+        if o.client_id == client_id {
+            Ok(Some(o))
+        } else {
+            Err(BrokerError::unavailable(format!("the lookup for client id {client_id} answered with another order")))
+        }
+    }
+
     fn account(&mut self) -> Result<Account> {
         let e = self.spec.account.clone();
         let reply = self.call(&e, &Vars::new())?;
