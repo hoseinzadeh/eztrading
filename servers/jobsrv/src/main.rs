@@ -26,6 +26,11 @@ struct Args {
     #[arg(long, default_value_t = String::from("package/common/scheduler.dylib"))]
     sch_lib: String,
 
+    /// How long one wake-up of a strategy process may run before the scheduler stops it,
+    /// in milliseconds (0: no limit). Timed wake-ups and price events are not delayed by this.
+    #[arg(long, default_value_t = 5000)]
+    job_deadline_ms: u64,
+
     /// The IP address of the SrvMan (e.g., "127.0.0.1:2030")
     #[arg(long)]
     srvman: Option<String>,
@@ -44,7 +49,7 @@ fn main() -> Result<(), Status> {
         args.workspace,
         args.srvman.map(|a| (a, args.id.expect("id is required"))),
     )?;
-    jobsrv.setup(args.capacity);
+    jobsrv.setup(args.capacity, args.job_deadline_ms);
     jobsrv.restore();
     // jobsrv.load_plugin("tests/example.dylib\0".to_owned()).unwrap();
     jobsrv.start();

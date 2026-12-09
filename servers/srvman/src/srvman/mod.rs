@@ -233,6 +233,8 @@ pub struct JobServer {
     pub schlib: Option<String>,
     #[serde(default)]
     pub env: HashMap<String, String>,
+    /// How long one wake-up of a strategy process may run, in milliseconds (0: no limit).
+    pub job_deadline_ms: Option<u64>,
 
     #[serde(skip)]
     conn: Arc<Mutex<Option<Connection>>>,
@@ -430,6 +432,9 @@ impl SrvMan {
             }
             if let Some(sch) = &jobsrv.schlib {
                 args.push(format!("--sch-lib {sch}"));
+            }
+            if let Some(ms) = jobsrv.job_deadline_ms {
+                args.push(format!("--job-deadline-ms {ms}"));
             }
             srvman.add(RemoteServer::new(
                 &format!("jobsrv-{id}"),

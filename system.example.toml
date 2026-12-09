@@ -118,6 +118,9 @@ cap = 10
 user = "your-user"
 exec = "/path/to/eztrading/target/debug/jobsrv"
 schlib = "/path/to/eztrading/package/common/scheduler.so" # .dylib on macOS
+# How long one wake-up of a strategy process may run before it is stopped, in ms (0: no limit).
+# Timed wake-ups (`every 10 ms`) and price events fire on time whatever this is set to.
+job_deadline_ms = 5000
 
 [servers.jobsrv.2]
 host = "127.0.0.1"

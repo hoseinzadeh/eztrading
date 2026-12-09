@@ -9,7 +9,6 @@ void Scheduler::run() {
         if (!working.load()) break;
         Worker *job = next_job();
         if (job) {
-            current_worker = WorkerCandidate(job, job->version);
             #ifdef DEBUG
             auto time = std::chrono::system_clock::now();
             auto c_t = system_clock::to_time_t(time);
@@ -18,9 +17,17 @@ void Scheduler::run() {
                 printf("\033[1;33m%s Firing %p ...\033[0m\n", mbstr, job);
             }
             #endif
-            reset_timer();
+            {
+                // the timer thread starts watching this job's deadline
+                std::lock_guard<std::mutex> lock(timer_m);
+                current_worker = WorkerCandidate(job, job->version);
+                epoch = system_clock::now();
+                schedule_epoch++;
+            }
+            timer_cv.notify_one();
             job->release();
         } else {
+            std::lock_guard<std::mutex> lock(timer_m);
             current_worker = WorkerCandidate(nullptr, 0);
         }
     }
@@ -69,6 +76,7 @@ inline Worker *Scheduler::next_job() {
             }
 
             schedule_jobs_mutex.unlock();
+            wake_timer(); // the earliest due time changed
             if (job) {
                 #ifdef DEBUG
                 printf("\033[1;36mcurrent job is %p (ver=%d, curr=%d, scheduled)\033[0m\n", worker.job, worker.version, worker.job->version);
@@ -122,25 +130,53 @@ void Scheduler::schedule(Worker* job, system_clock::time_point time) {
     if (time < earliest_signal_time) earliest_signal_time = time;
     has_schedule_job.store(true);
     schedule_jobs_mutex.unlock();
+    wake_timer();
 }
 
+/// Sleeps until the earliest timed job is due or the running job's deadline passes, whichever
+/// comes first, and wakes early whenever either changes. There is no polling interval: a job
+/// scheduled for a time is signalled at that time (within the operating system's wake-up delay).
 void Scheduler::start_timer() {
+    uint64_t released_epoch = UINT64_MAX;
     while (working.load()) {
-        Worker *job = current_worker.job;
-        std::this_thread::sleep_for(interval);
-        if (!job) {
-            schedule_jobs_mutex.lock();
-            if (earliest_signal_time <= system_clock::now()) {
-                release();
-            }
-            schedule_jobs_mutex.unlock();
-            continue;
+        uint64_t seen;
+        Worker *job;
+        system_clock::time_point started;
+        {
+            std::lock_guard<std::mutex> lock(timer_m);
+            seen = schedule_epoch;
+            job = current_worker.job;
+            started = epoch;
         }
-        auto current_time = system_clock::now();
-        std::chrono::duration<double> diff = current_time - epoch;
-        if (diff > deadline) {
-            kill(job);
-            reset_timer();
+        auto now = system_clock::now();
+        auto wake = system_clock::time_point::max();
+        {
+            std::lock_guard<std::mutex> lock(schedule_jobs_mutex);
+            if (earliest_signal_time <= now) {
+                // signal once per change; the scheduler wakes the timer again once it pops the job
+                if (released_epoch != seen) {
+                    released_epoch = seen;
+                    release();
+                }
+            } else {
+                wake = earliest_signal_time;
+            }
+        }
+        if (job && deadline.count() > 0) {
+            auto limit = started + deadline;
+            if (now >= limit) {
+                kill(job);
+                reset_timer();
+                continue;
+            }
+            if (limit < wake) wake = limit;
+        }
+        std::unique_lock<std::mutex> lock(timer_m);
+        auto changed = [&] { return schedule_epoch != seen || !working.load(); };
+        if (wake == system_clock::time_point::max()) {
+            timer_cv.wait(lock, changed);
+        } else {
+            timer_cv.wait_until(lock, wake, changed);
         }
     }
 }
@@ -150,11 +186,17 @@ void Scheduler::timer(Scheduler *sch) {
 }
 
 inline void Scheduler::reset_timer() {
+    std::lock_guard<std::mutex> lock(timer_m);
     epoch = system_clock::now();
 }
 
 void Scheduler::kill(Worker *job) {
-    if (job && job == current_worker.job && job->version == current_worker.version) {
+    WorkerCandidate current;
+    {
+        std::lock_guard<std::mutex> lock(timer_m);
+        current = current_worker;
+    }
+    if (job && job == current.job && job->version == current.version) {
         pool_m.lock(); // pause scheduling other jobs
         job->die();
 
@@ -206,6 +248,13 @@ extern "C" void *new_scheduler() {
     // strategies print with printf; show their output line by line even when stdout is a file
     setvbuf(stdout, nullptr, _IOLBF, 0);
     return new Scheduler;
+}
+
+/// Like `new_scheduler`, with how long one wake-up of a job may run before it is stopped
+/// (`job_deadline_ms`; 0 means no limit).
+extern "C" void *new_scheduler_with(uint64_t job_deadline_ms) {
+    setvbuf(stdout, nullptr, _IOLBF, 0);
+    return new Scheduler(job_deadline_ms);
 }
 
 extern "C" bool load(void *handle, Plugin **pluginp) {

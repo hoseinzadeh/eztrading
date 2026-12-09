@@ -332,6 +332,8 @@
       <label id="dp-datasize-wrap" hidden>Bars <select id="dp-datasize"></select></label>
       <label id="dp-tick-wrap">Seconds per bar <input id="dp-tick" type="number" min="0.02" step="any" value="1"></label>
       <label id="dp-interval-wrap" hidden>Poll every (seconds) <input id="dp-interval" type="number" min="5" step="1" value="60"></label>
+      <label id="dp-minstep-wrap" hidden>At most one step per (ms, 0 = every price) <input id="dp-minstep" type="number" min="0" max="3600000" step="1" value="0"></label>
+      <label id="dp-reconnect-wrap" hidden>Reconnect after (ms) <input id="dp-reconnect" type="number" min="10" max="600000" step="1" value="1000"></label>
     </div>
     <div id="dp-gen" class="grid">
       <label>Pattern

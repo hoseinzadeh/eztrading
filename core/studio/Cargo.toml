@@ -31,3 +31,5 @@ data = { path = "../data" }
 
 [dev-dependencies]
 tempfile = "3"
+# a local stand-in for a provider's WebSocket stream in the live tests
+tungstenite = { workspace = true }

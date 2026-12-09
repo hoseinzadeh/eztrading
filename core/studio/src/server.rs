@@ -1773,7 +1773,7 @@ mod tests {
     #[actix_web::test]
     async fn data_providers_over_http() {
         let dir = tempfile::tempdir().unwrap();
-        let st = state(dir.path(), None);
+        let st = state(dir.path());
         let app = app!(st);
         let req = |m: actix_web::http::Method, uri: &str| atest::TestRequest::default().method(m).uri(uri).insert_header((header::HOST, "127.0.0.1:8787"));
         let (put, delete) = (actix_web::http::Method::PUT, actix_web::http::Method::DELETE);
@@ -1915,7 +1915,7 @@ mod tests {
     async fn brokerage_setups_are_imported_and_edited_from_the_dashboard() {
         use crate::brokers::tests::example;
         let dir = tempfile::tempdir().unwrap();
-        let st = state(dir.path(), None);
+        let st = state(dir.path());
         let app = app!(st);
         let l: Value = atest::call_and_read_body_json(&app, get("/api/brokers").to_request()).await;
         assert_eq!(l["brokers"], json!([]), "nothing is built in");

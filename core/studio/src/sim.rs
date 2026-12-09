@@ -239,6 +239,21 @@ struct Instance {
     started: bool,
     every: usize,
     wakes_every_bar: bool,
+    /// `every` in milliseconds (none for processes without an interval); used on the wall clock.
+    every_ms: Option<f64>,
+    /// On the wall clock: when this timed process is next due (Unix ms).
+    due_ms: Option<i64>,
+}
+
+/// How a running engine decides which timed processes wake on a step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Clock {
+    /// `every` is rounded to whole bars (backtests, replays and polled feeds).
+    #[default]
+    Bars,
+    /// Each step carries its own time in milliseconds: processes that listen wake on each new
+    /// price, and `every 100 ms` wakes when 100 ms have passed (live streams).
+    Wall,
 }
 
 /// Mutable simulation data that lives between steps (so a run can be paused,
@@ -1545,16 +1560,19 @@ impl<'a> Interp<'a> {
                     inst_env.scopes[0].insert(name.clone(), v.clone());
                 }
                 let name = if args.is_empty() { process.name.clone() } else { format!("{}({})", process.name, args.iter().map(Value::show).collect::<Vec<_>>().join(", ")) };
-                let every = self.every_bars(process, &mut inst_env)?;
-                out.push(Instance { name, proc_idx, state, env: inst_env, started: false, every, wakes_every_bar: process.listens });
+                let every_secs = self.every_secs(process, &mut inst_env)?;
+                let every = every_secs.map_or(1, |s| ((s / self.market.bar_secs).round() as usize).max(1));
+                let every_ms = every_secs.map(|s| s * 1000.0);
+                out.push(Instance { name, proc_idx, state, env: inst_env, started: false, every, wakes_every_bar: process.listens, every_ms, due_ms: None });
             }
         }
         Ok(out)
     }
 
-    fn every_bars(&mut self, p: &Process, env: &mut Env) -> R<usize> {
+    /// The process's interval in seconds (none for a process without one).
+    fn every_secs(&mut self, p: &Process, env: &mut Env) -> R<Option<f64>> {
         let secs = match &p.interval {
-            Interval::Continuous => return Ok(1),
+            Interval::Continuous => return Ok(None),
             Interval::Every(e) => {
                 self.st.line = p.line;
                 let v = self.eval(e, env)?;
@@ -1564,7 +1582,7 @@ impl<'a> Interp<'a> {
         if !(secs.is_finite() && secs > 0.0) {
             return self.err(format!("process `{}` has an invalid interval", p.name));
         }
-        Ok(((secs / self.market.bar_secs).round() as usize).max(1))
+        Ok(Some(secs))
     }
 
     fn wake(&mut self, inst: &mut Instance) -> R<()> {
@@ -1661,6 +1679,9 @@ pub struct ProcessInfo {
     pub states: Vec<String>,
     pub wake_every_bars: usize,
     pub wakes_every_bar: bool,
+    /// The process's `every` in milliseconds, if it has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub every_ms: Option<f64>,
 }
 
 /// An incremental run of a strategy: feed it one bar at a time. A backtest is
@@ -1674,6 +1695,7 @@ pub struct Engine {
     rec: Recording,
     primary: String,
     initial_cash: f64,
+    clock: Clock,
 }
 
 /// A quote's usable price: the last trade, else the middle of bid and ask.
@@ -1685,6 +1707,30 @@ fn mark_of(q: &bk::Quote) -> f64 {
     } else {
         q.bid.max(q.ask).max(0.0)
     }
+}
+
+/// Whether a process wakes on a wall-clock step at `at` (Unix ms), and when it is next due.
+/// A timed process keeps its own cadence: after a late step it is due at the next multiple of its
+/// interval, so wake-ups do not drift and missed ones are not run in a burst.
+fn wakes_at(inst: &mut Instance, at: i64, fresh: bool) -> bool {
+    let Some(every) = inst.every_ms else {
+        // no interval: like a bar feed, it runs on every step that brings a price
+        return fresh || !inst.wakes_every_bar;
+    };
+    let every = every.max(1.0);
+    let timed = match inst.due_ms {
+        None => {
+            inst.due_ms = Some(at + every.round() as i64);
+            true
+        }
+        Some(due) if at >= due => {
+            let missed = ((at - due) as f64 / every).floor() + 1.0;
+            inst.due_ms = Some(due + (missed * every).round() as i64);
+            true
+        }
+        Some(_) => false,
+    };
+    timed || (inst.wakes_every_bar && fresh)
 }
 
 fn plain(message: impl Into<String>) -> SimError {
@@ -1761,7 +1807,7 @@ impl Engine {
         }
         let rec = Recording { series: vec![vec![]; instances.len()], peak: f64::MIN, ..Default::default() };
         let primary = market.symbols()[0].clone();
-        Ok(Engine { strategy, machine_idx, market, st, instances, rec, primary, initial_cash: cfg.initial_cash })
+        Ok(Engine { strategy, machine_idx, market, st, instances, rec, primary, initial_cash: cfg.initial_cash, clock: Clock::Bars })
     }
 
     fn machine(&self) -> &Machine {
@@ -1815,7 +1861,37 @@ impl Engine {
     }
 
     /// Feeds the next bar of every symbol and runs one wake-up cycle.
+    /// Switches to the wall clock: every later step must come through `step_at`.
+    pub fn set_clock(&mut self, clock: Clock) {
+        self.clock = clock;
+    }
+
+    pub fn clock(&self) -> Clock {
+        self.clock
+    }
+
+    /// On the wall clock: when the earliest timed process is next due (Unix ms). The caller steps
+    /// then, with the latest prices and `fresh` false, if no new price arrives before.
+    pub fn next_due_ms(&self) -> Option<i64> {
+        if self.clock != Clock::Wall {
+            return None;
+        }
+        self.instances.iter().filter(|i| i.every_ms.is_some()).filter_map(|i| i.due_ms).min()
+    }
+
+    /// One step on the bar clock (backtests, replays, polled feeds).
     pub fn step(&mut self, bars: &BTreeMap<String, Bar>) -> Result<StepReport, SimError> {
+        self.step_inner(bars, None)
+    }
+
+    /// One step on the wall clock at `at_ms` (Unix ms). `fresh` says whether a new price arrived;
+    /// processes that `listen` wake only then, timed processes wake when they are due. Replaying
+    /// the same steps with the same times gives the same result.
+    pub fn step_at(&mut self, bars: &BTreeMap<String, Bar>, at_ms: i64, fresh: bool) -> Result<StepReport, SimError> {
+        self.step_inner(bars, Some((at_ms, fresh)))
+    }
+
+    fn step_inner(&mut self, bars: &BTreeMap<String, Bar>, wall: Option<(i64, bool)>) -> Result<StepReport, SimError> {
         for sym in self.market.series.keys() {
             match bars.get(sym) {
                 None => return Err(plain(format!("the feed delivered no bar for {sym}"))),
@@ -1849,7 +1925,11 @@ impl Engine {
                 break;
             }
             self.rec.series[k].push(inst.state);
-            if inst.wakes_every_bar || idx % inst.every == 0 {
+            let wakes = match wall {
+                None => inst.wakes_every_bar || idx % inst.every == 0,
+                Some((at, fresh)) => wakes_at(inst, at, fresh),
+            };
+            if wakes {
                 let before = inst.state;
                 match it.wake(inst) {
                     Ok(()) | Err(Fail::NoHistory) => {}
@@ -2087,6 +2167,7 @@ impl Engine {
                     states: p.states.iter().map(|s| s.name.clone()).collect(),
                     wake_every_bars: i.every,
                     wakes_every_bar: i.wakes_every_bar,
+                    every_ms: i.every_ms,
                 }
             })
             .collect()
@@ -2859,5 +2940,80 @@ machine T {{
         for r in &results {
             assert!(r.passed, "{}: {:?} {:?}", r.name, r.failures, r.error);
         }
+    }
+}
+
+#[cfg(test)]
+mod wall_clock_tests {
+    use super::*;
+    use crate::model::parse;
+
+    fn engine(src: &str) -> Engine {
+        let mut e = Engine::new(Arc::new(parse(src).unwrap()), &["TEST".to_string()], 1.0, &Config::default()).unwrap();
+        e.set_clock(Clock::Wall);
+        e
+    }
+
+    fn at(t: i64, price: f64) -> BTreeMap<String, Bar> {
+        let label = market::iso_timestamp_ms(1_765_263_600_000 + t);
+        BTreeMap::from([("TEST".to_string(), Bar { label, open: price, high: price, low: price, close: price, volume: 0.0 })])
+    }
+
+    fn woke(e: &Engine) -> Vec<usize> {
+        e.trades().iter().map(|t| t.bar).collect()
+    }
+
+    const TIMED: &str = "machine M { param sym: Symbol; param account: Account = SandBox; init { launch (p, A); }
+        process p every 100 ms { state A: goto A { account.buy(sym, 1); } } }";
+    const LISTENS: &str = "machine M { param sym: Symbol; param account: Account = SandBox; init { launch (p, A); }
+        process p { listen Tickers[sym]; state A: goto A { account.buy(sym, 1); } } }";
+
+    #[test]
+    fn a_timed_process_wakes_on_its_own_cadence_in_milliseconds() {
+        let mut e = engine(TIMED);
+        let base = 1_765_263_600_000;
+        for t in [0, 30, 60, 100, 130, 250, 260, 400] {
+            e.step_at(&at(t, 10.0), base + t, true).unwrap();
+            if t == 0 {
+                assert_eq!(e.next_due_ms(), Some(base + 100));
+            }
+        }
+        // 0 and 100 on time; 250 is late for 200, so the next is 300 (not a burst); 400 is on time
+        assert_eq!(woke(&e), [0, 3, 5, 7]);
+        assert_eq!(e.next_due_ms(), Some(base + 500));
+    }
+
+    #[test]
+    fn a_listening_process_wakes_on_each_new_price_only() {
+        let mut e = engine(LISTENS);
+        for (i, fresh) in [true, false, true, true, false].into_iter().enumerate() {
+            e.step_at(&at(i as i64, 10.0), 1_765_263_600_000 + i as i64, fresh).unwrap();
+        }
+        assert_eq!(woke(&e), [0, 2, 3]);
+        assert_eq!(e.next_due_ms(), None, "nothing is timed");
+    }
+
+    #[test]
+    fn replaying_the_same_steps_gives_the_same_run() {
+        let steps: Vec<(i64, bool, f64)> = (0..300).map(|i| (i * 7 + (i % 5) * 3, i % 3 != 0, 10.0 + ((i * 13) % 17) as f64 / 10.0)).collect();
+        let run = || {
+            let mut e = engine(TIMED);
+            for &(t, fresh, p) in &steps {
+                e.step_at(&at(t, p), 1_765_263_600_000 + t, fresh).unwrap();
+            }
+            (woke(&e), e.cash(), e.timelines()[0].series.clone())
+        };
+        assert_eq!(run(), run());
+    }
+
+    #[test]
+    fn the_bar_clock_is_unchanged() {
+        let mut e = Engine::new(Arc::new(parse(TIMED).unwrap()), &["TEST".to_string()], 1.0, &Config::default()).unwrap();
+        for i in 0..3 {
+            e.step(&at(i * 1000, 10.0)).unwrap();
+        }
+        // 100 ms rounds up to one bar: every bar
+        assert_eq!(woke(&e), [0, 1, 2]);
+        assert_eq!(e.next_due_ms(), None);
     }
 }

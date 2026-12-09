@@ -8,6 +8,9 @@
 #include <cstdlib>
 #include <chrono>
 #include <mutex>
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
 
 using std::chrono::system_clock;
 
@@ -28,16 +31,46 @@ struct ScheduledWorker: public WorkerCandidate {
     }
 };
 
+/// A binary semaphore: `signal` opens it (repeated signals collapse into one) and `wait`
+/// blocks until it is open, then closes it. Unlike a mutex it may be signalled from any thread.
+class Gate {
+    std::mutex m;
+    std::condition_variable cv;
+    bool open = false;
+public:
+    void wait() {
+        std::unique_lock<std::mutex> lock(m);
+        cv.wait(lock, [this] { return open; });
+        open = false;
+    }
+    void signal() {
+        {
+            std::lock_guard<std::mutex> lock(m);
+            open = true;
+        }
+        cv.notify_one();
+    }
+};
+
 class Scheduler {
 private:
-    std::mutex sig;
+    Gate sig;
     std::mutex pool_m;
     std::vector<Worker*> jobs;
     std::thread *thread, *timer_thread;
     std::atomic_bool working;
 
-    std::chrono::milliseconds deadline, interval;
+    /// How long one wake-up of a job may run before the job is killed (0: no limit).
+    std::chrono::milliseconds deadline;
     system_clock::time_point epoch;
+
+    /// The timer thread sleeps until the next timed job is due (or the running job's deadline)
+    /// and is woken early whenever either changes, so timed jobs fire on time instead of on a
+    /// polling interval.
+    std::mutex timer_m;
+    std::condition_variable timer_cv;
+    /// Bumped whenever the set of timed jobs changes, so a due job is signalled once per change.
+    uint64_t schedule_epoch = 0;
 
     std::mutex queue_m;
     std::queue<WorkerCandidate> event_queue;
@@ -64,12 +97,14 @@ public:
         return jobs.size();
     }
 
-    Scheduler(size_t deadline = 5000):
-    current_worker(), working(true),
-    deadline(deadline), interval(250),
-    earliest_signal_time(system_clock::time_point::max()) {
+    explicit Scheduler(uint64_t deadline_ms = 5000):
+    thread(nullptr), timer_thread(nullptr), working(true),
+    deadline(deadline_ms), epoch(system_clock::now()), current_worker(),
+    has_schedule_job(false), earliest_signal_time(system_clock::time_point::max()) {
         start();
     }
+
+    std::chrono::milliseconds job_deadline() const { return deadline; }
 
     void register_worker(Worker *worker) {
         pool_m.lock();
@@ -83,6 +118,7 @@ public:
     void stop() {
         working.store(false);
         release();
+        wake_timer();
     }
 
     void join() {
@@ -91,11 +127,20 @@ public:
     }
 
     inline void acquire() {
-        sig.lock();
+        sig.wait();
     }
 
     inline void release() {
-        sig.unlock();
+        sig.signal();
+    }
+
+    /// Makes the timer thread look again at what is due.
+    void wake_timer() {
+        {
+            std::lock_guard<std::mutex> lock(timer_m);
+            schedule_epoch++;
+        }
+        timer_cv.notify_one();
     }
 
     void submit(Worker* job);

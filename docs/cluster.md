@@ -151,7 +151,14 @@ price in the job server's log, redeploy, stop).
 
 A bot is a launched machine. Launching stores a row in `bots` (with the job server's id) and starts the
 machine on a scheduler thread; the job server asks the data server for the symbols in the machine's
-`Vec<Symbol>` parameters, and every price update wakes the processes that `listen` to it. After a restart a
+`Vec<Symbol>` parameters, and every price update wakes the processes that `listen` to it.
+
+The scheduler wakes a timed process (`every 10 ms`, `every 5 min`) at its due time, to well under a
+millisecond on an idle machine, and a price wakes its listeners straight away. A job that runs longer
+than the job deadline is stopped (`job_deadline_ms` per job server in `system.toml`, or
+`--job-deadline-ms`; default 5000, 0 for no limit). `scripts/test-scheduler.sh` builds the runtime's
+scheduler on its own and prints how late timed and event wake-ups are; it fails if the 99th percentile
+passes 20 ms (`EZT_MAX_TIMED_LATE_MS`, `EZT_MAX_EVENT_LATE_MS`; CI allows 50 ms). After a restart a
 job server loads the plugins of its stored bots and starts them again; srvman numbers servers by the
 sorted names in `system.toml` so the ids are stable. Plugins are written to a new file on every load (a
 loaded library must never be overwritten).

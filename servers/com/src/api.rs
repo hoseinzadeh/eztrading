@@ -5,6 +5,7 @@ use crate::{data::{Contents, Machine}, status::Status, convert};
 #[derive(WrapperApi)]
 pub struct SchApi {
     new_scheduler: unsafe extern "C" fn() -> *mut c_void,
+    new_scheduler_with: unsafe extern "C" fn(job_deadline_ms: u64) -> *mut c_void,
     stop: unsafe extern "C" fn(sch: *mut c_void),
     join: unsafe extern "C" fn(sch: *mut c_void),
     job_count: unsafe extern "C" fn(sch: *mut c_void) -> usize,

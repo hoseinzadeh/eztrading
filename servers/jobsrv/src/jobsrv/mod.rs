@@ -392,10 +392,12 @@ impl JobSrv {
         Ok(())
     }
 
-    pub fn setup(&mut self, count: usize) {
+    /// Starts `count` schedulers; a process that runs longer than `job_deadline_ms` in one
+    /// wake-up is stopped (0: no limit).
+    pub fn setup(&mut self, count: usize, job_deadline_ms: u64) {
         for _ in 0..count {
             self.schedulers
-                .push(Scheduler::new(unsafe { self.api.new_scheduler() }));
+                .push(Scheduler::new(unsafe { self.api.new_scheduler_with(job_deadline_ms) }));
         }
     }
 
