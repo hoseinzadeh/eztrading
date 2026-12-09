@@ -151,3 +151,12 @@ fn the_default_connection_is_reachable_as_ai_and_errors_are_readable() {
     assert_eq!(last_log(&run_ai(&src, &[1.0], &[("hello", " hi there ")])), "hi there|");
     assert_eq!(last_log(&run(&src, &[1.0]).unwrap()), "none|AI calls are off in this run");
 }
+
+#[test]
+fn for_loops_walk_lists_and_maps_index_by_key() {
+    let src = every_bar(
+        "let total = 0; for x in {1, 2, 3, 4} { if x == 3 { continue; } total = total + x; } \
+         let m = Map(); m.set(\"a\", 2); let s = \"hey\"; printf(\"%d %d %s %s\", total, m[\"a\"], s[1], {5, 6, 7}[-1]);",
+    );
+    assert_eq!(last_log(&run(&src, &[1.0]).unwrap()), "7 2 e 7");
+}

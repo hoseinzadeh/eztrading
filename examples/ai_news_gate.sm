@@ -1,0 +1,57 @@
+// AI as a second opinion: a trend signal proposes a trade, AI is asked whether
+// to take it, and fixed rules size and exit the position.
+//
+// AI never decides how much to buy: the size comes from `invest`, and every
+// order still passes the account's risk limits and the kill switch. When AI
+// cannot answer (no connection, a limit, a timeout, a backtest with AI off),
+// the call returns its fallback and the strategy keeps working on its own.
+
+use std::*;
+
+machine AiGate {
+    param equities: Vec<Symbol> as "Equities";
+    param account: Account = SandBox as "Brokerage Account";
+    param brain: AI = "" as "AI connection (empty: the default one)";
+    param invest: float = 1000.0 as "How Much to Invest";
+    param fast: int = 5 as "Fast average (bars)";
+    param slow: int = 20 as "Slow average (bars)";
+    param stop_loss: float = 0.05 as "Stop loss";
+    param take_profit: float = 0.10 as "Profit target";
+
+    init { launch (trade(sym), FLAT) for sym in equities; }
+
+    process trade(sym: Symbol) every 1 day {
+        let pos: Position;
+        let entry: float;
+        let verdict: string;
+
+        listen Tickers[sym];
+
+        state FLAT: goto ASK on crosses_above(Tickers[sym].sma(fast), Tickers[sym].sma(slow));
+
+        // Ask once, in the state's action, and keep the answer: a guard would ask on every bar.
+        state ASK: goto DECIDE {
+            verdict = brain.choose(
+                format("%s closed at %.2f, up %.1f%% over %d bars, RSI %.0f. A short-term trend signal says buy. Take the trade?",
+                       sym, Tickers[sym].close, Tickers[sym].pct_change(slow), slow, Tickers[sym].rsi(14)),
+                {"take", "skip"},
+                "take");
+        }
+
+        state DECIDE:
+            goto ENTER on verdict == "take",
+            goto FLAT on verdict != "take";
+
+        state ENTER: goto LONG {
+            entry = Tickers[sym].close;
+            pos = account.buy(sym, invest / entry);
+        }
+
+        state LONG:
+            goto EXIT on Tickers[sym] >= entry * (1 + take_profit),
+            goto EXIT on Tickers[sym] <= entry * (1 - stop_loss),
+            goto EXIT on crosses_below(Tickers[sym].sma(fast), Tickers[sym].sma(slow));
+
+        state EXIT: goto FLAT { pos = account.sell(sym, pos.shares); }
+    }
+}

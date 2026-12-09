@@ -111,8 +111,111 @@ process watch(sym: Symbol) every 5 min {
   (`Tickers[sym]`, `ticker[-1 day]` for history).
 * `let x: float = 1.0;` `let y = 2;` `static n = 0;` `const k = 3;`
 * `if cond { ... } else { ... }`, `while cond { ... }`, `loop { ... }`,
-  `for i in 0..5 { ... }` (`0..=5` includes the end).
+  `for i in 0..5 { ... }` (`0..=5` includes the end), `for x in list { ... }`.
+* `break;` leaves the innermost loop, `continue;` starts its next round. Both
+  are errors outside a loop.
 * `return expr;` inside events and functions.
+* List literals use braces: `{1, 2, 3}`, `{"buy", "hold", "sell"}`.
+
+## Functions
+
+`fn` defines a function, at the top level (shared by every machine) or inside a
+machine. Functions may call each other and themselves (at most 32 calls deep).
+
+```sml
+fn position_size(cash: float, price: float, slots: int) -> float {
+    if slots <= 0 || price <= 0 {
+        return 0;
+    }
+    return floor(cash / slots / price);
+}
+```
+
+The checker reports a call to a function that does not exist and a call with
+the wrong number of arguments.
+
+## Studio's standard library
+
+Everything in this section runs in [Strategy Studio](studio.md): backtests,
+tests and live deployments. **The C++ runtime does not have it yet**: the
+compiler accepts the syntax, but a strategy that uses these functions only runs
+in Studio.
+
+**Math:** `abs`, `sign`, `sqrt`, `pow(x, y)`, `exp`, `ln` (also `log`),
+`log10`, `floor`, `ceil`, `round(x)` or `round(x, digits)`, `clamp(x, lo, hi)`,
+`is_nan`, and `min`, `max`, `sum`, `mean` over several numbers or one list.
+
+**Text:** `"a" + "b"` joins, `==` and `<` compare. `str(x)` and `num("1.5")`
+convert. `format("%s at %.2f (%d%%)", sym, price, n)` formats like `printf`
+(`%s %d %f %.Nf %%`). Methods: `len`, `upper`, `lower`, `trim`, `contains`,
+`starts_with`, `ends_with`, `index_of`, `replace(a, b)`, `split(sep)`,
+`slice(from, to)`, `first`, `last`, `s[i]`.
+
+**Lists:** `{1, 2, 3}`, `list[i]` (`list[-1]` is the last item), `a + b`.
+Methods: `len`, `push`, `pop`, `insert(i, x)`, `remove(i)`, `clear`, `sort`,
+`reverse`, `extend(other)`, `contains`, `index_of`, `first`, `last`,
+`slice(from, to)`, `sum`, `mean`, `min`, `max`. A process or machine variable
+keeps its list from bar to bar.
+
+**Maps** (text keys): `let m = Map();` then `m.set("AAPL", 1.5)`,
+`m.get("AAPL", 0)` (the second argument is the default), `m["AAPL"]`,
+`m.has(k)`, `m.remove(k)`, `m.keys()`, `m.values()`, `m.len()`, `m.clear()`.
+A machine-level map is shared by all of the machine's processes.
+
+**Indicators** on a ticker, computed over the bars seen so far:
+`Tickers[sym].sma(20)`, `ema(20)`, `rsi(14)`, `stddev(20)`, `highest(20)`,
+`lowest(20)`, `atr(14)`, `change(1)` (price difference), `pct_change(1)`
+(percent). The period is a number of bars or a duration (`sma(5 days)`).
+Index an indicator for its earlier values: `Tickers[sym].sma(20)[-1]` is
+yesterday's average. Until there is enough history the value is not a number,
+and a guard that reads it is simply false.
+
+**Signals:** `crosses_above(a, b)` and `crosses_below(a, b)` are true on the
+bar where `a` moves above (below) `b`, for example two averages.
+`bar_index()` is the number of the current bar, from 0.
+
+## Asking AI from a strategy
+
+A strategy can ask an AI model for a judgment: whether news reads as good or
+bad, which of a few actions fits, a score. Connections to AI providers are set
+up in Studio's settings ([inference.md](inference.md)); a strategy names one
+with an `AI` parameter, or uses `AI` for the default connection.
+
+```sml
+param brain: AI = "" as "AI connection (empty: the default one)";
+...
+verdict = brain.choose("NVDA fell 4% on no news. Take a contrarian buy?", {"take", "skip"}, "skip");
+```
+
+| Call | Returns |
+| --- | --- |
+| `brain.ask(question, fallback)` | The answer as text. |
+| `brain.choose(question, {options}, fallback)` | One of the options. |
+| `brain.yes(question, fallback)` | `true` or `false`. |
+| `brain.score(question, lo, hi, fallback)` | A number from `lo` to `hi`. |
+| `brain.json(question, {fields}, fallback)` | A `Map` with those fields. |
+| `brain.ok()`, `brain.error()` | Whether the last call was answered, and why not. |
+
+Rules that always hold:
+
+* **Every call has a fallback**, and the strategy gets it whenever AI cannot
+  give a usable answer: no connection, a timeout, a rate or cost limit, the
+  kill switch, an answer in the wrong form, or a run with AI off. Write the
+  fallback so the strategy still behaves sensibly without AI.
+* **AI answers are values, not orders.** Size positions from parameters and
+  account values, never from an AI answer. Every order still passes the risk
+  limits and the kill switch.
+* **Ask in a state's actions and keep the answer in a variable.** A guard runs
+  on every wake-up, so an AI call in a guard asks again on every bar (the
+  checker points this out).
+* **Backtests do not ask AI unless you choose to.** By default every call uses
+  its fallback, which keeps backtests repeatable and free of look-ahead: a model
+  asked about the past may already know what happened next. Studio can also
+  answer from a cache of earlier answers, or ask for real within a call budget.
+* In `.test.json` files, `"ai_answers": [{"match": "text in the question",
+  "answer": "..."}]` gives stand-in answers; any other call uses its fallback.
+* A live deployment writes each answer to its log. After a restart the answers
+  are replayed from the log, never asked again.
 
 ## Events (reusable conditions)
 
@@ -165,7 +268,11 @@ not configuration**. `ezt-agent` refuses to produce it unless you pass
   (`ticker[-1 day]`) and several guards.
 * [`tests/example.sm`](../tests/example.sm) — trailing stop with profit target
   and a heartbeat process.
+* [`examples/rsi_rotation.sm`](../examples/rsi_rotation.sm) — mean reversion
+  over several symbols with functions, indicators and a shared map.
+* [`examples/ai_news_gate.sm`](../examples/ai_news_gate.sm) — a moving-average
+  crossover that asks AI whether to take each trade, with fixed sizing and exits.
 
-Both `examples/` strategies come with a `.test.json` file and can be opened in
+The `examples/` strategies come with `.test.json` files and can be opened in
 [Strategy Studio](studio.md), which draws the state machine, simulates the
 strategy on price data and runs the tests.

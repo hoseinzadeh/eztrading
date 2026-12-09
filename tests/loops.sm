@@ -1,0 +1,38 @@
+// Compiles `break`, `continue` and list literals to C++ (checked by scripts/check-cpp.sh).
+
+use std::*;
+
+event rose_on_most_days(const signal ticker: Ticker, days: int) {
+    let ups = 0;
+    for i in 0..days {
+        if ticker[-i days] == ticker[-(i+1) days] {
+            continue;
+        }
+        if ticker[-i days] > ticker[-(i+1) days] {
+            ups = ups + 1;
+        }
+        if ups > days / 2 {
+            break;
+        }
+    }
+    return ups > days / 2;
+}
+
+machine Loops {
+    param equities: Vec<Symbol> as "Equities";
+    param account: Account = SandBox as "Brokerage Account";
+    let weights: Vec<float> = {0.5, 0.3, 0.2};
+
+    init { launch (trade(sym), FLAT) for sym in equities; }
+
+    process trade(sym: Symbol) every 1 day {
+        let pos: Position;
+        listen Tickers[sym];
+        state FLAT: goto LONG on rose_on_most_days(Tickers[sym], 5) {
+            pos = account.buy(sym, 10);
+        }
+        state LONG: goto FLAT on !rose_on_most_days(Tickers[sym], 5) {
+            pos = account.sell(sym, pos.shares);
+        }
+    }
+}

@@ -39,8 +39,19 @@ pub struct TestCase {
     /// How the simulated account lists and prices options (defaults when left out).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options: Option<ezt_broker::options::SimulatedOptions>,
+    /// Stand-in AI answers: a call whose question contains `match` gets
+    /// `answer`. Any other AI call uses its fallback (no real AI in tests).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ai_answers: Vec<AiAnswer>,
     #[serde(default)]
     pub expect: Expect,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct AiAnswer {
+    #[serde(rename = "match")]
+    pub matches: String,
+    pub answer: String,
 }
 
 fn default_symbol() -> String {
@@ -118,7 +129,12 @@ pub fn run_tests(strategy: &Strategy, file: &TestFile) -> Vec<TestResult> {
 fn run_one(strategy: &Strategy, t: &TestCase) -> TestResult {
     let market = sim::market_from_closes(&t.symbol, &t.prices, 86_400.0);
     let cfg = Config { machine: t.machine.clone(), params: t.params.clone(), options: t.options.clone().unwrap_or_default(), ..Default::default() };
-    match sim::backtest(strategy, &market, &cfg) {
+    let ai: Option<Box<dyn ezt_inference::Inference>> = if t.ai_answers.is_empty() {
+        None
+    } else {
+        Some(Box::new(ezt_inference::runtime::Scripted { rules: t.ai_answers.iter().map(|a| (a.matches.clone(), a.answer.clone())).collect(), asked: vec![] }))
+    };
+    match sim::backtest_with_ai(strategy, &market, &cfg, ai) {
         Err(e) => TestResult { name: t.name.clone(), passed: false, failures: vec![], error: Some(e.to_string()), trades: 0 },
         Ok(b) => {
             let failures = check(&t.expect, &b);
@@ -213,6 +229,7 @@ pub fn golden(name: &str, symbol: &str, prices: Vec<f64>, params: BTreeMap<Strin
         params,
         machine,
         options: None,
+        ai_answers: vec![],
         expect: Expect {
             trades: Some(trades),
             final_shares: Some(b.position.last().copied().unwrap_or(0.0)),
@@ -303,5 +320,25 @@ mod tests {
         let mut changed = file.clone();
         changed.tests[0].params.insert("floor".into(), serde_json::json!(5));
         assert!(!run_tests(&s, &changed)[0].passed);
+    }
+
+    #[test]
+    fn every_shipped_example_passes_its_tests() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+        let mut ran = 0;
+        for e in std::fs::read_dir(&dir).unwrap().flatten() {
+            let path = e.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".test.json")) else { continue };
+            let source = std::fs::read_to_string(dir.join(format!("{name}.sm"))).unwrap();
+            let strategy = crate::model::parse(&source).unwrap_or_else(|d| panic!("{name}.sm line {}: {}", d.line, d.message));
+            let errors: Vec<_> = crate::analyze::analyze(&strategy).into_iter().filter(|d| d.severity == crate::model::Severity::Error).collect();
+            assert!(errors.is_empty(), "{name}.sm: {errors:?}");
+            let file = parse_tests(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            for r in run_tests(&strategy, &file) {
+                assert!(r.passed, "{name}: {}: {:?} {:?}", r.name, r.failures, r.error);
+            }
+            ran += 1;
+        }
+        assert!(ran >= 6, "found only {ran} example test files");
     }
 }

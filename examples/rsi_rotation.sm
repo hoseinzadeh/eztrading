@@ -1,0 +1,53 @@
+// Mean reversion across several symbols with shared bookkeeping: buy the most
+// oversold symbol when its RSI is low, sell on recovery, and never hold more
+// than `max_open` positions at once. Shows functions, indicators, maps and loops.
+
+use std::*;
+
+fn position_size(cash: float, price: float, max_open: int, open: int) -> float {
+    let slots = max_open - open;
+    if slots <= 0 || price <= 0 {
+        return 0;
+    }
+    return floor(cash / slots / price);
+}
+
+machine RsiRotation {
+    param equities: Vec<Symbol> as "Equities";
+    param account: Account = SandBox as "Brokerage Account";
+    param oversold: float = 30.0 as "Buy below this RSI";
+    param recovered: float = 55.0 as "Sell above this RSI";
+    param max_open: int = 2 as "Most positions at once";
+    param stop_loss: float = 0.08 as "Stop loss";
+
+    // Shared by every process: which symbols are held and at what price.
+    let held: Map<float> = Map();
+
+    init { launch (trade(sym), WATCH) for sym in equities; }
+
+    process trade(sym: Symbol) every 1 day {
+        let pos: Position;
+
+        listen Tickers[sym];
+
+        state WATCH: goto BUY on Tickers[sym].rsi(14) < oversold && len(held) < max_open;
+
+        state BUY: goto HOLD {
+            let shares = position_size(account.cash(), Tickers[sym].close, max_open, len(held));
+            if shares > 0 {
+                pos = account.buy(sym, shares);
+                held.set(str(sym), Tickers[sym].close);
+            }
+        }
+
+        state HOLD:
+            goto WATCH on !held.has(str(sym)),
+            goto SELL on Tickers[sym].rsi(14) > recovered,
+            goto SELL on Tickers[sym] <= held.get(str(sym), 0) * (1 - stop_loss);
+
+        state SELL: goto WATCH {
+            pos = account.sell(sym, pos.shares);
+            held.remove(str(sym));
+        }
+    }
+}

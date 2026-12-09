@@ -1,0 +1,126 @@
+# AI connections (inference)
+
+Strategies can ask an AI model for a judgment with `AI.ask`, `AI.choose`,
+`AI.yes`, `AI.score` and `AI.json` (see
+[sml-language.md](sml-language.md#asking-ai-from-a-strategy)). The calls go
+through **connections** that you set up in Strategy Studio. Nothing about a
+provider is built into the code: each kind of API is described by a small JSON
+**provider mapping**, and any HTTP inference API can be added by writing one.
+
+## Connections
+
+A connection names a provider mapping and says which model to use, with what
+instructions and within what limits. Studio keeps each one in
+`<workspace>/inference/<name>.json`:
+
+```json
+{
+  "name": "brain",
+  "provider": "anthropic",
+  "model": "the-provider's-model-id",
+  "system": "You are a cautious equity analyst.",
+  "max_tokens": 256,
+  "temperature": 0,
+  "timeout_secs": 20,
+  "calls_per_minute": 10,
+  "calls_per_day": 500,
+  "max_prompt_chars": 8000,
+  "input_cost_per_mtok": 3.0,
+  "output_cost_per_mtok": 15.0,
+  "max_cost_per_day": 5.0,
+  "default": true
+}
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `provider` | required | A provider mapping (built in, or in `inference-providers/`). |
+| `model` | required | The provider's id of the model. |
+| `base_url` | the mapping's | Another server for the same API: a proxy, a self-hosted model, a regional endpoint. `https://`, or `http://` to this machine or a private network. |
+| `system` | empty | Instructions sent with every call. |
+| `max_tokens`, `temperature` | 256, 0 | Passed to the provider. |
+| `timeout_secs` | 20 (at most 120) | A call that takes longer fails and the strategy gets its fallback. |
+| `calls_per_minute`, `calls_per_day` | 10, 500 | Rate limits, counted per connection across backtests, tests and deployments. |
+| `max_prompt_chars` | 8000 | Longest question (instructions included) that may be sent. |
+| `input_cost_per_mtok`, `output_cost_per_mtok`, `max_cost_per_day` | none | With both prices set, calls stop for the day once the estimated spend reaches the cap. |
+| `default` | false | The connection used when a strategy names none. With only one connection, it is the default. |
+
+Usage counts are kept in memory: they start again from zero when Studio restarts.
+
+## API keys
+
+A key is a secret. It is **write-only**: you can set or clear it, never read it
+back, and it never appears in a log, an error message or a response.
+
+* Entered in Studio, a key is stored in `<workspace>/.secrets/inference-<name>.json`,
+  readable only by the owner (`0600`), in a folder that git ignores. It is
+  saved **together with the host it was entered for**: if the connection's
+  address later changes, the key is dropped rather than sent to the new host,
+  and has to be entered again.
+* Without a saved key, the mapping's environment variable is used (for example
+  `ANTHROPIC_API_KEY`), but only while the connection talks to the mapping's
+  own host. A key from the environment is never sent to a custom `base_url`.
+* Keys are never written into the repository, a connection file or a mapping.
+
+## Provider mappings
+
+Built-in mappings: `anthropic`, `openai-chat` (also any OpenAI-compatible
+server), `gemini` and `ollama` (a local model, no key). A file in
+`<workspace>/inference-providers/` with the same name replaces a built-in
+one; a new name adds a provider. The format is described in
+[inference-providers/README.md](../inference-providers/README.md). In short, a
+mapping gives the address, the headers and the request body with placeholders
+(`{{model}}`, `{{system}}`, `{{prompt}}`, `{{max_tokens}}`, `{{temperature}}`,
+and `{{key}}`, which is allowed only in headers), and the dotted paths of the
+answer, token counts and error message in the reply.
+
+## Studio's API
+
+| Endpoint | |
+| --- | --- |
+| `GET /api/inference/schema` | The settings section for AI connections, in the JSON form the Settings page registers (one connection type per provider mapping). |
+| `GET /api/inference/providers` | The mappings, and any that could not be read. |
+| `GET /api/inference/connections` | Each connection with where its key comes from (`saved`, `environment`, `none`), whether it is ready, and today's usage. Never the key. |
+| `PUT /api/inference/connections/{name}` | Create or change a connection. `api_key` sets the key, `clear_key: true` removes it. |
+| `DELETE /api/inference/connections/{name}` | Remove the connection and its key. |
+| `POST /api/inference/connections/{name}/test` | Ask one short question (`{"prompt": "..."}`, optional). It counts toward the limits. |
+
+Like the rest of Studio's API, these answer only on this machine's own address,
+and changes are accepted only as `application/json`.
+
+## Backtests
+
+A backtest request takes `"ai": {"mode": ..., "max_calls": 200}`:
+
+| Mode | What AI calls get |
+| --- | --- |
+| `off` (default) | Their fallbacks. Repeatable, free, and free of look-ahead. |
+| `cache` | Answers kept in `<workspace>/.inference/cache.jsonl` from earlier runs; a question not seen before is asked for real, within `max_calls`. With `max_calls: 0` it only replays. |
+| `live` | Real answers every time, within `max_calls`. |
+
+`max_calls` is at most 10,000. The result reports `ai_calls` and
+`ai_fallbacks`.
+
+**Look-ahead.** A model asked about a date in the past may already know what
+happened afterwards, so a backtest that uses real answers can look better than
+the strategy would have done. Treat such results with suspicion, and compare
+them with a run with AI off.
+
+## Live deployments
+
+* Each AI answer (or failure) is written to the deployment's log. After a
+  restart, the strategy is rebuilt from the log and gets the same answers;
+  nothing is asked again. If the strategy no longer asks the same questions in
+  the same order, the deployment stops with an error rather than guess.
+* While the kill switch is on, no AI call is made; every call gets its
+  fallback.
+* An AI answer is only a value in the strategy. Orders that follow from it pass
+  the same position limits, risk checks and kill switch as any other order.
+* A call holds up the deployment's next bar until it is answered or times out,
+  so keep `timeout_secs` well below the bar interval.
+
+## Tests
+
+In a `.test.json` case, `"ai_answers": [{"match": "text in the question",
+"answer": "take"}]` answers the calls whose question contains the text. Every
+other call gets its fallback. Tests never call a real provider.
