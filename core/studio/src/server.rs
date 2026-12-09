@@ -151,6 +151,10 @@ pub fn configure(cfg: &mut web::ServiceConfig, state: web::Data<AppState>) {
                 .route("/api/live/{id}/{action}", web::post().to(live_action))
                 .route("/api/inference/schema", web::get().to(inference_schema))
                 .route("/api/inference/providers", web::get().to(inference_providers))
+                .route("/api/inference/providers/{name}", web::get().to(inference_provider_get))
+                .route("/api/inference/providers/{name}", web::put().to(inference_provider_save))
+                .route("/api/inference/providers/{name}", web::delete().to(inference_provider_delete))
+                .route("/api/inference/import", web::post().to(inference_import))
                 .route("/api/inference/connections", web::get().to(inference_list))
                 .route("/api/inference/connections/{name}", web::put().to(inference_save))
                 .route("/api/inference/connections/{name}", web::delete().to(inference_delete))
@@ -645,6 +649,44 @@ async fn inference_providers(state: web::Data<AppState>) -> ApiResult {
     Ok(HttpResponse::Ok().json(json!({ "providers": list, "errors": errors })))
 }
 
+async fn inference_provider_get(state: web::Data<AppState>, name: web::Path<String>) -> ApiResult {
+    let reg = state.live.inference().clone();
+    let name = name.into_inner();
+    let mapping = web::block(move || reg.provider_record(&name)).await.map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(HttpResponse::Ok().json(json!({ "mapping": mapping.ok_or_else(|| ApiError::not_found("no such provider mapping"))? })))
+}
+
+/// Adds or replaces a provider mapping (the mapping's JSON is the body).
+async fn inference_provider_save(state: web::Data<AppState>, name: web::Path<String>, body: web::Json<Value>) -> ApiResult {
+    let name = name.into_inner();
+    let mapping = body.into_inner();
+    if mapping.get("name").and_then(Value::as_str) != Some(name.as_str()) {
+        return Err(ApiError::bad("the mapping's name must match the address"));
+    }
+    let reg = state.live.inference().clone();
+    let spec = web::block(move || reg.save_provider(&mapping)).await.map_err(|e| ApiError::internal(e.to_string()))?.map_err(ApiError::bad)?;
+    Ok(HttpResponse::Ok().json(json!({ "provider": { "name": spec.name, "description": spec.description, "base_url": spec.base_url } })))
+}
+
+async fn inference_provider_delete(state: web::Data<AppState>, name: web::Path<String>) -> ApiResult {
+    let name = name.into_inner();
+    let reg = state.live.inference().clone();
+    if reg.provider_record(&name).is_none() {
+        return Err(ApiError::not_found("no such provider mapping"));
+    }
+    web::block(move || reg.delete_provider(&name)).await.map_err(|e| ApiError::internal(e.to_string()))?.map_err(ApiError::bad)?;
+    Ok(HttpResponse::Ok().json(json!({ "deleted": true })))
+}
+
+/// Imports provider mappings and connections from a JSON document (see
+/// `Registry::import`). Keys are never imported.
+async fn inference_import(state: web::Data<AppState>, body: web::Json<Value>) -> ApiResult {
+    let reg = state.live.inference().clone();
+    let doc = body.into_inner();
+    let got = web::block(move || reg.import(&doc)).await.map_err(|e| ApiError::internal(e.to_string()))?.map_err(ApiError::bad)?;
+    Ok(HttpResponse::Ok().json(json!({ "imported": got })))
+}
+
 async fn inference_list(state: web::Data<AppState>) -> ApiResult {
     let reg = state.live.inference().clone();
     let list: Vec<Value> = reg.connections().iter().map(|c| reg.view(c)).collect();
@@ -1035,10 +1077,22 @@ mod tests {
         let schema: Value = atest::call_and_read_body_json(&app, get("/api/inference/schema").to_request()).await;
         assert_eq!((schema["section"].clone(), schema["key"].clone()), (json!("inference"), json!("provider")));
         let p: Value = atest::call_and_read_body_json(&app, get("/api/inference/providers").to_request()).await;
-        let names: Vec<&str> = p["providers"].as_array().unwrap().iter().map(|x| x["name"].as_str().unwrap()).collect();
-        for n in ["anthropic", "openai-chat", "gemini", "ollama"] {
-            assert!(names.contains(&n), "{names:?}");
-        }
+        assert_eq!(p["providers"], json!([]), "nothing is built in");
+
+        // Mappings come in as JSON: an import, or one mapping at a time.
+        let example: Value = serde_json::from_str(include_str!("../../../examples/inference-providers/anthropic.json")).unwrap();
+        let imp: Value = atest::call_and_read_body_json(&app, post("/api/inference/import", json!({"providers": [example]})).to_request()).await;
+        assert_eq!(imp["imported"]["providers"], json!(["anthropic"]), "{imp}");
+        let mine = json!({"name": "my-llm", "base_url": "http://127.0.0.1:9", "path": "/gen", "body": {"q": "{{prompt}}"}, "response": {"text": "out"}});
+        let put_json = |uri: String, body: Value| atest::TestRequest::put().uri(&uri).insert_header((header::HOST, "localhost")).set_json(body).to_request();
+        assert_eq!(atest::call_service(&app, put_json("/api/inference/providers/my-llm".into(), mine.clone())).await.status(), StatusCode::OK);
+        assert_eq!(atest::call_service(&app, put_json("/api/inference/providers/other".into(), mine)).await.status(), StatusCode::BAD_REQUEST);
+        let got: Value = atest::call_and_read_body_json(&app, get("/api/inference/providers/my-llm").to_request()).await;
+        assert_eq!(got["mapping"]["path"], "/gen");
+        let keyed = json!({"name": "k", "provider": "my-llm", "model": "m", "api_key": "sk-x"});
+        assert_eq!(atest::call_service(&app, post("/api/inference/import", keyed).to_request()).await.status(), StatusCode::BAD_REQUEST);
+        let del = atest::TestRequest::delete().uri("/api/inference/providers/my-llm").insert_header((header::HOST, "localhost")).to_request();
+        assert_eq!(atest::call_service(&app, del).await.status(), StatusCode::OK);
 
         let put = |name: &str, body: Value| atest::TestRequest::put().uri(&format!("/api/inference/connections/{name}")).insert_header((header::HOST, "localhost")).set_json(body).to_request();
         let conn = json!({"name": "brain", "provider": "anthropic", "model": "some-model", "api_key": "sk-test-secret-123"});

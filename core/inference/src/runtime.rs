@@ -261,8 +261,7 @@ mod tests {
         assert!(b.ask("a", &q("earnings")).is_ok());
         assert!(matches!(b.ask("a", &q("earnings")), Err(AiError::Limit(_))));
 
-        let dir = tempfile::tempdir().unwrap();
-        let mut live = Live { registry: Arc::new(Registry::new(dir.path(), Arc::new(|_| None))), stopped: Arc::new(|| true) };
+        let mut live = Live { registry: Arc::new(Registry::in_memory(Arc::new(|_| None))), stopped: Arc::new(|| true) };
         assert_eq!(live.ask("", &q("x")).unwrap_err(), AiError::Stopped);
     }
 }

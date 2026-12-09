@@ -181,7 +181,7 @@ pub(crate) mod tests {
     }
 
     pub fn model(provider: &str, base_url: &str, key: Option<&str>) -> HttpModel {
-        let text = crate::builtin::BUILTIN.iter().find(|(n, _)| *n == provider).unwrap().1;
+        let text = crate::EXAMPLE_MAPPINGS.iter().find(|(n, _)| *n == provider).unwrap().1;
         HttpModel {
             spec: ProviderSpec::parse(text).unwrap(),
             base_url: base_url.into(),

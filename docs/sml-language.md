@@ -178,7 +178,7 @@ bar where `a` moves above (below) `b`, for example two averages.
 
 A strategy can ask an AI model for a judgment: whether news reads as good or
 bad, which of a few actions fits, a score. Connections to AI providers are set
-up in Studio's settings ([inference.md](inference.md)); a strategy names one
+up in Studio's settings or imported as JSON ([inference.md](inference.md)); a strategy names one
 with an `AI` parameter, or uses `AI` for the default connection.
 
 ```sml

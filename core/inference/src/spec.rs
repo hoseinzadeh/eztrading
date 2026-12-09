@@ -287,12 +287,14 @@ mod tests {
     }
 
     #[test]
-    fn every_shipped_mapping_is_valid() {
-        for (name, text) in crate::builtin::BUILTIN {
+    fn every_example_mapping_is_valid() {
+        for (name, text) in crate::EXAMPLE_MAPPINGS {
             let s = ProviderSpec::parse(text).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(&s.name, name);
         }
-        assert!(crate::builtin::BUILTIN.len() >= 3);
+        let files = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/inference-providers")).unwrap();
+        let json = files.flatten().filter(|e| e.path().extension().map_or(false, |x| x == "json")).count();
+        assert_eq!(json, crate::EXAMPLE_MAPPINGS.len(), "list every example mapping in EXAMPLE_MAPPINGS");
     }
 
     #[test]

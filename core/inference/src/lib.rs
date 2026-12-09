@@ -1,28 +1,29 @@
 //! Generic connections to AI inference providers, for strategies.
 //!
-//! Nothing here knows any one provider. A provider is a JSON *mapping*
-//! (`inference-providers/*.json`, see [`spec`]) that says how to call its HTTP
-//! API; a *connection* (see [`registry`]) picks a mapping, a model and limits,
-//! and is edited in the Studio's settings. Keys are kept apart from both, in a
-//! write-only secrets folder, and never leave the server.
+//! Nothing here knows any one provider, and nothing is built in. A provider is
+//! a JSON *mapping* (see [`spec`]) that says how to call its HTTP API; a
+//! *connection* (see [`registry`]) picks a mapping, a model and limits. Both
+//! are records in a config store (see [`store`]), added by importing JSON or
+//! from the Studio's settings. `examples/inference-providers/` holds example
+//! mappings to import; nothing loads them by itself. Keys are kept apart, in a
+//! write-only secret store, and never leave the server.
 //!
 //! Strategies reach a connection through [`runtime::Inference`], which adds the
 //! safety a trading bot needs: every call has a timeout and rate and cost
 //! limits, a tripped kill switch stops all calls, and answers are recorded so
 //! a restarted deployment replays them instead of asking again.
 
-pub mod builtin {
-    include!(concat!(env!("OUT_DIR"), "/builtin.rs"));
-}
 pub mod client;
 pub mod gate;
 pub mod registry;
 pub mod runtime;
 pub mod spec;
+pub mod store;
 
 pub use client::HttpModel;
 pub use gate::{Limits, Usage};
-pub use registry::{ConnectionConfig, Registry};
+pub use registry::{ConnectionConfig, Imported, Registry};
+pub use store::{ConfigStore, SecretStore};
 pub use runtime::{AiCall, Inference};
 pub use spec::ProviderSpec;
 
@@ -100,7 +101,7 @@ pub trait Model: Send + Sync {
     fn complete(&self, prompt: &Prompt) -> Result<Answer, AiError>;
 }
 
-/// Names of providers and connections: they become file names.
+/// Names of providers and connections: they become record names.
 pub fn valid_name(s: &str) -> bool {
     !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
@@ -155,6 +156,15 @@ pub fn question_key(conn: &str, prompt: &Prompt) -> String {
     }
     format!("{h:016x}")
 }
+
+/// The example mappings in `examples/inference-providers/`, for tests only.
+#[cfg(test)]
+pub(crate) const EXAMPLE_MAPPINGS: &[(&str, &str)] = &[
+    ("anthropic", include_str!("../../../examples/inference-providers/anthropic.json")),
+    ("gemini", include_str!("../../../examples/inference-providers/gemini.json")),
+    ("ollama", include_str!("../../../examples/inference-providers/ollama.json")),
+    ("openai-chat", include_str!("../../../examples/inference-providers/openai-chat.json")),
+];
 
 #[cfg(test)]
 mod tests {

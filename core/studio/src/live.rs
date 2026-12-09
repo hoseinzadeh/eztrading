@@ -1315,10 +1315,13 @@ mod tests {
         process p { listen Tickers[sym]; state A: goto A { printf(\"answer %s\", AI.ask(\"bar \" + str(bar_index()), \"fallback\")); } } }";
 
     fn ai_manager(dir: &Path, calls: &Arc<std::sync::atomic::AtomicUsize>) -> (Arc<Manager>, Arc<Brokers>) {
-        let reg = Arc::new(ezt_inference::Registry::new(dir, Arc::new(|_: &str| None)));
-        let conn: ezt_inference::ConnectionConfig = serde_json::from_value(serde_json::json!({"name": "stand-in", "provider": "ollama", "model": "m"})).unwrap();
+        let reg = Arc::new(ezt_inference::Registry::in_workspace(dir, Arc::new(|_: &str| None)));
         if reg.get("stand-in").is_none() {
-            reg.save(&conn, None, false).unwrap();
+            reg.import(&serde_json::json!({
+                "providers": [{"name": "local", "base_url": "http://127.0.0.1:1", "path": "/x", "body": {"q": "{{prompt}}"}, "response": {"text": "a"}}],
+                "connections": [{"name": "stand-in", "provider": "local", "model": "m"}]
+            }))
+            .unwrap();
         }
         reg.fake("stand-in", Arc::new(Counting(calls.clone())));
         let brokers = Arc::new(Brokers::from_process_env(dir, false));
