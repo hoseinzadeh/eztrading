@@ -152,4 +152,15 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Issues and pull requests are welcome.
 
 ## License
 
-[MIT](LICENSE).
+EZTrading is source-available under the
+[Sustainable Use License 1.0](LICENSE) (SPDX `SUL-1.0`), the same license n8n
+uses. You can use, modify and self-host it for your own use, personal or inside
+your own business, and share it with others free of charge for non-commercial
+purposes. You can't sell it or offer it to others as a paid or commercial
+service.
+
+Earlier versions stay MIT: everything up to and including commit
+[`b1c5dd3`](https://github.com/hoseinzadeh/eztrading/tree/b1c5dd39343f89df8e52cb2193370111985a987e)
+was released under the [MIT License](https://github.com/hoseinzadeh/eztrading/blob/b1c5dd39343f89df8e52cb2193370111985a987e/LICENSE)
+and remains available under it. The Sustainable Use License applies to later
+versions.

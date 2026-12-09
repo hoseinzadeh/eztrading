@@ -2,6 +2,7 @@
 name = "studio"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
 description = "Strategy Studio: a browser editor for SML with live diagnostics, state diagrams, backtests and tests"
 
 [lib]

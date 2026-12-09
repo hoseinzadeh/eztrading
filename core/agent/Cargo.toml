@@ -2,6 +2,7 @@
 name = "agent"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
 description = "ezt-agent: an LLM agent that writes, repairs and explains SML trading strategies, checked by the real compiler"
 
 [lib]
