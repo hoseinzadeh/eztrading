@@ -108,7 +108,7 @@ fn places_orders(stmts: &[Stmt]) -> bool {
     walk_stmt_exprs(stmts, &mut |e, _| {
         walk_expr(e, &mut |x| {
             if let Expr::Call(f, _) = x {
-                if matches!(&**f, Expr::Member(_, m) if matches!(m.as_str(), "buy" | "sell" | "buy_limit" | "sell_limit" | "buy_stop" | "sell_stop")) {
+                if matches!(&**f, Expr::Member(_, m) if matches!(m.as_str(), "buy" | "sell" | "buy_limit" | "sell_limit" | "buy_stop" | "sell_stop" | "buy_spread" | "sell_spread")) {
                     found = true;
                 }
             }

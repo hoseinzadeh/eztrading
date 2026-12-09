@@ -59,6 +59,21 @@ pub trait Broker: Send {
         Err(BrokerError::unsupported(format!("{} cannot look up orders by client id ({client_id})", self.name())))
     }
 
+    /// The option expiries listed for an underlying, as `YYYY-MM-DD`.
+    /// Brokers without option support refuse it.
+    fn option_expirations(&mut self, underlying: &str) -> Result<Vec<String>> {
+        Err(BrokerError::unsupported(format!("{} does not list options (asked for `{underlying}`)", self.name())))
+    }
+
+    /// The strikes listed for an underlying's options expiring on `expiry` (`YYYY-MM-DD`).
+    fn option_strikes(&mut self, underlying: &str, expiry: &str) -> Result<Vec<f64>> {
+        Err(BrokerError::unsupported(format!("{} does not list options (asked for `{underlying}` {expiry})", self.name())))
+    }
+
+    /// The time of the bar about to be processed, in days since 1970-01-01 (UTC).
+    /// Simulated brokers use it to price and expire options; real brokerages ignore it.
+    fn on_clock(&mut self, _now: f64) {}
+
     /// A new bar closed. Simulated brokers use it to work resting orders;
     /// real brokerages ignore it.
     fn on_bar(&mut self, _candles: &BTreeMap<String, Candle>) {}
@@ -102,6 +117,15 @@ impl Broker for Box<dyn Broker> {
     }
     fn find_by_client_id(&mut self, client_id: &str) -> Result<Option<Order>> {
         (**self).find_by_client_id(client_id)
+    }
+    fn option_expirations(&mut self, underlying: &str) -> Result<Vec<String>> {
+        (**self).option_expirations(underlying)
+    }
+    fn option_strikes(&mut self, underlying: &str, expiry: &str) -> Result<Vec<f64>> {
+        (**self).option_strikes(underlying, expiry)
+    }
+    fn on_clock(&mut self, now: f64) {
+        (**self).on_clock(now)
     }
     fn on_bar(&mut self, candles: &BTreeMap<String, Candle>) {
         (**self).on_bar(candles)

@@ -363,6 +363,9 @@ struct BacktestReq {
     initial_cash: f64,
     #[serde(default)]
     fee_bps: f64,
+    /// How the simulated account lists and prices options.
+    #[serde(default)]
+    options: ezt_broker::options::SimulatedOptions,
 }
 
 fn fail(message: impl Into<String>) -> Value {
@@ -391,7 +394,7 @@ async fn run_backtest(body: web::Json<BacktestReq>) -> ApiResult {
         };
         let prices: Vec<f64> = bars.iter().map(|b| b.close).collect();
         let market = Market::single(&symbol, bars, req.bar_seconds);
-        let cfg = Config { machine: req.machine.clone(), params: req.params.clone(), initial_cash: req.initial_cash, fee_bps: req.fee_bps, ..Default::default() };
+        let cfg = Config { machine: req.machine.clone(), params: req.params.clone(), initial_cash: req.initial_cash, fee_bps: req.fee_bps, options: req.options.clone(), ..Default::default() };
         match sim::backtest(&strategy, &market, &cfg) {
             Err(e) => json!({ "ok": false, "error": { "line": e.line, "bar": e.bar, "message": e.message } }),
             Ok(b) => {
@@ -693,6 +696,8 @@ pub fn prepare_workspace(dir: &std::path::Path) -> std::io::Result<()> {
             ("momentum.test.json", include_str!("../../../examples/momentum.test.json")),
             ("bracket.sm", include_str!("../../../examples/bracket.sm")),
             ("bracket.test.json", include_str!("../../../examples/bracket.test.json")),
+            ("options.sm", include_str!("../../../examples/options.sm")),
+            ("options.test.json", include_str!("../../../examples/options.test.json")),
         ] {
             std::fs::write(dir.join(name), content)?;
         }
@@ -795,7 +800,7 @@ mod tests {
         let app = app!(st);
         let body: Value = atest::call_and_read_body_json(&app, get("/api/files").to_request()).await;
         let names: Vec<_> = body["files"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap().to_owned()).collect();
-        assert_eq!(names, ["bracket.sm", "bracket.test.json", "momentum.sm", "momentum.test.json", "threshold.sm", "threshold.test.json"]);
+        assert_eq!(names, ["bracket.sm", "bracket.test.json", "momentum.sm", "momentum.test.json", "options.sm", "options.test.json", "threshold.sm", "threshold.test.json"]);
 
         let put = atest::TestRequest::put().uri("/api/files/new.sm").insert_header((header::HOST, "localhost")).set_json(json!({"content": "machine M {}"})).to_request();
         assert_eq!(atest::call_service(&app, put).await.status(), StatusCode::OK);
@@ -1117,7 +1122,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().join("ws");
         prepare_workspace(&ws).unwrap();
-        assert_eq!(std::fs::read_dir(&ws).unwrap().count(), 7, "six example files and the brokers folder");
+        assert_eq!(std::fs::read_dir(&ws).unwrap().count(), 9, "eight example files and the brokers folder");
         assert!(ws.join("brokers/alpaca-paper.json").is_file());
         std::fs::remove_file(ws.join("momentum.sm")).unwrap();
         prepare_workspace(&ws).unwrap();

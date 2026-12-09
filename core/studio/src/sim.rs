@@ -16,7 +16,7 @@
 //! naming the line, rather than being silently skipped.
 
 use crate::ast::{self, BinOp, Expr, Stmt, StmtKind};
-use ezt_broker::{self as bk, Broker};
+use ezt_broker::{self as bk, options, Broker};
 use crate::market::{self, Bar, Market};
 use crate::model::{EventDef, Interval, Machine, Process, Strategy};
 use crate::syntax::{Rule, SmlParser};
@@ -28,6 +28,8 @@ use std::collections::{BTreeMap, HashMap};
 const MAX_STEPS: u64 = 50_000_000;
 const MAX_LOOP: usize = 10_000;
 const MAX_DEPTH: usize = 32;
+/// The clock of bars whose labels are not dates: 2024-01-01, in days since 1970-01-01.
+const SYNTHETIC_START_DAY: f64 = 19_723.0;
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct SimError {
@@ -119,6 +121,9 @@ pub struct Config {
     /// Trading cost per fill, in basis points of the traded value.
     pub fee_bps: f64,
     pub risk: Risk,
+    /// How options are listed, priced and settled on the simulated account, and the
+    /// contract size and expiry time the engine books them with. All have defaults.
+    pub options: options::SimulatedOptions,
     /// Prefix of the client order ids (a deployment uses its own id, so ids are unique per deployment).
     #[serde(skip)]
     pub client_prefix: Option<String>,
@@ -134,7 +139,7 @@ pub struct Risk {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { machine: None, params: BTreeMap::new(), initial_cash: 100_000.0, fee_bps: 0.0, risk: Risk::default(), client_prefix: None }
+        Self { machine: None, params: BTreeMap::new(), initial_cash: 100_000.0, fee_bps: 0.0, risk: Risk::default(), options: options::SimulatedOptions::default(), client_prefix: None }
     }
 }
 
@@ -194,9 +199,12 @@ pub struct Backtest {
     pub final_states: BTreeMap<String, String>,
 }
 
+/// Shares or contracts held: negative for a short option. Prices are per share.
 struct Holding {
     shares: f64,
     avg_cost: f64,
+    /// Latest price seen (options have no bars of their own).
+    mark: f64,
 }
 
 struct Instance {
@@ -215,6 +223,10 @@ struct Instance {
 struct State {
     mvars: HashMap<String, Value>,
     bar: usize,
+    /// Time of the current bar, in days since 1970-01-01 (UTC).
+    now: f64,
+    /// Contract size and expiry time of options.
+    opts: options::SimulatedOptions,
     /// Fee rate used only to size buys (the paper broker charges it; real brokers report their own).
     fee: f64,
     holdings: BTreeMap<String, Holding>,
@@ -637,6 +649,24 @@ impl<'a> Interp<'a> {
                 let (qty, level) = (self.num(qty)?, self.num(level)?);
                 self.resting(method.starts_with("buy"), sym, qty, level, method.ends_with("stop"))
             }
+            (Value::Account, "call_option" | "put_option") => {
+                let [Value::Str(sym), strike, days] = &args[..] else {
+                    return self.err(format!("`account.{method}` takes (symbol, strike, time to expiry), e.g. account.{method}(\"SPY\", 500, 30 days)"));
+                };
+                let strike = self.num(strike)?;
+                let days = match days {
+                    Value::Dur(d) => d / 86_400.0,
+                    other => self.num(other)?,
+                };
+                self.pick_option(sym, method == "call_option", strike, days)
+            }
+            (Value::Account, "buy_spread" | "sell_spread") => {
+                let [Value::Str(a), Value::Str(b), qty, price] = &args[..] else {
+                    return self.err(format!("`account.{method}` takes (first contract, second contract, contracts, net price)"));
+                };
+                let (qty, price) = (self.num(qty)?, self.num(price)?);
+                self.spread(method == "buy_spread", a, b, qty, price)
+            }
             (Value::Account, "cancel") => {
                 let [order] = &args[..] else {
                     return self.err("`account.cancel` takes (order)");
@@ -706,10 +736,32 @@ impl<'a> Interp<'a> {
                 })
             }
             (Value::Pos { sym, shares }, "value") => {
-                if sym.is_empty() {
+                if sym.is_empty() || *shares == 0.0 {
                     return Ok(Value::Num(0.0));
                 }
+                if options::is_option(sym) {
+                    let (sym, shares) = (sym.clone(), *shares);
+                    let mark = self.price_of(&sym)?;
+                    return Ok(Value::Num(shares * mark * self.st.opts.contract_size));
+                }
                 Ok(Value::Num(shares * self.close_at(sym, 0)?))
+            }
+            (Value::Str(s), m @ ("is_option" | "is_call" | "is_put" | "underlying" | "strike" | "expiry" | "days_left")) => {
+                if !args.is_empty() {
+                    return self.err(format!("`.{m}()` takes no arguments"));
+                }
+                let contract = options::OptionSymbol::parse(s);
+                Ok(match (m, contract) {
+                    ("is_option", c) => Value::Bool(c.is_some()),
+                    ("is_call", c) => Value::Bool(c.is_some_and(|c| c.right == options::Right::Call)),
+                    ("is_put", c) => Value::Bool(c.is_some_and(|c| c.right == options::Right::Put)),
+                    ("underlying", None) => Value::Str(s.clone()),
+                    (_, None) => return self.err(format!("`{s}` is not an option contract, so it has no `{m}`")),
+                    ("underlying", Some(c)) => Value::Str(c.root),
+                    ("strike", Some(c)) => Value::Num(c.strike),
+                    ("expiry", Some(c)) => Value::Str(c.expiry),
+                    (_, Some(c)) => Value::Num((self.st.opts.expires_at(&c) - self.st.now).max(0.0)),
+                })
             }
             (Value::Tick { .. }, "history") => self.err("not simulated: `history()` (its exact semantics are defined by the C++ runtime)"),
             (t, m) => self.err(format!("{} has no method `{m}`", t.kind())),
@@ -744,11 +796,179 @@ impl<'a> Interp<'a> {
         Ok(self.account_now()?.equity)
     }
 
-    fn begin_bar(&mut self, candles: &BTreeMap<String, bk::Candle>) -> R<()> {
+    fn begin_bar(&mut self, candles: &BTreeMap<String, bk::Candle>, now: f64) -> R<()> {
+        self.st.now = now;
+        if let Some(b) = self.st.broker.as_mut() {
+            b.on_clock(now);
+        }
+        self.settle_expired();
         if let Some(b) = self.st.broker.as_mut() {
             b.on_bar(candles);
         }
-        self.sync_orders()
+        self.sync_orders()?;
+        self.refresh_marks();
+        Ok(())
+    }
+
+    /// Options that expired since the last bar are settled in cash at their intrinsic
+    /// value, against the underlying's last close (what the simulated account does).
+    fn settle_expired(&mut self) {
+        let now = self.st.now;
+        let expired: Vec<(String, options::OptionSymbol, f64)> = self
+            .st
+            .holdings
+            .iter()
+            .filter(|(_, h)| h.shares != 0.0)
+            .filter_map(|(s, h)| options::OptionSymbol::parse(s).filter(|o| self.st.opts.expires_at(o) <= now).map(|o| (s.clone(), o, h.shares)))
+            .collect();
+        if expired.is_empty() {
+            return;
+        }
+        let real = self.st.broker.as_ref().is_some_and(|b| b.environment() != bk::Environment::Simulated);
+        let saved = (std::mem::take(&mut self.st.cur_process), std::mem::take(&mut self.st.cur_state));
+        self.st.cur_process = "expiry".into();
+        self.st.cur_state = "settled".into();
+        for (sym, o, held) in expired {
+            let prev = self.st.bar.saturating_sub(1);
+            let spot = self.market.series.get(&o.root).and_then(|s| s.get(prev)).map(|b| b.close);
+            let value = spot.map_or(0.0, |s| o.intrinsic(s));
+            self.apply_fill(bk::Fill {
+                order_id: "expiry".into(),
+                symbol: sym.clone(),
+                side: if held > 0.0 { bk::Side::Sell } else { bk::Side::Buy },
+                qty: held.abs(),
+                price: value,
+                fee: 0.0,
+            });
+            let how = if value > 0.0 { "in the money" } else { "worthless" };
+            self.st.notes.push(format!("`{sym}` expired {how}: {} contract(s) settled in cash at {value:.2} per share", held.abs()));
+            if real {
+                self.st.notes.push(format!(
+                    "`{sym}`: a real brokerage usually exercises or assigns an in-the-money option into shares instead of paying cash; close options before they expire"
+                ));
+            }
+        }
+        (self.st.cur_process, self.st.cur_state) = saved;
+    }
+
+    /// Updates the price of every option held (they have no bars of their own).
+    fn refresh_marks(&mut self) {
+        let syms: Vec<String> = self.st.holdings.iter().filter(|(s, h)| h.shares != 0.0 && options::is_option(s)).map(|(s, _)| s.clone()).collect();
+        for sym in syms {
+            let q = match self.st.broker.as_mut() {
+                Some(b) => b.quote(&sym),
+                None => return,
+            };
+            if let (Ok(q), Some(h)) = (q, self.st.holdings.get_mut(&sym)) {
+                let mark = mark_of(&q);
+                if mark > 0.0 {
+                    h.mark = mark;
+                }
+            }
+        }
+    }
+
+    /// The current price of `sym`: the bar's close for a symbol with data, the broker's quote for an option.
+    fn price_of(&mut self, sym: &str) -> R<f64> {
+        if options::is_option(sym) {
+            let q = self.quote_of(sym)?;
+            let mark = mark_of(&q);
+            if mark > 0.0 {
+                return Ok(mark);
+            }
+            return self.err(format!("the broker has no price for `{sym}`"));
+        }
+        self.close_at(sym, 0)
+    }
+
+    /// `account.call_option` / `account.put_option`: the listed contract nearest the request.
+    fn pick_option(&mut self, sym: &str, call: bool, strike: f64, days: f64) -> R<Value> {
+        if options::is_option(sym) {
+            return self.err(format!("`{sym}` is already an option contract; pass the underlying's symbol"));
+        }
+        if !self.market.series.contains_key(sym) {
+            return self.err(format!("no price data for symbol `{sym}` (options need their underlying's prices)"));
+        }
+        if !(strike.is_finite() && strike > 0.0) {
+            return self.err(format!("invalid strike {strike}"));
+        }
+        if !(days.is_finite() && days >= 0.0) {
+            return self.err(format!("invalid time to expiry ({days} days)"));
+        }
+        let target = (self.st.now + days).floor() as i64;
+        let right = if call { options::Right::Call } else { options::Right::Put };
+        let listed = self.with_broker(|b| b.option_expirations(sym))?;
+        let contract = self.with_broker(|b| options::choose(sym, right, strike, target, &listed, &mut |e| b.option_strikes(sym, e)))?;
+        Ok(Value::Str(contract.occ()))
+    }
+
+    /// `account.buy_spread(a, b, n, max_debit)`: buy `a` and sell `b` together for at most
+    /// `max_debit` per share; `account.sell_spread(a, b, n, min_credit)`: sell `a` and buy `b`
+    /// for at least `min_credit`. Both legs fill together or not at all.
+    fn spread(&mut self, buy: bool, a: &str, b: &str, qty: f64, price: f64) -> R<Value> {
+        let (Some(oa), Some(ob)) = (options::OptionSymbol::parse(a), options::OptionSymbol::parse(b)) else {
+            let bad = if options::is_option(a) { b } else { a };
+            return self.err(format!("`{bad}` is not an option contract (get one with account.call_option or account.put_option)"));
+        };
+        if oa.root != ob.root {
+            return self.err(format!("both legs of a spread must be options on the same underlying (`{}` and `{}`)", oa.root, ob.root));
+        }
+        if a == b {
+            return self.err("the two legs of a spread must be different contracts");
+        }
+        if !self.market.series.contains_key(&oa.root) {
+            return self.err(format!("no price data for `{}`, the underlying of the spread", oa.root));
+        }
+        if !(qty.is_finite() && qty >= 1.0) {
+            return self.err(format!("a spread needs at least 1 contract, not {qty}"));
+        }
+        if !(price.is_finite() && price >= 0.0) {
+            return self.err(format!("invalid net price {price} (per share, 0 or more)"));
+        }
+        let qty = qty.floor();
+        let (first, second) = if buy { (bk::Side::Buy, bk::Side::Sell) } else { (bk::Side::Sell, bk::Side::Buy) };
+        self.st.seq += 1;
+        let req = bk::MultiLegRequest {
+            underlying: oa.root.clone(),
+            legs: vec![bk::Leg::new(a, first, qty), bk::Leg::new(b, second, qty)],
+            price: if buy { bk::NetPrice::Debit { price } } else { bk::NetPrice::Credit { price } },
+            tif: bk::Tif::Gtc,
+            client_id: format!("{}-{}", self.st.prefix, self.st.seq),
+        };
+        let what = format!("{} spread {qty} × {a} / {b} at {price} {}", if buy { "BUY" } else { "SELL" }, if buy { "debit" } else { "credit" });
+        let r = match self.st.broker.as_mut() {
+            Some(br) => br.place_multileg(&req),
+            None => return self.err("no broker is attached to this run"),
+        };
+        match r {
+            Ok(o) => {
+                self.absorb(&o);
+                self.st.placed.push(format!("{what} → {} [{}]", o.state.as_str(), o.id));
+                Ok(Value::Order(o.id))
+            }
+            Err(e) if matches!(e.kind, bk::ErrorKind::Rejected | bk::ErrorKind::Blocked | bk::ErrorKind::Unsupported) => {
+                self.st.notes.push(format!("order refused: {what}: {}", e.message));
+                let o = bk::Order {
+                    id: format!("rejected-{}", self.st.seq),
+                    client_id: req.client_id,
+                    symbol: oa.root,
+                    side: first,
+                    qty,
+                    kind: bk::Kind::Limit { limit: price },
+                    tif: req.tif,
+                    state: bk::OrderState::Rejected,
+                    filled_qty: 0.0,
+                    avg_price: 0.0,
+                    fees: 0.0,
+                    message: e.message,
+                    legs: req.legs,
+                };
+                self.remember(&o);
+                self.st.placed.push(format!("{what} was refused: {}", o.message));
+                Ok(Value::Order(o.id))
+            }
+            Err(e) => Err(self.broker_fail(e)),
+        }
     }
 
     /// Looks at every working order again and books new fills.
@@ -788,7 +1008,11 @@ impl<'a> Interp<'a> {
             None => o,
         };
         if let Some(f) = self.st.tracker.update(o) {
-            self.apply_fill(f);
+            if o.legs.is_empty() {
+                self.apply_fill(f);
+            } else {
+                self.apply_leg_fills(&o.legs.clone(), f);
+            }
         }
         if o.state.is_done() {
             self.st.tracker.forget_finished(o);
@@ -816,28 +1040,64 @@ impl<'a> Interp<'a> {
         }
     }
 
+    /// A spread's fill, booked leg by leg. Leg quantities are in proportion to the
+    /// largest leg, which is what the order's quantity counts.
+    fn apply_leg_fills(&mut self, legs: &[bk::Leg], f: bk::Fill) {
+        let largest = legs.iter().map(|l| l.qty).fold(0.0, f64::max);
+        if largest <= 0.0 {
+            return;
+        }
+        let mut parts = Vec::with_capacity(legs.len());
+        for l in legs {
+            let price = if l.price > 0.0 {
+                l.price
+            } else {
+                // The brokerage reported only the net price: value the leg at its quote.
+                self.st.broker.as_mut().and_then(|b| b.quote(&l.symbol).ok()).map_or(0.0, |q| mark_of(&q))
+            };
+            parts.push((l.symbol.clone(), l.side, l.qty / largest * f.qty, price));
+        }
+        let notional: f64 = parts.iter().map(|p| p.2 * p.3).sum();
+        let n = parts.len() as f64;
+        for (symbol, side, qty, price) in parts {
+            let fee = if notional > 0.0 { f.fee * qty * price / notional } else { f.fee / n };
+            self.apply_fill(bk::Fill { order_id: f.order_id.clone(), symbol, side, qty, price, fee });
+        }
+    }
+
+    /// Books a fill: buys and sells that add to a position average its cost; those that
+    /// reduce it realise a profit or loss (×100 per option contract). Options can be short.
     fn apply_fill(&mut self, f: bk::Fill) {
         let bar = self.st.bar;
-        let label = self.market.series.get(&f.symbol).and_then(|s| s.get(bar)).map(|b| b.label.clone()).unwrap_or_default();
-        let h = self.st.holdings.entry(f.symbol.clone()).or_insert(Holding { shares: 0.0, avg_cost: 0.0 });
+        let chart_sym = options::OptionSymbol::parse(&f.symbol).map_or(f.symbol.clone(), |o| o.root);
+        let label = self.market.series.get(&chart_sym).and_then(|s| s.get(bar)).map(|b| b.label.clone()).unwrap_or_default();
+        let mult = self.st.opts.multiplier(&f.symbol);
+        let h = self.st.holdings.entry(f.symbol.clone()).or_insert(Holding { shares: 0.0, avg_cost: 0.0, mark: f.price });
+        h.mark = f.price;
         let mut pnl = None;
         let buy = f.side == bk::Side::Buy;
-        if buy {
-            h.avg_cost = (h.avg_cost * h.shares + f.price * f.qty) / (h.shares + f.qty);
-            h.shares += f.qty;
-        } else {
-            let p = (f.price - h.avg_cost) * f.qty - f.fee;
+        let dir = if buy { 1.0 } else { -1.0 };
+        let closing = if h.shares * dir < 0.0 { f.qty.min(h.shares.abs()) } else { 0.0 };
+        if closing > 0.0 {
+            let held_dir = h.shares.signum();
+            let p = (f.price - h.avg_cost) * closing * held_dir * mult - f.fee * closing / f.qty;
             pnl = Some(p);
             self.st.realized += p;
             self.st.closes += 1;
             if p > 0.0 {
                 self.st.wins += 1;
             }
-            h.shares -= f.qty;
-            if h.shares < 1e-12 {
+            h.shares += dir * closing;
+            if h.shares.abs() < 1e-12 {
                 h.shares = 0.0;
                 h.avg_cost = 0.0;
             }
+        }
+        let opening = f.qty - closing;
+        if opening > 1e-12 {
+            let held = h.shares.abs();
+            h.avg_cost = (h.avg_cost * held + f.price * opening) / (held + opening);
+            h.shares += dir * opening;
         }
         self.st.trades.push(Trade {
             bar,
@@ -915,33 +1175,50 @@ impl<'a> Interp<'a> {
     /// Sizes a buy or sell the way the strategy intends (cash, risk cap, holdings).
     fn size(&mut self, buy: bool, sym: &str, shares: f64, price: f64) -> R<f64> {
         let held = self.st.holdings.get(sym).map_or(0.0, |h| h.shares);
+        let mult = self.st.opts.multiplier(sym);
+        let option = mult > 1.0;
         if !buy {
-            return Ok(shares.min(held));
+            // Selling options short is done only as the covered side of a spread.
+            let q = shares.min(held.max(0.0));
+            return Ok(if option { q.floor() } else { q });
         }
+        if option && shares.fract() != 0.0 {
+            self.st.notes.push(format!("options trade in whole contracts: the buy of {shares} {sym} was rounded down to {}", shares.floor()));
+        }
+        let shares = if option { shares.floor() } else { shares };
         let cash = self.account_now()?.buying_power;
-        let unit = price * (1.0 + self.st.fee);
+        let unit = price * mult * (1.0 + self.st.fee);
         let mut q = shares.min(cash / unit);
         if q < shares - 1e-9 && !self.st.warned_cash {
             self.st.warned_cash = true;
             self.st.warnings.push(format!("not enough cash: the buy of {shares:.4} {sym} on bar {} was reduced to {q:.4}", self.st.bar));
         }
-        if let Some(cap) = self.st.risk.max_position_value {
-            let room = ((cap - held * price) / price).max(0.0);
+        // Buying back a short option only reduces risk, so the position cap does not apply to it.
+        let closes_short = option && held < 0.0 && q <= -held + 1e-9;
+        if let (Some(cap), false) = (self.st.risk.max_position_value, closes_short) {
+            let room = ((cap - held * price * mult) / (price * mult)).max(0.0);
+            let room = if option { room.floor() } else { room };
             if q > room + 1e-12 {
                 self.st.notes.push(format!("risk limit: the buy of {q:.4} {sym} was reduced to {room:.4} (max position value {cap})"));
                 q = room;
             }
         }
+        if option {
+            q = q.floor();
+        }
         Ok(q.max(0.0))
     }
 
-    fn check_order_args(&self, sym: &str, shares: f64) -> R<f64> {
-        let Some(bars) = self.market.series.get(sym) else {
-            return self.err(format!("no price data for symbol `{sym}`"));
-        };
+    fn check_order_args(&mut self, sym: &str, shares: f64) -> R<f64> {
         if !shares.is_finite() || shares < 0.0 {
             return self.err(format!("invalid order size {shares}"));
         }
+        if options::is_option(sym) {
+            return self.price_of(sym);
+        }
+        let Some(bars) = self.market.series.get(sym) else {
+            return self.err(format!("no price data for symbol `{sym}`"));
+        };
         Ok(bars[self.st.bar].close)
     }
 
@@ -1016,8 +1293,9 @@ impl<'a> Interp<'a> {
     }
 
     fn quote_of(&mut self, sym: &str) -> R<bk::Quote> {
-        if !self.market.series.contains_key(sym) {
-            return self.err(format!("no price data for symbol `{sym}`"));
+        let data = options::OptionSymbol::parse(sym).map_or(sym.to_owned(), |o| o.root);
+        if !self.market.series.contains_key(&data) {
+            return self.err(format!("no price data for symbol `{data}`"));
         }
         self.with_broker(|b| b.quote(sym))
     }
@@ -1354,6 +1632,17 @@ pub struct Engine {
     initial_cash: f64,
 }
 
+/// A quote's usable price: the last trade, else the middle of bid and ask.
+fn mark_of(q: &bk::Quote) -> f64 {
+    if q.last > 0.0 {
+        q.last
+    } else if q.bid > 0.0 && q.ask > 0.0 {
+        (q.bid + q.ask) / 2.0
+    } else {
+        q.bid.max(q.ask).max(0.0)
+    }
+}
+
 fn plain(message: impl Into<String>) -> SimError {
     SimError { line: None, bar: None, message: message.into() }
 }
@@ -1368,7 +1657,7 @@ fn fail_to_err(f: Fail, bar: usize) -> SimError {
 impl Engine {
     /// Sets the strategy up (parameters, launches) without consuming any bars yet.
     pub fn new(strategy: Arc<Strategy>, symbols: &[String], bar_secs: f64, cfg: &Config) -> Result<Engine, SimError> {
-        let broker = bk::PaperBroker::new(cfg.initial_cash, cfg.fee_bps);
+        let broker = bk::PaperBroker::new(cfg.initial_cash, cfg.fee_bps).with_options(cfg.options.clone());
         Self::with_broker(strategy, symbols, bar_secs, cfg, Box::new(broker))
     }
 
@@ -1391,6 +1680,7 @@ impl Engine {
                 return Err(plain("max_position_value must be positive"));
             }
         }
+        cfg.options.validate().map_err(plain)?;
         let machine_idx = match &cfg.machine {
             Some(n) => strategy.machines.iter().position(|m| &m.name == n).ok_or_else(|| plain(format!("there is no machine named `{n}`")))?,
             None if strategy.machines.is_empty() => return Err(plain("the strategy defines no machine")),
@@ -1402,7 +1692,7 @@ impl Engine {
             let events: HashMap<&str, &EventDef> = strategy.events.iter().chain(&machine.events).map(|e| (e.name.as_str(), e)).collect();
             let simulated = broker.environment() == bk::Environment::Simulated;
             let prefix = cfg.client_prefix.clone().unwrap_or_else(|| "sim".into());
-            let st = State { fee: if simulated { cfg.fee_bps / 10_000.0 } else { 0.0 }, risk: cfg.risk.clone(), broker: Some(broker), prefix, ..Default::default() };
+            let st = State { fee: if simulated { cfg.fee_bps / 10_000.0 } else { 0.0 }, risk: cfg.risk.clone(), opts: cfg.options.clone(), broker: Some(broker), prefix, ..Default::default() };
             let mut it = Interp { machine, market: &market, events, st };
             it.init_machine(&cfg.params).map_err(|f| fail_to_err(f, 0))?;
             let instances = it.launch_all().map_err(|f| fail_to_err(f, 0))?;
@@ -1482,7 +1772,8 @@ impl Engine {
         let mut failure = None;
         let candles: BTreeMap<String, bk::Candle> =
             bars.iter().map(|(s, b)| (s.clone(), bk::Candle { open: b.open, high: b.high, low: b.low, close: b.close })).collect();
-        if let Err(f) = it.begin_bar(&candles) {
+        let now = options::time_of(&bars[&self.primary].label).unwrap_or(SYNTHETIC_START_DAY + idx as f64 * self.market.bar_secs / 86_400.0);
+        if let Err(f) = it.begin_bar(&candles, now) {
             failure = Some(fail_to_err(f, idx));
         }
         for (k, inst) in self.instances.iter_mut().enumerate() {
@@ -1545,13 +1836,14 @@ impl Engine {
         rec.equity.push(equity);
         rec.drawdown_pct.push(-dd);
         rec.position.push(st.holdings.get(&self.primary).map_or(0.0, |h| h.shares));
-        if st.holdings.values().any(|h| h.shares > 0.0) {
+        if st.holdings.values().any(|h| h.shares != 0.0) {
             rec.invested_bars += 1;
         }
         debug_assert_eq!(rec.equity.len(), idx + 1);
     }
 
-    /// Sells every position at the latest close (a manual intervention).
+    /// Closes every position at the latest price (a manual intervention): short options
+    /// are bought back first, then everything held is sold.
     pub fn flatten(&mut self) -> Result<Vec<Trade>, SimError> {
         if self.market.is_empty() {
             return Ok(vec![]);
@@ -1566,10 +1858,11 @@ impl Engine {
         st.cur_process = "manual".into();
         st.cur_state = "flatten".into();
         let mut it = Interp { machine, market: &self.market, events, st };
-        let held: Vec<(String, f64)> = it.st.holdings.iter().filter(|(_, h)| h.shares > 0.0).map(|(s, h)| (s.clone(), h.shares)).collect();
+        let mut held: Vec<(String, f64)> = it.st.holdings.iter().filter(|(_, h)| h.shares != 0.0).map(|(s, h)| (s.clone(), h.shares)).collect();
+        held.sort_by_key(|(_, shares)| *shares > 0.0);
         let mut failure = None;
         for (sym, shares) in held {
-            if let Err(f) = it.fill(false, &sym, shares) {
+            if let Err(f) = it.fill(shares < 0.0, &sym, shares.abs()) {
                 failure = Some(fail_to_err(f, idx));
                 break;
             }
@@ -1698,10 +1991,18 @@ impl Engine {
         self.st
             .holdings
             .iter()
-            .filter(|(_, h)| h.shares > 0.0)
+            .filter(|(_, h)| h.shares != 0.0)
             .map(|(sym, h)| {
-                let price = self.market.series[sym].get(last).map_or(0.0, |b| b.close);
-                PositionInfo { symbol: sym.clone(), shares: h.shares, avg_cost: h.avg_cost, last_price: price, value: h.shares * price, unrealized_pnl: (price - h.avg_cost) * h.shares }
+                let price = self.market.series.get(sym).and_then(|s| s.get(last)).map_or(h.mark, |b| b.close);
+                let mult = self.st.opts.multiplier(sym);
+                PositionInfo {
+                    symbol: sym.clone(),
+                    shares: h.shares,
+                    avg_cost: h.avg_cost,
+                    last_price: price,
+                    value: h.shares * price * mult,
+                    unrealized_pnl: (price - h.avg_cost) * h.shares * mult,
+                }
             })
             .collect()
     }
@@ -2234,5 +2535,253 @@ mod order_tests {
         assert_eq!(log.len(), 2, "{log:?}");
         assert!(log[0].starts_with("dep1-1 buy ") && log[1].starts_with("dep1-2 sell "), "{log:?}");
         assert!(e.cash() > 10_000.0, "the sale at 17 left a profit in the broker's account");
+    }
+}
+
+#[cfg(test)]
+mod option_tests {
+    use super::*;
+    use crate::model::parse;
+    use crate::testing;
+
+    const EXAMPLE: &str = include_str!("../../../examples/options.sm");
+
+    /// A one-process strategy around `states` (which may use `sym`, `c`, `d`, `pos` and `o`).
+    fn strategy(states: &str) -> String {
+        format!(
+            r#"use std::*;
+machine T {{
+    param equities: Vec<Symbol> as "Equities";
+    param account: Account = SandBox as "Account";
+    init {{ launch (p(sym), A) for sym in equities; }}
+    process p(sym: Symbol) every 1 day {{
+        let c: Symbol;
+        let d: Symbol;
+        let pos: Position;
+        let o: Order;
+        listen Tickers[sym];
+        {states}
+    }}
+}}"#
+        )
+    }
+
+    fn fixed_vol() -> Config {
+        Config { options: options::SimulatedOptions { volatility: Some(0.3), ..Default::default() }, ..Default::default() }
+    }
+
+    fn engine(src: &str, cfg: &Config) -> Engine {
+        Engine::new(Arc::new(parse(src).unwrap()), &["TEST".to_string()], 86_400.0, cfg).unwrap()
+    }
+
+    fn bar_of(price: f64, i: usize) -> BTreeMap<String, Bar> {
+        let mut b = market::bars_from_closes(&[price], 86_400.0).remove(0);
+        b.label = market::label(i, 86_400.0);
+        BTreeMap::from([("TEST".to_string(), b)])
+    }
+
+    fn run(src: &str, closes: &[f64], cfg: &Config) -> Backtest {
+        backtest(&parse(src).unwrap(), &market_from_closes("TEST", closes, 86_400.0), cfg).unwrap()
+    }
+
+    #[test]
+    fn contracts_are_picked_from_the_listing_and_describe_themselves() {
+        let src = strategy(
+            r#"state A: goto B {
+                c = account.call_option(sym, 104.6, 20 days);
+                d = account.put_option(sym, 95, 0);
+                printf("%s %s %s %s %s %s %s", c, c.strike(), c.expiry(), c.days_left(), c.is_call(), c.is_put(), c.underlying());
+                printf("%s %s %s %s", d, d.is_put(), sym.is_option(), sym.underlying());
+            }
+            state B: goto B on false;"#,
+        );
+        let b = run(&src, &[100.0, 100.0], &Config::default());
+        // Day 0 is Monday 2024-01-01: 20 days on is Sunday the 21st, so the Friday after it.
+        assert_eq!(b.logs[0], "bar 0: TEST240126C00105000 105 2024-01-26 25.875 true false TEST");
+        assert_eq!(b.logs[1], "bar 0: TEST240105P00095000 true false TEST", "0 days: the first expiry");
+    }
+
+    #[test]
+    fn listings_follow_the_configured_rules() {
+        let src = strategy(r#"state A: goto B { c = account.call_option(sym, 104.6, 1 day); printf("%s", c); } state B: goto B on false;"#);
+        let opts = options::SimulatedOptions { expiry_weekdays: vec![2], strike_steps: vec![[1e6, 10.0]], ..Default::default() };
+        let b = run(&src, &[100.0], &Config { options: opts, ..Default::default() });
+        assert_eq!(b.logs[0], "bar 0: TEST240102C00100000", "Tuesdays only, strikes every 10");
+        let bad = Config { options: options::SimulatedOptions { contract_size: 0.0, ..Default::default() }, ..Default::default() };
+        let err = backtest(&parse(&src).unwrap(), &market_from_closes("TEST", &[100.0], 86_400.0), &bad).unwrap_err();
+        assert!(err.message.contains("contract_size"), "{err}");
+    }
+
+    #[test]
+    fn a_contract_trades_like_a_share_but_is_worth_a_hundred_of_them() {
+        let src = strategy(
+            r#"state A: goto B {
+                c = account.call_option(sym, 100, 30 days);
+                pos = account.buy(c, 2.7);
+                printf("%s %s", account.position(c), account.position(c).value());
+            }
+            state B: goto C on false;"#,
+        );
+        let mut e = engine(&src, &fixed_vol());
+        let r = e.step(&bar_of(100.0, 0)).unwrap();
+        assert_eq!(r.trades.len(), 1);
+        let t = &r.trades[0];
+        assert_eq!((t.symbol.as_str(), t.side, t.shares), ("TEST240202C00100000", "buy", 2.0));
+        assert!(t.price > 3.0 && t.price < 6.0, "a 30-day at-the-money call at 30% vol: {}", t.price);
+        assert!(r.notes.iter().any(|n| n.contains("whole contracts")), "{:?}", r.notes);
+        assert!((e.cash() - (100_000.0 - 2.0 * 100.0 * t.price)).abs() < 1e-6, "cash pays 100 shares per contract");
+        let logged = e.logs()[0].clone();
+        let value: f64 = logged.rsplit(' ').next().unwrap().parse().unwrap();
+        assert!((value - 2.0 * 100.0 * t.price).abs() < 1e-6, "{logged}");
+        let p = &e.positions()[0];
+        assert_eq!((p.symbol.as_str(), p.shares), ("TEST240202C00100000", 2.0));
+        assert!((p.value - 200.0 * t.price).abs() < 1e-6);
+        // The underlying rallies: the call gains, and selling it books the profit ×100.
+        e.step(&bar_of(110.0, 1)).unwrap();
+        let ts = e.flatten().unwrap();
+        assert_eq!((ts[0].side, ts[0].shares), ("sell", 2.0));
+        assert!(ts[0].price > 10.0, "{}", ts[0].price);
+        let pnl = ts[0].pnl.unwrap();
+        assert!((pnl - (ts[0].price - t.price) * 200.0).abs() < 1e-6);
+        assert!(e.positions().is_empty());
+        assert!((e.stats().final_equity - (100_000.0 + pnl)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn single_options_are_never_sold_short() {
+        let src = strategy(r#"state A: goto B { c = account.call_option(sym, 100, 30 days); pos = account.sell(c, 1); } state B: goto B on false;"#);
+        let b = run(&src, &[100.0, 100.0], &fixed_vol());
+        assert!(b.trades.is_empty(), "{:?}", b.trades);
+    }
+
+    #[test]
+    fn a_held_option_that_expires_is_settled_at_its_intrinsic_value() {
+        let src = strategy(r#"state A: goto B { c = account.call_option(sym, 90, 0); pos = account.buy(c, 1); } state B: goto B on false;"#);
+        // Monday to Friday, then the next Monday: the Friday contract settles against Friday's close.
+        let b = run(&src, &[100.0, 100.0, 100.0, 100.0, 103.0, 120.0], &fixed_vol());
+        assert_eq!(b.trades.len(), 2, "{:?}", b.trades);
+        let (buy, settle) = (&b.trades[0], &b.trades[1]);
+        assert_eq!((settle.bar, settle.side, settle.process.as_str()), (5, "sell", "expiry"));
+        assert!((settle.price - 13.0).abs() < 1e-9, "103 - 90, not 120 - 90: {}", settle.price);
+        assert!((settle.pnl.unwrap() - (13.0 - buy.price) * 100.0).abs() < 1e-6);
+        assert!((b.stats.final_equity - (100_000.0 + settle.pnl.unwrap())).abs() < 1e-6, "the account agrees");
+        assert_eq!(b.stats.exposure_pct, 5.0 / 6.0 * 100.0);
+    }
+
+    #[test]
+    fn spreads_fill_both_legs_and_close_together() {
+        let src = strategy(
+            r#"state A: goto B {
+                c = account.call_option(sym, 100, 30 days);
+                d = account.call_option(sym, 110, 30 days);
+                o = account.buy_spread(c, d, 3, account.ask(c) - account.bid(d) + 0.01);
+            }
+            state B: goto C on o.is_filled() {
+                printf("%s %s %s", account.position(c), account.position(d), o.price());
+            }
+            state C: goto D on Tickers[sym] > 105;
+            state D: goto E { o = account.sell_spread(c, d, 3, 0.01); }
+            state E: goto E on false;"#,
+        );
+        let mut e = engine(&src, &fixed_vol());
+        let r = e.step(&bar_of(100.0, 0)).unwrap();
+        assert_eq!(r.trades.len(), 2, "{:?} {:?}", r.trades, r.notes);
+        assert_eq!((r.trades[0].side, r.trades[0].shares, r.trades[1].side, r.trades[1].shares), ("buy", 3.0, "sell", 3.0));
+        let debit = r.trades[0].price - r.trades[1].price;
+        assert!(debit > 0.0);
+        assert!((e.cash() - (100_000.0 - debit * 300.0)).abs() < 1e-6);
+        let pos: BTreeMap<String, f64> = e.positions().into_iter().map(|p| (p.symbol, p.shares)).collect();
+        assert_eq!(pos, BTreeMap::from([("TEST240202C00100000".into(), 3.0), ("TEST240202C00110000".into(), -3.0)]));
+        e.step(&bar_of(100.0, 1)).unwrap();
+        assert_eq!(e.logs()[0], format!("bar 1: 3 TEST240202C00100000 -3 TEST240202C00110000 {}", e.recent_orders(1)[0].avg_price));
+        e.step(&bar_of(108.0, 2)).unwrap();
+        let r = e.step(&bar_of(108.0, 3)).unwrap();
+        assert_eq!(r.trades.len(), 2, "{:?} {:?}", r.trades, r.notes);
+        assert_eq!((r.trades[0].side, r.trades[1].side), ("sell", "buy"));
+        assert!(e.positions().is_empty());
+        let pnl: f64 = r.trades.iter().map(|t| t.pnl.unwrap()).sum();
+        assert!(pnl > 0.0, "the spread gained on the rally");
+        assert!((e.cash() - (100_000.0 + pnl)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn flatten_buys_back_short_legs_first() {
+        let src = strategy(
+            r#"state A: goto B {
+                c = account.call_option(sym, 100, 30 days);
+                d = account.call_option(sym, 110, 30 days);
+                o = account.buy_spread(c, d, 1, 100);
+            }
+            state B: goto B on false;"#,
+        );
+        let mut e = engine(&src, &fixed_vol());
+        e.step(&bar_of(100.0, 0)).unwrap();
+        let ts = e.flatten().unwrap();
+        assert_eq!(ts.iter().map(|t| (t.symbol.as_str(), t.side)).collect::<Vec<_>>(), [("TEST240202C00110000", "buy"), ("TEST240202C00100000", "sell")]);
+        assert!(e.positions().is_empty());
+    }
+
+    #[test]
+    fn a_spread_the_account_cannot_cover_is_a_rejected_order() {
+        let src = strategy(
+            r#"state A: goto B {
+                c = account.call_option(sym, 100, 30 days);
+                d = account.call_option(sym, 110, 30 days);
+                o = account.sell_spread(c, d, 1, 0);
+                printf("%s", o.status());
+            }
+            state B: goto B on false;"#,
+        );
+        let b = run(&src, &[100.0], &fixed_vol());
+        assert!(b.trades.is_empty());
+        assert_eq!(b.logs[0], "bar 0: rejected", "selling a call not held to open is a naked short");
+    }
+
+    #[test]
+    fn a_broker_without_options_stops_the_run_with_its_reason() {
+        struct NoOptions(bk::PaperBroker);
+        impl Broker for NoOptions {
+            fn name(&self) -> &str { "stocks-only" }
+            fn environment(&self) -> bk::Environment { bk::Environment::Paper }
+            fn account(&mut self) -> bk::Result<bk::Account> { self.0.account() }
+            fn positions(&mut self) -> bk::Result<Vec<bk::Position>> { self.0.positions() }
+            fn quote(&mut self, s: &str) -> bk::Result<bk::Quote> { self.0.quote(s) }
+            fn place_order(&mut self, r: &bk::OrderRequest) -> bk::Result<bk::Order> { self.0.place_order(r) }
+            fn cancel_order(&mut self, id: &str) -> bk::Result<bk::Order> { self.0.cancel_order(id) }
+            fn order(&mut self, id: &str) -> bk::Result<bk::Order> { self.0.order(id) }
+            fn open_orders(&mut self) -> bk::Result<Vec<bk::Order>> { self.0.open_orders() }
+            fn on_bar(&mut self, c: &BTreeMap<String, bk::Candle>) { self.0.on_bar(c) }
+        }
+        let src = strategy(r#"state A: goto B { c = account.call_option(sym, 100, 30 days); } state B: goto B on false;"#);
+        let broker = Box::new(NoOptions(bk::PaperBroker::new(10_000.0, 0.0)));
+        let mut e = Engine::with_broker(Arc::new(parse(&src).unwrap()), &["TEST".to_string()], 86_400.0, &Config::default(), broker).unwrap();
+        let err = e.step(&bar_of(100.0, 0)).unwrap_err();
+        assert!(err.message.contains("stocks-only does not list options"), "{err}");
+        assert_eq!(err.line, Some(12), "the line of the call");
+    }
+
+    #[test]
+    fn the_position_cap_counts_a_contract_as_a_hundred_shares() {
+        let src = strategy(r#"state A: goto B { c = account.call_option(sym, 100, 30 days); pos = account.buy(c, 10); } state B: goto B on false;"#);
+        let cfg = Config { risk: Risk { max_position_value: Some(1_500.0) }, ..fixed_vol() };
+        let b = run(&src, &[100.0], &cfg);
+        let t = &b.trades[0];
+        assert_eq!(t.shares, (1_500.0 / (t.price * 100.0)).floor());
+    }
+
+    #[test]
+    fn the_shipped_options_examples_trade_calls_and_spreads() {
+        let rally: Vec<f64> = (0..30).map(|i| 100.0 + i as f64).collect();
+        for machine in ["CallMomentum", "CallSpread"] {
+            let cfg = Config { machine: Some(machine.into()), ..fixed_vol() };
+            let b = run(EXAMPLE, &rally, &cfg);
+            assert!(b.trades.iter().all(|t| options::is_option(&t.symbol)), "{machine}: {:?}", b.trades);
+            assert!(b.trades.iter().filter(|t| t.pnl.is_some()).count() >= 2, "{machine}: {:?}", b.trades);
+            assert!(b.stats.realized_pnl > 0.0, "{machine} gains on a rally");
+        }
+        let results = testing::run_tests(&parse(EXAMPLE).unwrap(), &testing::parse_tests(include_str!("../../../examples/options.test.json")).unwrap());
+        for r in &results {
+            assert!(r.passed, "{}: {:?} {:?}", r.name, r.failures, r.error);
+        }
     }
 }

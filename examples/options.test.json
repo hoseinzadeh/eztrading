@@ -1,0 +1,41 @@
+{
+  "tests": [
+    {
+      "name": "buys a call after two up days and sells it at the profit target",
+      "machine": "CallMomentum",
+      "prices": [100, 101, 102, 103, 104, 106, 108, 110, 112, 114],
+      "options": { "volatility": 0.3 },
+      "expect": {
+        "trades": [ { "bar": 3, "side": "buy", "shares": 1 }, { "bar": 7, "side": "sell", "shares": 1 }, { "bar": 9, "side": "buy" } ],
+        "final_equity_at_least": 100000
+      }
+    },
+    {
+      "name": "the stop loss sells the call when the price turns",
+      "machine": "CallMomentum",
+      "prices": [100, 101, 102, 103, 99, 95, 92, 90, 88],
+      "options": { "volatility": 0.3 },
+      "expect": { "trades": [ { "bar": 3, "side": "buy" }, { "side": "sell" } ] }
+    },
+    {
+      "name": "buys a call spread as one order and closes it on the rally",
+      "machine": "CallSpread",
+      "prices": [100, 101, 102, 103, 104, 106, 108, 110, 112, 114, 116, 118],
+      "options": { "volatility": 0.3 },
+      "expect": {
+        "trades": [
+          { "bar": 3, "side": "buy" }, { "bar": 3, "side": "sell" },
+          { "bar": 8, "side": "sell" }, { "bar": 8, "side": "buy" },
+          { "bar": 11, "side": "buy" }, { "bar": 11, "side": "sell" }
+        ],
+        "final_equity_at_least": 100000
+      }
+    },
+    {
+      "name": "never trades in a falling market",
+      "prices": [100, 99, 98, 97, 96, 95, 94],
+      "options": { "volatility": 0.3 },
+      "expect": { "max_trades": 0 }
+    }
+  ]
+}

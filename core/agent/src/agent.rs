@@ -83,9 +83,12 @@ loop: write the strategy, call check_strategy, read the errors, fix them, and re
 submit_strategy.\n\n\
 Rules:\n\
 - Use only syntax from the language reference and only names that exist in the standard library below. If the \
-request needs something the library does not provide (options, shorting, indicators it does not list, ...), say so \
+request needs something the library does not provide (short selling of shares, indicators it does not list, ...), say so \
 plainly instead of inventing functions; build the closest strategy the library supports and state the difference \
 in the summary.\n\
+- Options are available: pick contracts with `account.call_option`/`put_option`, trade them with the usual order \
+calls (quantities are contracts), and use `account.buy_spread`/`sell_spread` for spreads, as the language \
+reference describes. Never sell a single option to open; only the covered short leg of a spread may be short.\n\
 - Expose tunable numbers (amounts, thresholds, intervals) as `param`s with sensible defaults, and default the \
 brokerage account to `SandBox` (paper trading).\n\
 - Never write inline C++ (`{{% ... %}}`) unless the user message explicitly allows it; the submission is rejected otherwise.\n\
@@ -341,10 +344,10 @@ mod tests {
 
     #[test]
     fn text_only_reply_returns_without_a_strategy() {
-        let llm = Script::new(vec![json!({"stop_reason": "end_turn", "content": [{"type": "text", "text": "SML cannot do options."}]})]);
-        let out = run(&ctx(&llm), Task::Generate("trade options"), &cfg()).unwrap();
+        let llm = Script::new(vec![json!({"stop_reason": "end_turn", "content": [{"type": "text", "text": "SML cannot short shares."}]})]);
+        let out = run(&ctx(&llm), Task::Generate("short a stock"), &cfg()).unwrap();
         assert!(out.source.is_none());
-        assert_eq!(out.summary, "SML cannot do options.");
+        assert_eq!(out.summary, "SML cannot short shares.");
     }
 
     #[test]
