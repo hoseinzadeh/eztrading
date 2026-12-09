@@ -43,6 +43,13 @@ fn runtime() -> Option<&'static (PathBuf, Vec<PathBuf>)> {
         let root = root();
         let dir = std::env::temp_dir().join(format!("ezt-parity-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        // package/libs/std.cpp and std.h are generated (and git-ignored): the compiler writes
+        // them when it first compiles a strategy that uses the standard library.
+        let warmup = dir.join("std-warmup");
+        std::fs::create_dir_all(&warmup).unwrap();
+        std::fs::copy(root.join("tests/parity/language.sm"), warmup.join("language.sm")).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_compile")).current_dir(&warmup).arg("-I").arg(root.join("package/libs")).arg("language.sm").output().unwrap();
+        assert!(root.join("package/libs/std.cpp").exists(), "the SML compiler did not generate the standard library:\n{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         let sources = [
             "package/common/account.cpp",
             "package/common/contents.cpp",
