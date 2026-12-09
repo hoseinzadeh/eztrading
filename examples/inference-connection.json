@@ -1,0 +1,31 @@
+{
+  "format": "eztrading-config",
+  "version": 1,
+  "configs": [
+    {
+      "kind": "inference_connection",
+      "name": "brain",
+      "body": {
+        "name": "brain",
+        "provider": "anthropic",
+        "model": "the-provider's-model-id",
+        "system": "You are a cautious equity analyst. Answer briefly.",
+        "max_tokens": 256,
+        "temperature": 0,
+        "timeout_secs": 20,
+        "calls_per_minute": 10,
+        "calls_per_day": 500,
+        "max_prompt_chars": 8000,
+        "default": true,
+        "api_key": {
+          "$secret": "inference/brain/api_key"
+        }
+      }
+    }
+  ],
+  "secrets": {
+    "inference/brain/api_key": {
+      "env": "ANTHROPIC_API_KEY"
+    }
+  }
+}

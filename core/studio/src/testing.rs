@@ -112,12 +112,17 @@ fn close(a: f64, b: f64) -> bool {
 }
 
 pub fn parse_tests(text: &str) -> Result<TestFile, String> {
+    parse_tests_limited(text, MAX_TESTS)
+}
+
+/// Like [`parse_tests`] with a configurable limit on the number of tests (Settings, `limits`).
+pub fn parse_tests_limited(text: &str, max_tests: usize) -> Result<TestFile, String> {
     let file: TestFile = serde_json::from_str(text).map_err(|e| format!("invalid test file: {e}"))?;
     if file.tests.is_empty() {
         return Err("the test file has no tests".into());
     }
-    if file.tests.len() > MAX_TESTS {
-        return Err(format!("at most {MAX_TESTS} tests are supported"));
+    if file.tests.len() > max_tests {
+        return Err(format!("at most {max_tests} tests are supported"));
     }
     Ok(file)
 }

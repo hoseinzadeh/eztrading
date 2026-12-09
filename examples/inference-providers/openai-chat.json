@@ -1,25 +1,44 @@
 {
-  "name": "openai-chat",
-  "description": "OpenAI-style Chat Completions (OpenAI, Azure OpenAI proxies, OpenRouter, Groq, Together, vLLM, LM Studio and other compatible servers)",
-  "base_url": "https://api.openai.com",
-  "path": "/v1/chat/completions",
-  "key": { "env": "OPENAI_API_KEY", "required": false },
-  "headers": {
-    "authorization": "Bearer {{key}}"
-  },
-  "body": {
-    "model": "{{model}}",
-    "max_tokens": "{{max_tokens}}",
-    "temperature": "{{temperature}}",
-    "messages": [
-      { "role": "system", "content": "{{system}}" },
-      { "role": "user", "content": "{{prompt}}" }
-    ]
-  },
-  "response": {
-    "text": "choices.0.message.content",
-    "input_tokens": "usage.prompt_tokens",
-    "output_tokens": "usage.completion_tokens",
-    "error": "error.message"
-  }
+  "format": "eztrading-config",
+  "version": 1,
+  "configs": [
+    {
+      "kind": "inference_provider",
+      "name": "openai-chat",
+      "body": {
+        "name": "openai-chat",
+        "description": "OpenAI-style Chat Completions (OpenAI, Azure OpenAI proxies, OpenRouter, Groq, Together, vLLM, LM Studio and other compatible servers)",
+        "base_url": "https://api.openai.com",
+        "path": "/v1/chat/completions",
+        "key": {
+          "env": "OPENAI_API_KEY",
+          "required": false
+        },
+        "headers": {
+          "authorization": "Bearer {{key}}"
+        },
+        "body": {
+          "model": "{{model}}",
+          "max_tokens": "{{max_tokens}}",
+          "temperature": "{{temperature}}",
+          "messages": [
+            {
+              "role": "system",
+              "content": "{{system}}"
+            },
+            {
+              "role": "user",
+              "content": "{{prompt}}"
+            }
+          ]
+        },
+        "response": {
+          "text": "choices.0.message.content",
+          "input_tokens": "usage.prompt_tokens",
+          "output_tokens": "usage.completion_tokens",
+          "error": "error.message"
+        }
+      }
+    }
+  ]
 }

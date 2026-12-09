@@ -1,23 +1,44 @@
 {
-  "name": "ollama",
-  "description": "A local Ollama server (no API key; runs models on your own machine)",
-  "base_url": "http://127.0.0.1:11434",
-  "path": "/api/chat",
-  "key": { "required": false },
-  "headers": {},
-  "body": {
-    "model": "{{model}}",
-    "stream": false,
-    "options": { "temperature": "{{temperature}}", "num_predict": "{{max_tokens}}" },
-    "messages": [
-      { "role": "system", "content": "{{system}}" },
-      { "role": "user", "content": "{{prompt}}" }
-    ]
-  },
-  "response": {
-    "text": "message.content",
-    "input_tokens": "prompt_eval_count",
-    "output_tokens": "eval_count",
-    "error": "error"
-  }
+  "format": "eztrading-config",
+  "version": 1,
+  "configs": [
+    {
+      "kind": "inference_provider",
+      "name": "ollama",
+      "body": {
+        "name": "ollama",
+        "description": "A local Ollama server (no API key; runs models on your own machine)",
+        "base_url": "http://127.0.0.1:11434",
+        "path": "/api/chat",
+        "key": {
+          "required": false
+        },
+        "headers": {},
+        "body": {
+          "model": "{{model}}",
+          "stream": false,
+          "options": {
+            "temperature": "{{temperature}}",
+            "num_predict": "{{max_tokens}}"
+          },
+          "messages": [
+            {
+              "role": "system",
+              "content": "{{system}}"
+            },
+            {
+              "role": "user",
+              "content": "{{prompt}}"
+            }
+          ]
+        },
+        "response": {
+          "text": "message.content",
+          "input_tokens": "prompt_eval_count",
+          "output_tokens": "eval_count",
+          "error": "error"
+        }
+      }
+    }
+  ]
 }

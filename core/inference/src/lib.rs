@@ -157,14 +157,23 @@ pub fn question_key(conn: &str, prompt: &Prompt) -> String {
     format!("{h:016x}")
 }
 
-/// The example mappings in `examples/inference-providers/`, for tests only.
+/// The example files in `examples/inference-providers/` (each one mapping, in
+/// the database's configuration file format), for tests only.
 #[cfg(test)]
-pub(crate) const EXAMPLE_MAPPINGS: &[(&str, &str)] = &[
+pub(crate) const EXAMPLE_FILES: &[(&str, &str)] = &[
     ("anthropic", include_str!("../../../examples/inference-providers/anthropic.json")),
     ("gemini", include_str!("../../../examples/inference-providers/gemini.json")),
     ("ollama", include_str!("../../../examples/inference-providers/ollama.json")),
     ("openai-chat", include_str!("../../../examples/inference-providers/openai-chat.json")),
 ];
+
+/// The mapping in one example file.
+#[cfg(test)]
+pub(crate) fn example_mapping(name: &str) -> serde_json::Value {
+    let text = EXAMPLE_FILES.iter().find(|(n, _)| *n == name).unwrap().1;
+    let doc: serde_json::Value = serde_json::from_str(text).unwrap();
+    doc["configs"][0]["body"].clone()
+}
 
 #[cfg(test)]
 mod tests {

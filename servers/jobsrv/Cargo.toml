@@ -13,6 +13,5 @@ com = { path = "../com" }
 crossbeam-channel = { workspace = true }
 dlopen = { workspace = true }
 dlopen_derive = { workspace = true }
-mysql = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -65,11 +65,73 @@ fn d_timeout() -> u64 {
     20
 }
 
-#[derive(Serialize, Deserialize)]
-struct SavedKey {
-    key: String,
-    /// The host the key was saved for.
-    host: String,
+/// The field of a connection record that refers to its key, as
+/// `{"$secret": "inference/<name>/api_key"}`; the key itself is in the secret store.
+pub const KEY_FIELD: &str = "api_key";
+/// The field that names the host a key may be sent to. Without it, a key is
+/// only sent to the provider mapping's own host.
+pub const KEY_HOST_FIELD: &str = "key_host";
+/// The format of the database's configuration files.
+pub const CONFIG_FILE_FORMAT: &str = "eztrading-config";
+
+/// The name a connection's key is stored under.
+pub fn key_secret_name(connection: &str) -> String {
+    format!("inference/{connection}/api_key")
+}
+
+fn secret_ref(v: &Value) -> Option<&str> {
+    let o = v.as_object()?;
+    (o.len() == 1).then(|| o.get("$secret")?.as_str()).flatten()
+}
+
+/// Checks a connection record's body on its own (what a database can check
+/// when it is saved; that its provider mapping exists is checked on use).
+pub fn check_connection_body(body: &Value) -> Result<(), String> {
+    let c: ConnectionConfig = serde_json::from_value(body.clone()).map_err(|e| e.to_string())?;
+    check_fields(&c)?;
+    if let Some(k) = body.get(KEY_FIELD) {
+        match secret_ref(k) {
+            Some(n) if n == key_secret_name(&c.name) => {}
+            _ => return Err(format!("`{KEY_FIELD}` must be {{\"$secret\": \"{}\"}}; keys are never stored in a record", key_secret_name(&c.name))),
+        }
+    }
+    if let Some(h) = body.get(KEY_HOST_FIELD) {
+        if !h.as_str().is_some_and(|h| !h.is_empty() && h.len() <= 255 && h.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'))) {
+            return Err(format!("`{KEY_HOST_FIELD}` must be a host name"));
+        }
+    }
+    Ok(())
+}
+
+/// Checks a provider mapping record's body.
+pub fn check_provider_body(body: &Value) -> Result<(), String> {
+    let spec = ProviderSpec::parse(&body.to_string())?;
+    if !valid_name(&spec.name) {
+        return Err(format!("`{}` is not a valid name (letters, digits, - and _)", spec.name));
+    }
+    Ok(())
+}
+
+fn check_fields(c: &ConnectionConfig) -> Result<(), String> {
+    if !valid_name(&c.name) {
+        return Err(format!("`{}` is not a valid name (letters, digits, - and _)", c.name));
+    }
+    if let Some(u) = c.base_url.as_deref().filter(|u| !u.trim().is_empty()) {
+        check_base_url(u)?;
+    }
+    if c.model.trim().is_empty() {
+        return Err("choose a model".into());
+    }
+    if c.max_tokens == 0 || c.max_tokens > 100_000 {
+        return Err("max_tokens must be between 1 and 100000".into());
+    }
+    if !(0.0..=2.0).contains(&c.temperature) {
+        return Err("temperature must be between 0 and 2".into());
+    }
+    if c.timeout_secs == 0 || c.timeout_secs > MAX_TIMEOUT_SECS {
+        return Err(format!("the timeout must be between 1 and {MAX_TIMEOUT_SECS} seconds"));
+    }
+    c.limits.validate()
 }
 
 /// What an import added or replaced.
@@ -77,6 +139,8 @@ struct SavedKey {
 pub struct Imported {
     pub providers: Vec<String>,
     pub connections: Vec<String>,
+    /// Names of the keys saved (never their values).
+    pub secrets: Vec<String>,
 }
 
 pub struct Registry {
@@ -120,8 +184,13 @@ impl Registry {
         self.fakes.lock().unwrap().insert(name.to_owned(), model);
     }
 
-    fn secret_id(name: &str) -> String {
-        format!("inference-{name}")
+    /// Where the records are kept, for the settings page.
+    pub fn storage(&self) -> String {
+        self.store.describe()
+    }
+
+    fn record(&self, name: &str) -> Option<Value> {
+        self.store.get(store::CONNECTION, name).ok()?
     }
 
     // ---- providers ----
@@ -160,10 +229,8 @@ impl Registry {
 
     /// Adds or replaces a provider mapping, after checking it.
     pub fn save_provider(&self, mapping: &Value) -> Result<ProviderSpec, String> {
+        check_provider_body(mapping)?;
         let spec = ProviderSpec::parse(&mapping.to_string())?;
-        if !valid_name(&spec.name) {
-            return Err(format!("`{}` is not a valid name (letters, digits, - and _)", spec.name));
-        }
         self.store.put(store::PROVIDER, &spec.name, mapping)?;
         Ok(spec)
     }
@@ -208,18 +275,36 @@ impl Registry {
         all.into_iter().find(|c| c.name == name)
     }
 
-    /// Adds provider mappings and connections from JSON: one mapping, one
-    /// connection, a list of them, or `{"providers": [...], "connections":
-    /// [...]}`. A record with `provider` and `model` is a connection; anything
-    /// else is a mapping. Everything is checked before anything is saved.
-    /// Keys are never imported: add them in Settings, or use the mapping's
-    /// environment variable.
+    /// Adds provider mappings and connections from JSON, all or nothing. Takes
+    /// the database's configuration file (`{"format": "eztrading-config",
+    /// "configs": [{"kind", "name", "body"}], "secrets": {...}}`, kinds
+    /// `inference_provider` and `inference_connection`), one record, a list,
+    /// or `{"providers": [...], "connections": [...]}` with bare bodies. A bare
+    /// body with `provider` and `model` is a connection; anything else is a
+    /// mapping.
+    ///
+    /// A connection refers to its key as `{"$secret": "inference/<name>/api_key"}`.
+    /// A file may give that key's value as text under `secrets`; reading
+    /// values from the environment or a file is left to the database tool
+    /// (`ezt-db import`), so this server never reads them on a request's word.
     pub fn import(&self, doc: &Value) -> Result<Imported, String> {
-        let mut mappings = vec![];
-        let mut conns = vec![];
-        let mut sort = |v: &Value| -> Result<(), String> {
+        let mut mappings: Vec<Value> = vec![];
+        let mut conns: Vec<Value> = vec![];
+        let mut secrets: Vec<(String, String)> = vec![];
+        let mut add_record = |v: &Value| -> Result<(), String> {
             let o = v.as_object().ok_or("each record must be a JSON object")?;
-            if o.contains_key("provider") && o.contains_key("model") {
+            if let Some(kind) = o.get("kind") {
+                let name = o.get("name").and_then(Value::as_str).ok_or("a record needs a `name`")?;
+                let body = o.get("body").ok_or_else(|| format!("record `{name}` has no `body`"))?;
+                if body.get("name").and_then(Value::as_str) != Some(name) {
+                    return Err(format!("record `{name}`: its body's `name` must be `{name}`"));
+                }
+                match kind.as_str() {
+                    Some(store::PROVIDER) => mappings.push(body.clone()),
+                    Some(store::CONNECTION) => conns.push(body.clone()),
+                    _ => return Err(format!("record `{name}`: kind {kind} is not an AI record (expected `{}` or `{}`)", store::PROVIDER, store::CONNECTION)),
+                }
+            } else if o.contains_key("provider") && o.contains_key("model") {
                 conns.push(v.clone());
             } else {
                 mappings.push(v.clone());
@@ -227,7 +312,33 @@ impl Registry {
             Ok(())
         };
         match doc {
-            Value::Array(items) => items.iter().try_for_each(&mut sort)?,
+            Value::Array(items) => items.iter().try_for_each(&mut add_record)?,
+            Value::Object(o) if o.contains_key("format") || o.contains_key("configs") => {
+                if let Some(f) = o.get("format").filter(|f| f.as_str() != Some(CONFIG_FILE_FORMAT)) {
+                    return Err(format!("unknown file format {f}; expected \"{CONFIG_FILE_FORMAT}\""));
+                }
+                if o.get("version").and_then(Value::as_i64).is_some_and(|v| v > 1) {
+                    return Err("this file is a newer version than this Studio reads (1)".into());
+                }
+                match o.get("configs") {
+                    Some(Value::Array(a)) => a.iter().try_for_each(&mut add_record)?,
+                    None => {}
+                    Some(_) => return Err("`configs` must be a list".into()),
+                }
+                match o.get("secrets") {
+                    None | Some(Value::Array(_)) => {} // an export's list of names
+                    Some(Value::Object(m)) => {
+                        for (name, v) in m {
+                            match v {
+                                Value::String(t) if !t.trim().is_empty() && t.len() <= 4096 && !t.chars().any(char::is_control) => secrets.push((name.clone(), t.trim().to_owned())),
+                                Value::String(_) => return Err(format!("secret `{name}` is not a valid key")),
+                                _ => return Err(format!("secret `{name}`: give the key as text here, or import the file with `ezt-db import` to read keys from the environment or a file")),
+                            }
+                        }
+                    }
+                    Some(_) => return Err("`secrets` must be an object".into()),
+                }
+            }
             Value::Object(o) if o.contains_key("providers") || o.contains_key("connections") => {
                 for (k, v) in o {
                     match (k.as_str(), v) {
@@ -238,7 +349,7 @@ impl Registry {
                     }
                 }
             }
-            Value::Object(_) => sort(doc)?,
+            Value::Object(_) => add_record(doc)?,
             _ => return Err("expected a JSON object or a list".into()),
         }
         if mappings.len() + conns.len() > MAX_IMPORT_RECORDS {
@@ -246,39 +357,67 @@ impl Registry {
         }
         let mut specs = BTreeMap::new();
         for (i, m) in mappings.iter().enumerate() {
-            let spec = ProviderSpec::parse(&m.to_string()).map_err(|e| format!("provider #{}: {e}", i + 1))?;
-            if !valid_name(&spec.name) {
-                return Err(format!("provider `{}`: not a valid name (letters, digits, - and _)", spec.name));
-            }
+            check_provider_body(m).map_err(|e| format!("provider #{}: {e}", i + 1))?;
+            let spec = ProviderSpec::parse(&m.to_string())?;
             specs.insert(spec.name.clone(), (spec, m));
         }
         let mut parsed = vec![];
         for (i, v) in conns.iter().enumerate() {
             let label = v.get("name").and_then(Value::as_str).map_or_else(|| format!("#{}", i + 1), |n| format!("`{n}`"));
-            if v.get("api_key").is_some() {
-                return Err(format!("connection {label}: keys are not imported; add the key in Settings, or set the mapping's environment variable"));
-            }
+            check_connection_body(v).map_err(|e| format!("connection {label}: {e}"))?;
             let c: ConnectionConfig = serde_json::from_value(v.clone()).map_err(|e| format!("connection {label}: {e}"))?;
-            let spec = match specs.get(&c.provider) {
-                Some((s, _)) => s.clone(),
-                None => self.provider(&c.provider).ok_or_else(|| format!("connection {label}: there is no provider mapping named `{}`", c.provider))?,
-            };
-            self.check(&c, &spec).map_err(|e| format!("connection {label}: {e}"))?;
-            parsed.push(c);
+            if !specs.contains_key(&c.provider) && self.provider(&c.provider).is_none() {
+                return Err(format!("connection {label}: there is no provider mapping named `{}`", c.provider));
+            }
+            parsed.push((c, v));
         }
-        if parsed.iter().filter(|c| c.default).count() > 1 {
+        if parsed.iter().filter(|(c, _)| c.default).count() > 1 {
             return Err("only one connection can be the default".into());
+        }
+        for (name, _) in &secrets {
+            if !parsed.iter().any(|(c, v)| key_secret_name(&c.name) == *name && v.get(KEY_FIELD).is_some()) {
+                return Err(format!("secret `{name}` is not the key of a connection in this file"));
+            }
         }
         let mut out = Imported::default();
         for (name, (_, raw)) in &specs {
             self.store.put(store::PROVIDER, name, raw)?;
             out.providers.push(name.clone());
         }
-        for c in &parsed {
-            self.save(c, None, false)?;
+        for (name, value) in &secrets {
+            self.secrets.put(name, value)?;
+        }
+        if parsed.iter().any(|(c, _)| c.default) {
+            for (name, mut other) in self.store.list(store::CONNECTION)?.into_iter().filter(|(_, v)| v["default"] == json!(true)) {
+                other["default"] = json!(false);
+                self.store.put(store::CONNECTION, &name, &other)?;
+            }
+        }
+        for (c, body) in &parsed {
+            self.store.put(store::CONNECTION, &c.name, body)?;
+            if body.get(KEY_FIELD).is_none() {
+                self.secrets.delete(&key_secret_name(&c.name));
+            }
             out.connections.push(c.name.clone());
         }
+        out.secrets = secrets.into_iter().map(|(n, _)| n).collect();
         Ok(out)
+    }
+
+    /// Every AI record as the database's configuration file. Keys appear only
+    /// by name: the file can be shared or checked in.
+    pub fn export(&self) -> Result<Value, String> {
+        let mut configs = vec![];
+        let mut names = vec![];
+        for kind in [store::PROVIDER, store::CONNECTION] {
+            for (name, body) in self.store.list(kind)? {
+                if let Some(n) = body.get(KEY_FIELD).and_then(secret_ref) {
+                    names.push(json!({ "name": n, "stored": self.secrets.get(n).is_some() }));
+                }
+                configs.push(json!({ "kind": kind, "name": name, "body": body }));
+            }
+        }
+        Ok(json!({ "format": CONFIG_FILE_FORMAT, "version": 1, "configs": configs, "secrets": names }))
     }
 
     fn effective_base(&self, c: &ConnectionConfig, spec: &ProviderSpec) -> String {
@@ -292,25 +431,7 @@ impl Registry {
     }
 
     fn check(&self, c: &ConnectionConfig, _spec: &ProviderSpec) -> Result<(), String> {
-        if !valid_name(&c.name) {
-            return Err(format!("`{}` is not a valid name (letters, digits, - and _)", c.name));
-        }
-        if let Some(u) = c.base_url.as_deref().filter(|u| !u.trim().is_empty()) {
-            check_base_url(u)?;
-        }
-        if c.model.trim().is_empty() {
-            return Err("choose a model".into());
-        }
-        if c.max_tokens == 0 || c.max_tokens > 100_000 {
-            return Err("max_tokens must be between 1 and 100000".into());
-        }
-        if !(0.0..=2.0).contains(&c.temperature) {
-            return Err("temperature must be between 0 and 2".into());
-        }
-        if c.timeout_secs == 0 || c.timeout_secs > MAX_TIMEOUT_SECS {
-            return Err(format!("the timeout must be between 1 and {MAX_TIMEOUT_SECS} seconds"));
-        }
-        c.limits.validate()
+        check_fields(c)
     }
 
     /// Saves a connection. `api_key` replaces the saved key; `clear_key`
@@ -319,21 +440,37 @@ impl Registry {
     pub fn save(&self, c: &ConnectionConfig, api_key: Option<&str>, clear_key: bool) -> Result<(), String> {
         let spec = self.validate(c)?;
         let host = host_of(&self.effective_base(c, &spec)).ok_or("the base URL has no host")?;
+        let old = self.record(&c.name);
+        let secret = key_secret_name(&c.name);
+        let new_key = api_key.map(str::trim).filter(|k| !k.is_empty());
+        // Which host the stored key (if any) is bound to, after this save.
+        let key_host = match (new_key, &old) {
+            (Some(_), _) => Some(host.clone()),
+            (None, _) if clear_key => None,
+            (None, Some(o)) if o.get(KEY_FIELD).is_some() => {
+                let bound = o.get(KEY_HOST_FIELD).and_then(Value::as_str).map(str::to_owned).or_else(|| host_of(&spec.base_url));
+                bound.filter(|b| *b == host)
+            }
+            _ => None,
+        };
+        if let Some(k) = new_key {
+            self.secrets.put(&secret, k)?;
+        }
+        let mut body = serde_json::to_value(c).map_err(|e| e.to_string())?;
+        if let Some(h) = &key_host {
+            body[KEY_FIELD] = json!({ "$secret": secret });
+            body[KEY_HOST_FIELD] = json!(h);
+        }
         if c.default {
-            for mut other in self.connections().into_iter().filter(|o| o.default && o.name != c.name) {
-                other.default = false;
-                self.store.put(store::CONNECTION, &other.name, &serde_json::to_value(&other).map_err(|e| e.to_string())?)?;
+            for (name, mut other) in self.store.list(store::CONNECTION)?.into_iter().filter(|(n, v)| *n != c.name && v["default"] == json!(true)) {
+                other["default"] = json!(false);
+                self.store.put(store::CONNECTION, &name, &other)?;
             }
         }
-        self.store.put(store::CONNECTION, &c.name, &serde_json::to_value(c).map_err(|e| e.to_string())?)?;
-        match api_key.map(str::trim).filter(|k| !k.is_empty()) {
-            Some(k) => self.write_secret(&c.name, &SavedKey { key: k.to_owned(), host })?,
-            None if clear_key => self.secrets.delete(&Self::secret_id(&c.name)),
-            None => {
-                if self.read_secret(&c.name).map_or(false, |s| s.host != host) {
-                    self.secrets.delete(&Self::secret_id(&c.name));
-                }
-            }
+        self.store.put(store::CONNECTION, &c.name, &body)?;
+        if key_host.is_none() {
+            // Cleared, or the connection now talks to another host: the key is not kept.
+            self.secrets.delete(&secret);
         }
         Ok(())
     }
@@ -345,29 +482,29 @@ impl Registry {
         if !self.store.delete(store::CONNECTION, name)? {
             return Err(format!("there is no AI connection named `{name}`"));
         }
-        self.secrets.delete(&Self::secret_id(name));
+        self.secrets.delete(&key_secret_name(name));
         self.usage.lock().unwrap().remove(name);
         Ok(())
     }
 
-    fn write_secret(&self, name: &str, s: &SavedKey) -> Result<(), String> {
-        self.secrets.put(&Self::secret_id(name), &serde_json::to_string(s).map_err(|e| e.to_string())?)
-    }
-
-    fn read_secret(&self, name: &str) -> Option<SavedKey> {
-        serde_json::from_str(&self.secrets.get(&Self::secret_id(name))?).ok()
-    }
-
     /// The key to send, and where it came from (`saved`, `environment`).
+    /// A stored key goes only to the host its record names (`key_host`), or,
+    /// if it names none, to the mapping's own host.
     fn key_for(&self, c: &ConnectionConfig, spec: &ProviderSpec) -> Option<(String, &'static str)> {
         let host = host_of(&self.effective_base(c, spec))?;
-        if let Some(s) = self.read_secret(&c.name) {
-            if s.host == host {
-                return Some((s.key, "saved"));
+        let own = host_of(&spec.base_url)?;
+        if let Some(rec) = self.record(&c.name) {
+            if let Some(name) = rec.get(KEY_FIELD).and_then(secret_ref) {
+                let bound = rec.get(KEY_HOST_FIELD).and_then(Value::as_str).map(str::to_owned).unwrap_or_else(|| own.clone());
+                if bound == host && name == key_secret_name(&c.name) {
+                    if let Some(k) = self.secrets.get(name).filter(|k| !k.trim().is_empty()) {
+                        return Some((k, "saved"));
+                    }
+                }
             }
         }
         let env = spec.key.env.as_deref()?;
-        if host_of(&spec.base_url)? != host {
+        if own != host {
             return None;
         }
         (self.env)(env).filter(|k| !k.trim().is_empty()).map(|k| (k, "environment"))
@@ -538,8 +675,8 @@ mod tests {
     /// A registry in `dir` with the example mappings imported.
     fn with_examples(dir: &Path, env: EnvFn) -> Registry {
         let reg = Registry::in_workspace(dir, env);
-        for (_, text) in crate::EXAMPLE_MAPPINGS {
-            reg.save_provider(&serde_json::from_str(text).unwrap()).unwrap();
+        for (_, text) in crate::EXAMPLE_FILES {
+            reg.import(&serde_json::from_str(text).unwrap()).unwrap();
         }
         reg
     }
@@ -559,7 +696,7 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(dir.path().join(".secrets/inference-gpt.json")).unwrap().permissions().mode();
+            let mode = std::fs::metadata(dir.path().join(".secrets/inference--gpt--api_key.json")).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
         assert_eq!(reg.complete("gpt", &Prompt { system: String::new(), prompt: "hi".into() }).unwrap().text, "ok");
@@ -569,7 +706,8 @@ mod tests {
         c.base_url = Some("http://127.0.0.1:1".into());
         reg.save(&c, None, false).unwrap();
         assert_eq!(reg.view(&c)["key_source"], "none");
-        assert!(!dir.path().join(".secrets/inference-gpt.json").exists());
+        assert!(!dir.path().join(".secrets/inference--gpt--api_key.json").exists());
+        assert!(reg.record("gpt").unwrap().get(KEY_FIELD).is_none());
     }
 
     #[test]
@@ -616,7 +754,7 @@ mod tests {
 
         let mapping = json!({"name":"my-llm","base_url":"http://10.0.0.5:9000","path":"/gen","body":{"q":"{{prompt}}"},"response":{"text":"out"}});
         let doc = json!({
-            "providers": [mapping, serde_json::from_str::<Value>(crate::EXAMPLE_MAPPINGS[0].1).unwrap()],
+            "providers": [mapping, crate::example_mapping("anthropic")],
             "connections": [{"name": "local", "provider": "my-llm", "model": "m1", "default": true}]
         });
         let got = reg.import(&doc).unwrap();
@@ -636,8 +774,33 @@ mod tests {
         assert!(reg.import(&bad).unwrap_err().contains("no provider mapping named `nope`"));
         assert!(reg.provider("ok-one").is_none());
         let keyed = json!({"name": "k", "provider": "my-llm", "model": "m", "api_key": "sk-1"});
-        assert!(reg.import(&keyed).unwrap_err().contains("keys are not imported"));
+        assert!(reg.import(&keyed).unwrap_err().contains("keys are never stored in a record"));
         assert!(reg.import(&json!({"providers": "x"})).is_err());
+
+        // The database's file format, with a key given as text.
+        let file = json!({
+            "format": "eztrading-config", "version": 1,
+            "configs": [{"kind": "inference_connection", "name": "third",
+                         "body": {"name": "third", "provider": "anthropic", "model": "m3", "api_key": {"$secret": "inference/third/api_key"}}}],
+            "secrets": {"inference/third/api_key": "sk-imported"}
+        });
+        let got = reg.import(&file).unwrap();
+        assert_eq!((got.connections.clone(), got.secrets.clone()), (vec!["third".to_owned()], vec!["inference/third/api_key".to_owned()]));
+        assert_eq!(reg.view(&reg.get("third").unwrap())["key_source"], "saved");
+        let out = reg.export().unwrap();
+        assert!(!out.to_string().contains("sk-imported"), "{out}");
+        assert_eq!(out["secrets"], json!([{"name": "inference/third/api_key", "stored": true}]));
+        // ...and exported again, it imports as is.
+        reg.import(&out).unwrap();
+        assert_eq!(reg.view(&reg.get("third").unwrap())["key_source"], "saved");
+        // Keys from the environment or a file are left to the database tool; stray secrets are refused.
+        let env = json!({"format": "eztrading-config", "configs": file["configs"].clone(), "secrets": {"inference/third/api_key": {"env": "HOME"}}});
+        assert!(reg.import(&env).unwrap_err().contains("ezt-db import"));
+        let stray = json!({"format": "eztrading-config", "configs": [], "secrets": {"data/x/api_key": "k"}});
+        assert!(reg.import(&stray).unwrap_err().contains("not the key of a connection"));
+        let other_kind = json!({"kind": "broker", "name": "x", "body": {"name": "x"}});
+        assert!(reg.import(&other_kind).unwrap_err().contains("not an AI record"));
+        reg.delete("third").unwrap();
 
         // A mapping in use cannot be removed.
         assert!(reg.delete_provider("my-llm").unwrap_err().contains("local"));
@@ -645,6 +808,29 @@ mod tests {
         reg.delete("second").unwrap();
         reg.delete_provider("my-llm").unwrap();
         assert!(reg.provider("my-llm").is_none());
+    }
+
+    #[test]
+    fn an_imported_key_without_a_host_only_goes_to_the_mappings_own_host() {
+        let reg = Registry::in_memory(Arc::new(|_| None));
+        let (url, _rx) = stand_in(200, "{}", Duration::ZERO);
+        let mapping = crate::example_mapping("anthropic");
+        let conn = |base: Option<&str>| {
+            let mut b = json!({"name": "c", "provider": "anthropic", "model": "m", "api_key": {"$secret": "inference/c/api_key"}});
+            if let Some(u) = base {
+                b["base_url"] = json!(u);
+            }
+            b
+        };
+        let file = |c: Value| json!({"format": "eztrading-config", "configs": [{"kind": "inference_provider", "name": "anthropic", "body": mapping}, {"kind": "inference_connection", "name": "c", "body": c}], "secrets": {"inference/c/api_key": "k"}});
+        reg.import(&file(conn(None))).unwrap();
+        assert_eq!(reg.view(&reg.get("c").unwrap())["key_source"], "saved");
+        reg.import(&file(conn(Some(&url)))).unwrap();
+        assert_eq!(reg.view(&reg.get("c").unwrap())["key_source"], "none");
+        let mut bound = conn(Some(&url));
+        bound["key_host"] = json!(host_of(&url).unwrap());
+        reg.import(&file(bound)).unwrap();
+        assert_eq!(reg.view(&reg.get("c").unwrap())["key_source"], "saved");
     }
 
     #[test]

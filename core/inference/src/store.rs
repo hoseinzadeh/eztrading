@@ -35,9 +35,14 @@ pub trait ConfigStore: Send + Sync {
     fn put(&self, kind: &str, name: &str, value: &Value) -> Result<(), String>;
     /// Removes a record; `false` if there was none.
     fn delete(&self, kind: &str, name: &str) -> Result<bool, String>;
+    /// Where the records are kept, in words for the settings page.
+    fn describe(&self) -> String {
+        "memory (not kept after a restart)".into()
+    }
 }
 
-/// API keys, by an id the registry chooses. Never listed, never sent to a browser.
+/// API keys, by name (such as `inference/<connection>/api_key`). Never
+/// listed, never sent to a browser.
 pub trait SecretStore: Send + Sync {
     fn get(&self, id: &str) -> Option<String>;
     fn put(&self, id: &str, secret: &str) -> Result<(), String>;
@@ -163,6 +168,9 @@ impl ConfigStore for DocumentStore {
         std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
         std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
     }
+    fn describe(&self) -> String {
+        format!("files in {} (no database is set up)", self.root.display())
+    }
     fn delete(&self, kind: &str, name: &str) -> Result<bool, String> {
         check(kind, name)?;
         let _g = self.lock.lock().unwrap();
@@ -184,8 +192,10 @@ impl FileSecrets {
     pub fn new(dir: &Path) -> Self {
         FileSecrets { dir: dir.to_owned() }
     }
+    /// `inference/brain/api_key` is kept as `inference--brain--api_key.json`.
     fn path(&self, id: &str) -> Option<PathBuf> {
-        safe(id).then(|| self.dir.join(format!("{id}.json")))
+        let parts: Vec<&str> = id.split('/').collect();
+        (parts.len() <= 4 && parts.iter().all(|p| safe(p) && !p.contains("--"))).then(|| self.dir.join(format!("{}.json", parts.join("--"))))
     }
 }
 
@@ -252,6 +262,9 @@ mod tests {
         let s = FileSecrets::new(&dir.path().join("s"));
         s.put("a", "k1").unwrap();
         assert_eq!(s.get("a").as_deref(), Some("k1"));
+        s.put("inference/b/api_key", "k2").unwrap();
+        assert!(dir.path().join("s/inference--b--api_key.json").exists());
+        assert_eq!(s.get("inference/b/api_key").as_deref(), Some("k2"));
         assert_eq!(std::fs::read_to_string(dir.path().join("s/.gitignore")).unwrap(), "*\n");
         #[cfg(unix)]
         {

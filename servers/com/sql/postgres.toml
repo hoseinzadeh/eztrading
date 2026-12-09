@@ -1,0 +1,158 @@
+# EZTrading's SQL for PostgreSQL (and databases that speak its protocol, such as CockroachDB,
+# YugabyteDB, Neon, Supabase or TimescaleDB; give them their own file if their SQL differs).
+#
+# See mysql.toml for how statement files work. The driver turns `:name` into `$1`, `$2`, ...
+
+ping = "SELECT 1"
+begin = "BEGIN"
+commit = "COMMIT"
+rollback = "ROLLBACK"
+
+# Run by `init_schema = true`.
+schema = [
+"""CREATE TABLE IF NOT EXISTS {users} (
+  id          SERIAL PRIMARY KEY,
+  name        VARCHAR(100) NOT NULL,
+  lastname    VARCHAR(100) NOT NULL DEFAULT '',
+  email       VARCHAR(255) NOT NULL UNIQUE,
+  phonenumber VARCHAR(40)  NOT NULL DEFAULT '',
+  joined      TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP
+)""",
+"""CREATE TABLE IF NOT EXISTS {permissions} (
+  user_id  INTEGER  NOT NULL PRIMARY KEY REFERENCES {users}(id) ON DELETE CASCADE,
+  follow   SMALLINT NOT NULL DEFAULT 1,
+  simulate SMALLINT NOT NULL DEFAULT 1,
+  develop  SMALLINT NOT NULL DEFAULT 1,
+  earn     SMALLINT NOT NULL DEFAULT 0
+)""",
+"""CREATE TABLE IF NOT EXISTS {plugins} (
+  id        SERIAL PRIMARY KEY,
+  user_id   INTEGER      NOT NULL REFERENCES {users}(id) ON DELETE CASCADE,
+  name      VARCHAR(100) NOT NULL,
+  source    TEXT         NOT NULL,
+  machines  TEXT         NULL,
+  lib       BYTEA        NULL,
+  version   VARCHAR(40)  NOT NULL DEFAULT '0.1.0',
+  price     REAL         NULL,
+  date      DATE         NOT NULL DEFAULT CURRENT_DATE,
+  published BOOLEAN      NOT NULL DEFAULT FALSE,
+  UNIQUE (user_id, name)
+)""",
+"""CREATE TABLE IF NOT EXISTS {subscriptions} (
+  user_id   INTEGER NOT NULL REFERENCES {users}(id) ON DELETE CASCADE,
+  plugin_id INTEGER NOT NULL REFERENCES {plugins}(id) ON DELETE CASCADE,
+  renew     BOOLEAN NOT NULL DEFAULT FALSE,
+  expire    DATE    NOT NULL,
+  PRIMARY KEY (user_id, plugin_id)
+)""",
+"""CREATE TABLE IF NOT EXISTS {bots} (
+  id        SERIAL PRIMARY KEY,
+  user_id   INTEGER NOT NULL REFERENCES {users}(id) ON DELETE CASCADE,
+  plugin_id INTEGER NOT NULL REFERENCES {plugins}(id) ON DELETE CASCADE,
+  machine   TEXT    NOT NULL,
+  server_id INTEGER NULL
+)""",
+]
+
+[users]
+list = """SELECT u.id, u.name, u.lastname, u.email, u.phonenumber, to_char(u.joined, 'YYYY-MM-DD HH24:MI:SS') AS joined,
+                 p.follow, p.simulate, p.develop, p.earn
+          FROM {users} u INNER JOIN {permissions} p ON u.id = p.user_id"""
+insert = """INSERT INTO {users} (name, lastname, email, phonenumber)
+            VALUES (:name, COALESCE(:lastname, ''), :email, :phonenumber) RETURNING id"""
+insert_permissions = """INSERT INTO {permissions} (user_id, follow, simulate, develop, earn)
+                        VALUES (:user_id, :follow, :simulate, :develop, :earn)"""
+
+[plugins]
+insert = """INSERT INTO {plugins} (user_id, name, source, machines, lib, version, price, published)
+            VALUES (:user_id, :name, :source, :machines, :lib, :version, :price, :published) RETURNING id"""
+by_id = """SELECT id, user_id, name, source, machines, lib, version, price, date, published
+           FROM {plugins} WHERE id = :id"""
+by_name = """SELECT id, user_id, name, source, machines, lib, version, price, date, published
+             FROM {plugins} WHERE user_id = :user_id AND name = :name"""
+all = """SELECT id, user_id, name, source, machines, lib, version, price, date, published FROM {plugins}"""
+save = """UPDATE {plugins} SET user_id = :user_id, name = :name, source = :source, machines = :machines,
+              lib = :lib, version = :version, price = :price, date = COALESCE(:date, date), published = :published
+          WHERE id = :id"""
+name = "SELECT name FROM {plugins} WHERE id = :id"
+lib = "SELECT name, lib FROM {plugins} WHERE id = :id"
+listings = """SELECT p.id, p.user_id AS owner_id, u.name AS owner_name, u.lastname AS owner_lastname,
+                     u.email AS owner_email, p.name, p.machines, p.version, p.price, p.date, p.published
+              FROM {plugins} p INNER JOIN {users} u ON u.id = p.user_id"""
+
+[subscriptions]
+insert = """INSERT INTO {subscriptions} (user_id, plugin_id, renew, expire)
+            VALUES (:user_id, :plugin_id, :renew, :expire)"""
+delete = "DELETE FROM {subscriptions} WHERE user_id = :user_id AND plugin_id = :plugin_id"
+by_plugin = "SELECT user_id, expire FROM {subscriptions} WHERE plugin_id = :plugin_id"
+
+[bots]
+insert = """INSERT INTO {bots} (user_id, plugin_id, machine, server_id)
+            VALUES (:user_id, :plugin_id, :machine, :server_id) RETURNING id"""
+delete = "DELETE FROM {bots} WHERE id = :id"
+by_id = "SELECT id, user_id, plugin_id, machine, server_id FROM {bots} WHERE id = :id"
+plugins_for_server = "SELECT DISTINCT plugin_id FROM {bots} WHERE server_id IS NOT DISTINCT FROM :server_id"
+for_plugin_server = """SELECT id, user_id, plugin_id, machine, server_id FROM {bots}
+                       WHERE plugin_id = :plugin_id AND server_id IS NOT DISTINCT FROM :server_id"""
+all = """SELECT b.id, b.user_id, b.plugin_id, p.name AS plugin_name, b.machine, b.server_id
+         FROM {bots} b INNER JOIN {plugins} p ON p.id = b.plugin_id ORDER BY b.id"""
+
+[schema_migrations]
+create = """CREATE TABLE IF NOT EXISTS {schema_migrations} (
+  id         INTEGER      NOT NULL PRIMARY KEY,
+  name       VARCHAR(255) NOT NULL,
+  applied_at TIMESTAMP    NOT NULL
+)"""
+applied = "SELECT id FROM {schema_migrations} ORDER BY id"
+record = "INSERT INTO {schema_migrations} (id, name, applied_at) VALUES (:id, :name, :applied_at)"
+
+[configs]
+get = """SELECT kind, name, version, body, created_at, updated_at FROM {configs}
+         WHERE kind = :kind AND name = :name"""
+list = "SELECT kind, name, version, body, created_at, updated_at FROM {configs} ORDER BY kind, name"
+by_kind = """SELECT kind, name, version, body, created_at, updated_at FROM {configs}
+             WHERE kind = :kind ORDER BY name"""
+insert = """INSERT INTO {configs} (kind, name, version, body, created_at, updated_at)
+            VALUES (:kind, :name, 1, :body, :now, :now)"""
+update = """UPDATE {configs} SET body = :body, version = version + 1, updated_at = :now
+            WHERE kind = :kind AND name = :name AND version = :version"""
+delete = "DELETE FROM {configs} WHERE kind = :kind AND name = :name"
+
+[secrets]
+get = """SELECT name, key_id, nonce, ciphertext, version, created_at, updated_at FROM {secrets}
+         WHERE name = :name"""
+list = "SELECT name, key_id, version, created_at, updated_at FROM {secrets} ORDER BY name"
+insert = """INSERT INTO {secrets} (name, key_id, nonce, ciphertext, version, created_at, updated_at)
+            VALUES (:name, :key_id, :nonce, :ciphertext, 1, :now, :now)"""
+update = """UPDATE {secrets} SET key_id = :key_id, nonce = :nonce, ciphertext = :ciphertext,
+                   version = version + 1, updated_at = :now
+            WHERE name = :name"""
+version = "SELECT version FROM {secrets} WHERE name = :name"
+delete = "DELETE FROM {secrets} WHERE name = :name"
+
+# Schema changes, applied in order by `migrate`; see mysql.toml.
+[[migrations]]
+id = 1
+name = "configuration records and secrets"
+up = [
+"""CREATE TABLE IF NOT EXISTS {configs} (
+  id         SERIAL PRIMARY KEY,
+  kind       VARCHAR(64)  NOT NULL,
+  name       VARCHAR(120) NOT NULL,
+  version    INTEGER      NOT NULL DEFAULT 1,
+  body       TEXT         NOT NULL,
+  created_at TIMESTAMP    NOT NULL,
+  updated_at TIMESTAMP    NOT NULL,
+  UNIQUE (kind, name)
+)""",
+"""CREATE TABLE IF NOT EXISTS {secrets} (
+  id         SERIAL PRIMARY KEY,
+  name       VARCHAR(190) NOT NULL UNIQUE,
+  key_id     VARCHAR(32)  NOT NULL,
+  nonce      BYTEA        NOT NULL,
+  ciphertext BYTEA        NOT NULL,
+  version    INTEGER      NOT NULL DEFAULT 1,
+  created_at TIMESTAMP    NOT NULL,
+  updated_at TIMESTAMP    NOT NULL
+)""",
+]

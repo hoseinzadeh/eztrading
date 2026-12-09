@@ -1,21 +1,52 @@
 {
-  "name": "gemini",
-  "description": "Google Gemini generateContent API",
-  "base_url": "https://generativelanguage.googleapis.com",
-  "path": "/v1beta/models/{{model}}:generateContent",
-  "key": { "env": "GEMINI_API_KEY", "required": true },
-  "headers": {
-    "x-goog-api-key": "{{key}}"
-  },
-  "body": {
-    "systemInstruction": { "parts": [{ "text": "{{system}}" }] },
-    "contents": [{ "role": "user", "parts": [{ "text": "{{prompt}}" }] }],
-    "generationConfig": { "maxOutputTokens": "{{max_tokens}}", "temperature": "{{temperature}}" }
-  },
-  "response": {
-    "text": "candidates.0.content.parts.0.text",
-    "input_tokens": "usageMetadata.promptTokenCount",
-    "output_tokens": "usageMetadata.candidatesTokenCount",
-    "error": "error.message"
-  }
+  "format": "eztrading-config",
+  "version": 1,
+  "configs": [
+    {
+      "kind": "inference_provider",
+      "name": "gemini",
+      "body": {
+        "name": "gemini",
+        "description": "Google Gemini generateContent API",
+        "base_url": "https://generativelanguage.googleapis.com",
+        "path": "/v1beta/models/{{model}}:generateContent",
+        "key": {
+          "env": "GEMINI_API_KEY",
+          "required": true
+        },
+        "headers": {
+          "x-goog-api-key": "{{key}}"
+        },
+        "body": {
+          "systemInstruction": {
+            "parts": [
+              {
+                "text": "{{system}}"
+              }
+            ]
+          },
+          "contents": [
+            {
+              "role": "user",
+              "parts": [
+                {
+                  "text": "{{prompt}}"
+                }
+              ]
+            }
+          ],
+          "generationConfig": {
+            "maxOutputTokens": "{{max_tokens}}",
+            "temperature": "{{temperature}}"
+          }
+        },
+        "response": {
+          "text": "candidates.0.content.parts.0.text",
+          "input_tokens": "usageMetadata.promptTokenCount",
+          "output_tokens": "usageMetadata.candidatesTokenCount",
+          "error": "error.message"
+        }
+      }
+    }
+  ]
 }

@@ -11,8 +11,8 @@ watch, manage and audit it from the **Live** tab.
 > its orders to a brokerage connection; see [brokers.md](brokers.md) for that and
 > for its safety limits. The strategy runs in Studio's
 > preview simulator (see [studio.md](studio.md#what-the-simulator-does-and-does-not-do)),
-> not in the C++ runtime or the `srvman`/`jobsrv` servers: those need a MySQL
-> schema that is not in the repository, so they cannot be driven from here yet.
+> not in the C++ runtime or the `srvman`/`jobsrv` servers: deployments are not
+> connected to them yet.
 
 ## Deploy
 

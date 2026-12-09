@@ -12,8 +12,8 @@ use terminal::Terminal;
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
 struct Args {
-    /// The IP address of the server (e.g., "10.1.1.5:2020")
-    #[arg(short, long)]
+    /// The IP address of the server (e.g., "10.1.1.5:2020"); or set EZT_SERVER
+    #[arg(short, long, env = "EZT_SERVER")]
     sever_ip: Option<String>,
     //    /// Database connection (format: "ip:port,dbname,user,pass")
     //    #[arg(short, long)]
@@ -23,9 +23,14 @@ struct Args {
 fn main() -> Result<()> {
     let args = Args::parse();
 
-    let home = home::home_dir().expect("Could not find the home directory");
-    let home = home.to_str().unwrap();
-    let dir = format!("{home}/.eztrading");
+    // EZT_HOME holds the command history (default ~/.eztrading).
+    let dir = match std::env::var("EZT_HOME").ok().filter(|d| !d.trim().is_empty()) {
+        Some(d) => d,
+        None => {
+            let home = home::home_dir().expect("Could not find the home directory");
+            format!("{}/.eztrading", home.to_str().unwrap())
+        }
+    };
     let hist_file = format!("{dir}/cli-history");
     std::fs::create_dir_all(&dir).unwrap();
 

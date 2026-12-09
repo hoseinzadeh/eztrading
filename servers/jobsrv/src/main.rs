@@ -11,17 +11,8 @@ struct Args {
     #[arg(short('s'), long)]
     datasrv: String,
 
-    /// The IP address of Database Server
-    #[arg(long, default_value_t = String::from("127.0.0.1:3306"))]
-    db: String,
-
-    /// The username of Database Server
-    #[arg(long, default_value_t = String::from("root"))]
-    db_user: String,
-
-    /// The password of Database Server
-    #[arg(long, default_value_t = String::from("12345678"))]
-    db_password: String,
+    #[command(flatten)]
+    db: com::db::DbArgs,
 
     /// Number of schedulers
     #[arg(short, long, default_value_t = 1)]
@@ -49,9 +40,7 @@ fn main() -> Result<(), Status> {
     let mut jobsrv = jobsrv::JobSrv::new(
         args.sch_lib,
         &args.datasrv,
-        args.db,
-        args.db_user,
-        args.db_password,
+        args.db.config()?,
         args.workspace,
         args.srvman.map(|a| (a, args.id.expect("id is required"))),
     )?;

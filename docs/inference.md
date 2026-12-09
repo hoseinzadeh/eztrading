@@ -12,39 +12,55 @@ settings page. Until you do, there are no providers and no connections.
 
 ## Where the records live
 
-Mappings and connections are kept as named JSON records (kinds
-`inference_provider` and `inference_connection`) behind a small store
-interface, so the database layer can hold them. Until the database layer's
-config store is wired in, Studio keeps each record as a document under
-`<workspace>/.config-store/<kind>/<name>.json`. Treat that folder as the
-database's: change records through the API or settings page, not by hand.
-Keys are not records: see [API keys](#api-keys).
+Mappings and connections are configuration records in the platform database
+(see [database.md](database.md#configuration-in-the-database)), of kinds
+`inference_provider` and `inference_connection`, named after the mapping or
+connection. They show up in `ezt-db list`, `export` and `import` like every
+other configuration, and Studio registers both kinds so a bad record is
+refused when it is saved. A connection's key is a database secret, encrypted
+with the master key, named `inference/<connection>/api_key`; the record only
+refers to it.
+
+Studio uses the database given with `--db-url`. With no database set up, it
+keeps the same records as files in `<workspace>/.config-store/` and keys in
+`<workspace>/.secrets/`, and says so when it starts and in
+`GET /api/inference/connections` (`storage`).
 
 ## Importing JSON
 
-`POST /api/inference/import` takes one mapping, one connection, a list of
-them, or a document with both:
+The files are the database's configuration files:
 
 ```json
 {
-  "providers": [ { "name": "anthropic", "base_url": "...", "...": "..." } ],
-  "connections": [ { "name": "brain", "provider": "anthropic", "model": "..." } ]
+  "format": "eztrading-config",
+  "version": 1,
+  "configs": [
+    { "kind": "inference_provider", "name": "ollama", "body": { "name": "ollama", "...": "..." } },
+    { "kind": "inference_connection", "name": "brain",
+      "body": { "name": "brain", "provider": "anthropic", "model": "...",
+                "api_key": { "$secret": "inference/brain/api_key" } } }
+  ],
+  "secrets": { "inference/brain/api_key": { "env": "ANTHROPIC_API_KEY" } }
 }
 ```
 
-A record with `provider` and `model` is a connection; anything else is a
-mapping. Every record is checked before anything is saved, so a bad file
-changes nothing. A record with the same name replaces the stored one. Keys are
-never imported: a connection with an `api_key` field is refused. For example:
+`examples/inference-providers/` has one such file per example mapping
+(Anthropic's API, any OpenAI-compatible server, Gemini, Ollama), and
+`examples/inference-connection.json` is an example connection. Nothing loads
+them by itself. Import them either way:
 
-```sh
-curl -X POST http://127.0.0.1:8787/api/inference/import \
-  -H 'content-type: application/json' \
-  -d @examples/inference-providers/ollama.json
-```
+- `ezt-db import examples/inference-connection.json` puts them in the
+  database, reading the key from the environment variable or file the file
+  names.
+- `POST /api/inference/import` (or the settings page) takes the same file,
+  a single record, a list, or `{"providers": [...], "connections": [...]}` with
+  bare bodies. Here a key can only be given as text: Studio does not read
+  environment variables or files because a request asked it to.
 
-`examples/inference-providers/` has example mappings for Anthropic's API, any
-OpenAI-compatible server, Gemini and Ollama. Nothing loads them by itself.
+Every record is checked before anything is saved, so a bad file changes
+nothing. A record with the same name replaces the stored one.
+`GET /api/inference/export` gives the records back in the same format, keys by
+name only.
 
 ## Connections
 
@@ -90,12 +106,14 @@ Usage counts are kept in memory: they start again from zero when Studio restarts
 A key is a secret. It is **write-only**: you can set or clear it, never read it
 back, and it never appears in a log, an error message or a response.
 
-* Entered in Studio, a key goes in the secret store, kept apart from the
-  config records. For now that is `<workspace>/.secrets/inference-<name>.json`,
-  readable only by the owner (`0600`), in a folder that git ignores. It is
-  saved **together with the host it was entered for**: if the connection's
-  address later changes, the key is dropped rather than sent to the new host,
-  and has to be entered again.
+* A key is a database secret (encrypted with the master key), or, with no
+  database, a file in `<workspace>/.secrets/` readable only by the owner
+  (`0600`), in a folder that git ignores. Without a master key, keys can't be
+  saved in the database; the rest still works.
+* A key entered in Studio is bound to **the host it was entered for** (the
+  record's `key_host`): if the connection's address later changes, the key is
+  dropped rather than sent to the new host, and has to be entered again. A key
+  imported without `key_host` is only sent to the mapping's own host.
 * Without a saved key, the mapping's environment variable is used (for example
   `ANTHROPIC_API_KEY`), but only while the connection talks to the mapping's
   own host. A key from the environment is never sent to a custom `base_url`.
@@ -104,8 +122,7 @@ back, and it never appears in a log, an error message or a response.
 ## Provider mappings
 
 There are none until you add them. Import one of the examples in
-`examples/inference-providers/`, or write your own; the format is described in
-[examples/inference-providers/README.md](../examples/inference-providers/README.md). In short, a
+`examples/inference-providers/`, or write your own. A
 mapping gives the address, the headers and the request body with placeholders
 (`{{model}}`, `{{system}}`, `{{prompt}}`, `{{max_tokens}}`, `{{temperature}}`,
 and `{{key}}`, which is allowed only in headers), and the dotted paths of the
@@ -121,6 +138,7 @@ answer, token counts and error message in the reply.
 | `PUT /api/inference/providers/{name}` | Add or replace a mapping (its JSON is the body). |
 | `DELETE /api/inference/providers/{name}` | Remove a mapping that no connection uses. |
 | `POST /api/inference/import` | Add mappings and connections from JSON, as above. |
+| `GET /api/inference/export` | The records as a configuration file, keys by name only. |
 | `GET /api/inference/connections` | Each connection with where its key comes from (`saved`, `environment`, `none`), whether it is ready, and today's usage. Never the key. |
 | `PUT /api/inference/connections/{name}` | Create or change a connection. `api_key` sets the key, `clear_key: true` removes it. |
 | `DELETE /api/inference/connections/{name}` | Remove the connection and its key. |
