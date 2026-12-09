@@ -3,17 +3,13 @@
 use actix_web::{web, App, HttpServer};
 use clap::Parser;
 use ezt_agent::compiler::Checker;
-use ezt_agent::llm::{Anthropic, Options};
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use studio::config;
-use studio::server::{self, AppState, SharedLlm};
+use studio::server::{self, AppState};
 use studio::settings::Settings;
-
-/// Model used when neither Settings, the command line nor EZT_AGENT_MODEL names one.
-const DEFAULT_MODEL: &str = "claude-opus-5-5";
 
 /// Command-line flags override what is saved in Settings (and the page shows them as locked).
 /// Everything here can also be set in the Settings page or through the environment variable
@@ -53,11 +49,16 @@ struct Args {
     #[arg(long)]
     stdlib: Option<PathBuf>,
 
-    /// Claude model used by the AI features
+    /// AI connection the assistant uses, overriding the one chosen in Settings.
+    /// Connections are set up in Settings under AI connections.
+    #[arg(long = "assistant-connection")]
+    assistant_connection: Option<String>,
+
+    /// Model the assistant asks for, overriding Settings (empty there = the connection's own model)
     #[arg(long)]
     model: Option<String>,
 
-    /// Reasoning effort for the AI features: low, medium, high, xhigh or max
+    /// Reasoning effort for the assistant, overriding Settings; sent only to providers whose mapping names an effort setting
     #[arg(long)]
     effort: Option<String>,
 
@@ -65,7 +66,7 @@ struct Args {
     #[arg(long)]
     srvman: Option<String>,
 
-    /// Turn the AI features off even if an API key is configured
+    /// Turn the AI features off even if an AI connection is set up
     #[arg(long)]
     no_ai: bool,
 
@@ -105,7 +106,7 @@ async fn main() -> std::io::Result<()> {
         None => Settings::open(&args.dir, env.clone()).map_err(other)?,
     };
     println!("Settings are kept in {}", settings.storage());
-    config::register(&settings, DEFAULT_MODEL);
+    config::register(&settings);
     studio::db_settings::register(&settings).map_err(other)?;
     let flag = |section: &str, key: &str, value: serde_json::Value| settings.set_override(section, key, value, "command line");
     if let Some(h) = &args.host {
@@ -122,6 +123,9 @@ async fn main() -> std::io::Result<()> {
     }
     if let Some(d) = &args.stdlib {
         flag(config::COMPILER, "stdlib", json!(d.display().to_string()));
+    }
+    if let Some(c) = &args.assistant_connection {
+        flag(config::ASSISTANT, "connection", json!(c));
     }
     if let Some(m) = &args.model {
         flag(config::ASSISTANT, "model", json!(m));
@@ -151,30 +155,9 @@ async fn main() -> std::io::Result<()> {
     let check_timeout = Duration::from_secs(settings.int(config::COMPILER, "check_timeout_secs").max(1) as u64);
     let checker = Arc::new(Checker::new(Checker::locate_compiler(compiler.as_deref()), stdlib.clone()).with_timeout(check_timeout));
 
-    let model = settings.opt_str(config::ASSISTANT, "model").unwrap_or_else(|| DEFAULT_MODEL.into());
-    let (llm, llm_note): (Option<SharedLlm>, String) = if !settings.bool(config::ASSISTANT, "enabled") {
-        (None, "AI features are turned off (Settings or --no-ai).".into())
-    } else {
-        match settings.opt_str(config::ASSISTANT, "api_key") {
-            None => (None, "No Anthropic API key is configured. Add one in Settings (AI assistant) or set ANTHROPIC_API_KEY, then restart Studio.".into()),
-            Some(key) => {
-                let opts = Options {
-                    base_url: settings.opt_str(config::ASSISTANT, "base_url").unwrap_or_else(|| Options::default().base_url),
-                    max_tokens: settings.int(config::ASSISTANT, "max_tokens").clamp(256, u32::MAX as i64) as u32,
-                    timeout: Duration::from_secs(settings.int(config::ASSISTANT, "timeout_secs").max(5) as u64),
-                };
-                let effort = settings.opt_str(config::ASSISTANT, "effort");
-                let m = model.clone();
-                // The client is built on a blocking thread: reqwest's blocking client must not be
-                // created (or dropped) inside the async runtime.
-                match web::block(move || Anthropic::new(&key, &m, effort, opts)).await {
-                    Ok(Ok(client)) => (Some(Arc::new(client)), String::new()),
-                    Ok(Err(e)) => (None, e),
-                    Err(e) => (None, format!("could not start the AI client: {e}")),
-                }
-            }
-        }
-    };
+    if let Err(e) = config::assistant_settings(&settings) {
+        eprintln!("note: {e}");
+    }
 
     // Mappings are records in the database (or files in the workspace without one); brokerage
     // connections are a section of Settings.
@@ -237,9 +220,6 @@ async fn main() -> std::io::Result<()> {
     let state = web::Data::new(AppState {
         dir: args.dir.clone(),
         checker,
-        llm,
-        llm_note,
-        model,
         stdlib: stdlib_text,
         allowed_hosts: settings.list(config::SERVER, "allowed_hosts"),
         live: live_manager.clone(),

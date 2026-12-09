@@ -128,6 +128,16 @@ mapping gives the address, the headers and the request body with placeholders
 and `{{key}}`, which is allowed only in headers), and the dotted paths of the
 answer, token counts and error message in the reply.
 
+## The strategy-writing assistant
+
+The assistant in Studio's AI tab and the `ezt-agent` command use the same
+connections. They need a mapping with a `chat` section (all the example ones have
+one), share the connection's key, address and rate and cost limits, and wait up
+to `rate_wait_secs` for a free slot when the per-minute limit is reached. The
+question-size limit (`max_prompt_chars`) does not apply to them, since their
+requests carry the language reference; their own size limits are in the
+assistant settings (the AI assistant section of Studio's Settings page). See [ezt-agent](agent.md#choosing-the-provider-and-model).
+
 ## Studio's API
 
 | Endpoint | |

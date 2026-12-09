@@ -125,7 +125,7 @@ impl Model for HttpModel {
 }
 
 /// reqwest errors include the URL; keep only the cause.
-fn without_url(e: &reqwest::Error) -> String {
+pub(crate) fn without_url(e: &reqwest::Error) -> String {
     let mut s = e.to_string();
     if let Some(u) = e.url() {
         s = s.replace(u.as_str(), "the provider");
@@ -133,7 +133,7 @@ fn without_url(e: &reqwest::Error) -> String {
     s
 }
 
-fn clip(s: &str, n: usize) -> String {
+pub(crate) fn clip(s: &str, n: usize) -> String {
     if s.chars().count() <= n {
         s.to_owned()
     } else {

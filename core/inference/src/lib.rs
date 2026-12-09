@@ -13,6 +13,7 @@
 //! limits, a tripped kill switch stops all calls, and answers are recorded so
 //! a restarted deployment replays them instead of asking again.
 
+pub mod chat;
 pub mod client;
 pub mod gate;
 pub mod registry;
@@ -20,6 +21,7 @@ pub mod runtime;
 pub mod spec;
 pub mod store;
 
+pub use chat::{ChatMessage, ChatModel, ChatOptions, ChatReply, ChatRequest, Stop, ToolCall, ToolOutput, ToolSpec};
 pub use client::HttpModel;
 pub use gate::{Limits, Usage};
 pub use registry::{ConnectionConfig, Imported, Registry};

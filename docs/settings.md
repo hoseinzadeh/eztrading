@@ -26,9 +26,9 @@ sections are waiting for a restart. Everything else applies at once.
 | Section | Fields (environment variable) |
 | --- | --- |
 | Server | listen address (`127.0.0.1`), port (`8787`), extra host names, largest request (2048 KiB). All need a restart. |
-| Limits | largest strategy or test file (256 KiB), tests per file (200), longest AI prompt (8000 characters), deployments kept (50), deployments running at once (10), bars per deployment, activity events kept in memory, feed failures in a row before pausing, largest deployed strategy. Applied at once. |
+| Limits | largest strategy or test file (256 KiB), tests per file (200), deployments kept (50), deployments running at once (10), bars per deployment, activity events kept in memory, feed failures in a row before pausing, largest deployed strategy. Applied at once. |
 | Service cluster | srvman address (`EZT_SRVMAN`), request timeout (20 s), build timeout (300 s), deploy tasks kept (50), subscription length (365 days). Has a **Test** button. |
-| AI assistant | on/off, API key (`ANTHROPIC_API_KEY`, secret), API address (`ANTHROPIC_BASE_URL`), model (`EZT_AGENT_MODEL`), reasoning effort (`EZT_AGENT_EFFORT`), longest answer (16000 tokens), request timeout (600 s). Restart. |
+| AI assistant | on/off, AI connection (empty = the default one), model (empty = the connection's), longest answer per turn (16000 tokens), temperature, reasoning effort, timeout (600 s), retries, wait for the connection's rate limit, turns per task, largest strategy, longest description (8000 characters), prompts folder. Applied to the next request. Keys belong to the [AI connections](inference.md), not to this section. |
 | Compiler | compiler path (`EZT_COMPILER`), standard library folder (`EZT_STDLIB`, `package/libs`), compile timeout (30 s). Restart. |
 
 The defaults are the values that used to be in the code, so an existing setup behaves the same.

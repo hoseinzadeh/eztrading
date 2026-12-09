@@ -11,3 +11,35 @@ into Strategy Studio (`POST /api/inference/import`, or the settings page).
 
 A mapping never contains a key. `{{key}}` is filled in from the connection's
 key (entered in Settings, or an environment variable; see the docs).
+
+## The `chat` section
+
+Strategies send one question and read one answer, which the fields above
+describe. The strategy-writing assistant holds a conversation with tool calls,
+whose shape differs too much between services to write as placeholders. A
+mapping that the assistant may use therefore names one of three conversation
+formats, and may adjust it:
+
+```json
+"chat": {
+  "format": "openai",
+  "path": "/v1/chat/completions",
+  "max_tokens": "max_completion_tokens",
+  "temperature": "temperature",
+  "effort": "reasoning_effort",
+  "body": { "store": false }
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `format` | `anthropic` (Messages API), `openai` (Chat Completions, which most other services and local servers also accept) or `gemini` (generateContent). Required. |
+| `path` | Where conversations are posted, if not the mapping's own `path`. Only `{{model}}` may appear in it. |
+| `max_tokens` | Dotted path for the answer-size limit, if the service names it differently (default `max_tokens`, or `generationConfig.maxOutputTokens` for `gemini`). |
+| `temperature` | Dotted path for the temperature, sent only when the assistant settings give one. |
+| `effort` | Dotted path for a reasoning-effort setting. Without it, an effort in the assistant settings is refused rather than silently ignored. |
+| `body` | Extra fields merged into every request, such as a caching or privacy flag. No placeholders, so no key can end up in a body. |
+
+The address, headers and key are the mapping's own, so a connection's
+`base_url`, saved key and limits apply to the assistant as well. All four
+example mappings have a `chat` section.

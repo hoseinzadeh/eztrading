@@ -37,7 +37,8 @@
           "input_tokens": "prompt_eval_count",
           "output_tokens": "eval_count",
           "error": "error"
-        }
+        },
+        "chat": { "format": "openai", "path": "/v1/chat/completions" }
       }
     }
   ]

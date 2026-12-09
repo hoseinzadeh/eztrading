@@ -1,12 +1,23 @@
 # ezt-agent — the AI strategy agent
 
 `ezt-agent` turns plain-language ideas into SML strategies and keeps the model
-honest by checking everything with the real compiler. It uses the Anthropic
-Messages API directly (there is no SDK dependency) and is a single binary.
+honest by checking everything with the real compiler. It works with any AI
+provider that has a mapping with a `chat` section (see
+[AI connections](inference.md)). Nothing is built in: mappings and
+connections are records you import or enter in Studio's Settings.
+`examples/inference-providers/` has mappings for Anthropic, OpenAI-compatible
+servers, Google Gemini and Ollama to start from. It is a single binary with no
+SDK dependency.
 
 ```sh
 cargo build -p agent -p compile        # builds target/debug/ezt-agent and target/debug/compile
-export ANTHROPIC_API_KEY=sk-ant-...
+
+# Either use an AI connection set up in Studio (kept in the workspace when Studio has no database) ...
+ezt-agent generate "Buy when the price drops below 10" --connection my-ai
+# ... or name a saved provider mapping and a model directly. The key comes from
+# the mapping's environment variable (OPENAI_API_KEY here) or from --api-key-file.
+export OPENAI_API_KEY=...
+ezt-agent generate "Buy when the price drops below 10" --provider openai-chat --model <model-id>
 
 ezt-agent generate "Buy when the price drops below 10, sell above 15" -o strategy.sm
 ezt-agent fix broken.sm                # writes broken.fixed.sm   (or --in-place / -o FILE)
@@ -47,7 +58,8 @@ Run it from the repository root, or point it at the library with `--stdlib`
 * **Lints** (in `core/agent/src/compiler.rs`): a machine exists; every `goto`
   and `launch` names a declared `state`.
 * **Policy** (enforced by the harness, not left to the model): no inline C++
-  (`{% ... %}`) unless `--allow-cpp`; source is at most 64 KiB.
+  (`{% ... %}`) unless `--allow-cpp`; source is at most `max_source_bytes`
+  (64 KiB unless you change it).
 
 The transpiler does **not** verify member access, call arguments or types, so a
 strategy can pass every check and still misbehave (for example call a method
@@ -55,23 +67,82 @@ the library does not have). The agent is told to say so in its summary, but
 **read the result and paper-trade it before risking money.** Nothing it
 produces is financial advice.
 
-## Options and environment
+## Choosing the provider and model
+
+The agent finds its model in this order:
+
+1. `--provider` (with `--model`): that saved mapping directly, for a quick run. The
+   key comes from `--api-key-file`, or from the mapping's environment variable,
+   which is only ever sent to the mapping's own server. `--base-url` points the
+   same API at another server (a proxy, a local model, a compatible service);
+   then the key must come from a file.
+2. Otherwise a saved AI connection: `--connection`, then the default
+   connection. Connections, their keys and their rate and cost limits are set
+   up in Studio's Settings or imported from JSON (see
+   [AI connections](inference.md)).
+
+The command line reads connections from the workspace's files
+(`<workspace>/.config-store/` and `<workspace>/.secrets/`), which is where
+Studio keeps them when it has no database. Reading them from the database too
+is a planned follow-up.
+
+The assistant's settings are described once, in `core/agent/src/settings.rs`
+(`schema()` and `Settings::from_json`). Studio registers that description as
+the **AI assistant** section of its Settings page and stores the values with its
+other settings, in the database when it has one. On the command line, each
+option below sets its value for one run; nothing names a provider or a model by
+default.
 
 | Option | Environment | Default | Meaning |
 | --- | --- | --- | --- |
-| `--model` | `EZT_AGENT_MODEL` | none: required except for `check` | The provider's model id. A smaller model is cheaper and usually enough for simple strategies. |
-| `--effort` | `EZT_AGENT_EFFORT` | model default | `low`, `medium`, `high`, `xhigh`, `max`. |
-| `--max-turns` | | `12` | Model calls before giving up. Bounds the cost of a run. |
+| `--workspace` | `EZT_WORKSPACE` | `strategies` | Whose AI connections and keys to use. |
+| `--connection` | `EZT_AGENT_CONNECTION` | saved, then the default connection | The AI connection to use. |
+| `--provider` | `EZT_AGENT_PROVIDER` | | Use a provider mapping directly instead of a connection. |
+| `--base-url` | `EZT_AGENT_BASE_URL` | the mapping's | With `--provider`: another server for the same API. |
+| `--api-key-file` | `EZT_AGENT_API_KEY_FILE` | | With `--provider`: a file holding the key. |
+| `--model` | `EZT_AGENT_MODEL` | the connection's | The provider's model id. Required with `--provider`. |
+| `--effort` | `EZT_AGENT_EFFORT` | model default | Reasoning effort (for example `low`, `medium`, `high`), for mappings that name an effort setting. |
+| `--temperature` | `EZT_AGENT_TEMPERATURE` | model default | Sampling temperature. |
+| `--max-tokens` | `EZT_AGENT_MAX_TOKENS` | `16000` | Longest answer per turn. |
+| `--timeout-secs` | `EZT_AGENT_TIMEOUT_SECS` | `600` | Timeout of one request. |
+| `--max-turns` | `EZT_AGENT_MAX_TURNS` | `12` | Model calls before giving up. Bounds the cost of a run. |
 | `--max-source-bytes` | `EZT_AGENT_MAX_SOURCE_BYTES` | `65536` | The largest strategy the agent may accept. |
+| `--prompts` | `EZT_AGENT_PROMPTS` | built in | A folder of prompt files that replace the built-in ones (below). |
 | `--allow-cpp` | | off | Permit inline C++ in the result. Review such output as code. |
-| `-v`, `--verbose` | | off | Print each tool call. |
+| `-v`, `--verbose` | | off | Print the model in use and each tool call. |
 | `--compiler` | `EZT_COMPILER` | sibling `compile`, then `PATH` | SML compiler binary. |
 | `--stdlib` | `EZT_STDLIB` | `package/libs` | Directory containing `std.sm`. |
-| | `ANTHROPIC_API_KEY` | required except for `check` | API key. |
-| | `ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | Point at a proxy or a test double. |
 
-Each run makes up to `--max-turns` paid API calls; the token totals are printed
-to stderr when it finishes.
+The settings also hold `retries` (after a rate-limit or server error,
+default 3), `rate_wait_secs` (how long to wait for the connection's per-minute
+limit, default 60), `max_request_chars` (longest description, default 8000)
+and `max_reply_bytes` (largest provider reply, default 4 MiB). Unknown keys are
+refused, so a typo does not go unnoticed.
+
+Each run makes up to `max_turns` calls, counted against the connection's
+calls-per-day and cost-per-day limits; the token totals are printed to stderr
+when it finishes.
+
+## Prompts
+
+Everything the model is told lives in `core/agent/prompts/`: `system.md`,
+`generate.md`, `fix.md`, `explain.md`, `cpp_allowed.md`, `cpp_forbidden.md` and
+the tool definitions in `tools.json`. Point `--prompts` (or the `prompts_dir`
+setting) at a folder with any of these files to replace them; files you leave
+out keep the built-in text. Placeholders are written `{{name}}`:
+`{{language_reference}}`, `{{stdlib}}` and `{{example}}` in the system prompt,
+`{{request}}`, `{{source}}`, `{{diagnostics}}` and `{{cpp_rule}}` (the text of
+`cpp_allowed.md` or `cpp_forbidden.md`) in the task prompts. `tools.json` must keep the two tool names, `check_strategy` and
+`submit_strategy`, since the harness implements them.
+
+## Adding a provider
+
+A provider is a JSON mapping, imported into the configuration store or entered
+in Studio's Settings. For the assistant it needs a `chat` section naming one of
+the conversation formats the agent speaks, `anthropic`, `openai` or `gemini`,
+which between them cover most services. Most OpenAI-compatible servers need
+only a new mapping with `"chat": {"format": "openai"}` and their own base URL.
+See [examples/inference-providers/README.md](../examples/inference-providers/README.md).
 
 ## Safety notes
 
@@ -81,7 +152,10 @@ to stderr when it finishes.
   injection risk: do not run `fix` on untrusted files with `--allow-cpp`.
 * The compiler is only run on the *translation* step (SML → C++ text). Nothing
   the model writes is built or executed by `ezt-agent`.
-* The API key is read from the environment and never written to disk or logs.
+* Keys come from the connection's saved secret (encrypted in the database, or
+  `<workspace>/.secrets/`, readable only by you), the mapping's environment
+  variable or `--api-key-file`. They are never written to logs, and an environment key is
+  only sent to the mapping's own server, never to a `--base-url`.
 
 ## Strategy Studio
 
@@ -96,8 +170,10 @@ cargo test -p agent
 
 The agent loop is tested with a scripted model and a fake validator
 (`core/agent/src/agent.rs`), the lints and compiler wrapper in
-`core/agent/src/compiler.rs`. To try the whole thing without an API key,
-point `ANTHROPIC_BASE_URL` at a local server that returns `tool_use` replies.
+`core/agent/src/compiler.rs`, and the whole path through a saved connection
+against local stand-ins for the Anthropic, OpenAI and Gemini formats in
+`core/agent/tests/any_provider.rs` (no keys, no network). The conversation
+formats themselves are tested in `core/inference/src/chat.rs`.
 
 Ideas that would make it better: an evaluation set of strategy requests with
 expected behaviors, a backtesting tool the agent can call to test its own

@@ -45,7 +45,8 @@
           "input_tokens": "usageMetadata.promptTokenCount",
           "output_tokens": "usageMetadata.candidatesTokenCount",
           "error": "error.message"
-        }
+        },
+        "chat": { "format": "gemini", "effort": "generationConfig.thinkingConfig.thinkingLevel" }
       }
     }
   ]

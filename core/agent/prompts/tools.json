@@ -1,0 +1,25 @@
+[
+  {
+    "name": "check_strategy",
+    "description": "Compile the given SML source with the real eztrading compiler and run structural lints. Returns OK or the list of errors with line/column. Call it after every change and fix every error before submitting.",
+    "input_schema": {
+      "type": "object",
+      "properties": { "source": { "type": "string", "description": "The complete contents of the .sm file." } },
+      "required": ["source"],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "submit_strategy",
+    "description": "Submit the final strategy. It is checked again and only accepted if it passes. After an accepted submission the task is finished.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "source": { "type": "string", "description": "The complete contents of the .sm file." },
+        "summary": { "type": "string", "description": "Plain-language description of what the strategy does, its parameters and its main risks." }
+      },
+      "required": ["source", "summary"],
+      "additionalProperties": false
+    }
+  }
+]

@@ -46,10 +46,12 @@ cargo test --workspace
 # Compile and lint a strategy (no API key needed)
 cargo run -p agent -- check examples/threshold.sm
 
-# Let the agent write one
-export ANTHROPIC_API_KEY=sk-ant-...
+# Let the agent write one, with any AI provider (here an OpenAI-compatible one;
+# see docs/agent.md for saved connections, Anthropic, Gemini, Ollama and others)
+export OPENAI_API_KEY=...
 cargo run -p agent -- generate "Buy AAPL after two consecutive down days, \
-  sell at +10% or if it falls 5% below my entry" -o my_strategy.sm
+  sell at +10% or if it falls 5% below my entry" \
+  --provider openai-chat --model <model-id> -o my_strategy.sm
 ```
 
 `ezt-agent` is documented in [docs/agent.md](docs/agent.md).

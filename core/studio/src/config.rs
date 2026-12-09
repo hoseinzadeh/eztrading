@@ -7,7 +7,7 @@
 use crate::cluster::{Cluster, ClusterOptions};
 use crate::live::{self, LiveLimits};
 use crate::settings::{Field, Resolved, Section, Settings, TestStep};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,8 +21,8 @@ pub const DEFAULT_HOST: &str = "127.0.0.1";
 pub const DEFAULT_PORT: u16 = 8787;
 pub const DEFAULT_STDLIB: &str = "package/libs";
 
-/// Registers Studio's sections. `default_model` is the AI model used when none is configured.
-pub fn register(s: &Settings, default_model: &str) {
+/// Registers Studio's sections.
+pub fn register(s: &Settings) {
     s.register(
         Section::single(SERVER, "Studio server", vec![
             Field::text("host", "Listen address").default(DEFAULT_HOST).restart()
@@ -40,7 +40,6 @@ pub fn register(s: &Settings, default_model: &str) {
         Section::single(LIMITS, "Limits", vec![
             Field::integer("max_file_kib", "Largest strategy or test file (KiB)").default(256).range(1.0, 10240.0),
             Field::integer("max_tests", "Tests per test file").default(crate::testing::MAX_TESTS as i64).range(1.0, 100_000.0),
-            Field::integer("max_prompt_chars", "Longest AI prompt (characters)").default(8000).range(100.0, 1_000_000.0),
             Field::integer("max_deployments", "Deployments kept").default(d.max_deployments as i64).range(1.0, 100_000.0),
             Field::integer("max_running", "Deployments running at once").default(d.max_running as i64).range(1.0, 10_000.0)
                 .help("Each running deployment uses one thread."),
@@ -68,21 +67,7 @@ pub fn register(s: &Settings, default_model: &str) {
         .description("Studio as a client of the server cluster. Changes apply at once.")
         .order(30),
     );
-    s.register(
-        Section::single(ASSISTANT, "AI assistant", vec![
-            Field::bool("enabled", "Use the AI features").default(true).restart(),
-            Field::secret("api_key", "Anthropic API key").env("ANTHROPIC_API_KEY").restart()
-                .help("Saved in the workspace's .studio/secrets.toml (owner-only), or type ${NAME} to read it from an environment variable."),
-            Field::url("base_url", "API address").default("https://api.anthropic.com").env("ANTHROPIC_BASE_URL").restart()
-                .help("Changing it clears a saved key, so a key is never sent to a new address by accident."),
-            Field::text("model", "Model").default(default_model).env("EZT_AGENT_MODEL").restart(),
-            Field::select("effort", "Reasoning effort", &["", "low", "medium", "high", "xhigh", "max"]).default("").env("EZT_AGENT_EFFORT").restart(),
-            Field::integer("max_tokens", "Longest answer (tokens)").default(16_000).range(256.0, 1_000_000.0).restart(),
-            Field::integer("timeout_secs", "Request timeout (seconds)").default(600).range(5.0, 3600.0).restart(),
-        ])
-        .description("The assistant that writes and fixes strategies in the editor. Changes apply after a restart.")
-        .order(40),
-    );
+    s.register_json(&assistant_section()).expect("the assistant's settings are described correctly");
     s.register(
         Section::single(COMPILER, "Compiler", vec![
             Field::path("compiler", "SML compiler").env("EZT_COMPILER").placeholder("next to ezt-studio, then PATH").restart(),
@@ -93,6 +78,28 @@ pub fn register(s: &Settings, default_model: &str) {
         .order(50),
     );
     s.register_tester(CLUSTER, "", Arc::new(test_cluster));
+}
+
+/// The assistant's section: the agent's own settings (see `ezt_agent::settings::schema`)
+/// plus a switch for the AI features. They are read again for every request.
+pub fn assistant_section() -> Value {
+    let mut v = ezt_agent::settings::schema();
+    v["section"] = json!(ASSISTANT);
+    v["order"] = json!(40);
+    if let Some(fields) = v["fields"].as_array_mut() {
+        fields.insert(0, json!({"key": "enabled", "label": "Use the AI features", "kind": "bool", "default": true}));
+    }
+    v
+}
+
+/// The assistant's settings as saved (with command-line overrides on top), or why
+/// the AI features are off.
+pub fn assistant_settings(s: &Settings) -> Result<ezt_agent::settings::Settings, String> {
+    let mut values = s.resolved(ASSISTANT).map_err(|e| e.to_string())?.values;
+    if values.remove("enabled").and_then(|v| v.as_bool()) == Some(false) {
+        return Err("AI features are turned off (Settings or --no-ai).".into());
+    }
+    ezt_agent::settings::Settings::from_json(&Value::Object(values))
 }
 
 pub fn live_limits(s: &Settings) -> LiveLimits {
@@ -172,7 +179,7 @@ mod tests {
 
     fn settings() -> Arc<Settings> {
         let s = Settings::in_memory(Arc::new(|_| None));
-        register(&s, "test-model");
+        register(&s);
         s
     }
 
@@ -181,7 +188,7 @@ mod tests {
         let s = settings();
         assert_eq!(live_limits(&s), LiveLimits::default());
         assert_eq!(cluster_options(&s), ClusterOptions::default());
-        assert_eq!(s.str(ASSISTANT, "model"), "test-model");
+        assert_eq!(assistant_settings(&s).unwrap(), ezt_agent::settings::Settings::default());
         assert_eq!(s.str(SERVER, "host"), DEFAULT_HOST);
         assert_eq!(max_file_bytes(&s), 256 * 1024);
     }
