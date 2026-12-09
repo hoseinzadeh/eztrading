@@ -1,4 +1,4 @@
-//! The shipped Tradier mapping (`brokers/mappings/tradier.json`), driven by the
+//! The example Tradier mapping (`examples/brokers/mappings/tradier.json`), driven by the
 //! generic adapter, against a local stand-in that speaks Tradier's
 //! request and reply shapes (form-encoded orders, indexed leg fields,
 //! `{"orders":{"order": ...}}` lists that may be an object or `"null"`).
@@ -73,7 +73,7 @@ impl Mock {
 }
 
 fn mapping(api: &str) -> Value {
-    serde_json::from_str(&std::fs::read_to_string(format!("{}/../../brokers/mappings/{api}.json", env!("CARGO_MANIFEST_DIR"))).unwrap()).unwrap()
+    serde_json::from_str(&std::fs::read_to_string(format!("{}/../../examples/brokers/mappings/{api}.json", env!("CARGO_MANIFEST_DIR"))).unwrap()).unwrap()
 }
 
 fn env(n: &str) -> Option<String> {
@@ -425,12 +425,12 @@ fn the_guard_prices_options_per_contract_and_blocks_uncovered_shorts() {
 }
 
 #[test]
-fn the_shipped_files_parse_as_tradier_connections() {
+fn the_example_files_parse_as_tradier_connections() {
     for (file, env_names, environment) in [
         ("tradier-sandbox.json", vec!["TRADIER_ACCOUNT", "TRADIER_TOKEN"], Environment::Paper),
         ("tradier-live.json.example", vec!["TRADIER_LIVE_ACCOUNT", "TRADIER_LIVE_TOKEN"], Environment::Live),
     ] {
-        let v: Value = serde_json::from_str(&std::fs::read_to_string(format!("{}/../../brokers/{file}", env!("CARGO_MANIFEST_DIR"))).unwrap()).unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(format!("{}/../../examples/brokers/connections/{file}", env!("CARGO_MANIFEST_DIR"))).unwrap()).unwrap();
         let c = ConnectionSpec::load(&v, &|api| Ok(mapping(api))).unwrap_or_else(|e| panic!("{file}: {e}"));
         assert!(c.mapping.api == "tradier" && c.supports_options() && c.mapping.supports_multileg());
         assert_eq!((c.env_names(), c.environment()), (env_names.iter().map(|s| s.to_string()).collect::<Vec<_>>(), environment));

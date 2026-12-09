@@ -14,7 +14,7 @@
 //!
 //! A deployment trades either on a simulated account (paper trading on the
 //! preview simulator: orders fill at the latest price against simulated cash) or
-//! through a brokerage connection (`brokers/<name>.json`). For a brokerage the
+//! through a brokerage connection (one saved in the configuration store). For a brokerage the
 //! calls it answered are recorded in `log.jsonl` too, so the same replay restores
 //! the strategy without sending anything again.
 
@@ -101,7 +101,7 @@ pub enum Execution {
     /// A simulated account inside the server.
     #[default]
     Simulated,
-    /// A brokerage connection from `brokers/`.
+    /// A brokerage connection, by its name in the configuration store.
     Broker {
         broker: String,
         /// Tightens the connection's own limits (never loosens them).
@@ -1618,7 +1618,7 @@ mod tests {
 
     mod brokerage {
         use super::*;
-        use crate::brokers::{tests::workspace_with, Brokers, EnvFn};
+        use crate::brokers::{tests::{add_live_connection, store_of, workspace_with}, Brokers, EnvFn};
         use ezt_broker::fake::{FakeServer, Flavor};
 
         const BRACKET: &str = include_str!("../../../examples/bracket.sm");
@@ -1708,7 +1708,7 @@ mod tests {
             drop(dep);
             drop(m);
 
-            let brokers = Brokers::new(dir.path(), false, Arc::new(|n: &str| match n {
+            let brokers = Brokers::new(store_of(dir.path()), false, Arc::new(|n: &str| match n {
                 "ALPACA_KEY_ID" => Some("key-123".to_owned()),
                 "ALPACA_SECRET_KEY" => Some("secret-456".to_owned()),
                 _ => None,
@@ -1748,7 +1748,7 @@ mod tests {
             let kept: Vec<&str> = text.lines().take(cut).collect();
             std::fs::write(&path, kept.join("\n") + "\n").unwrap();
 
-            let (_d, brokers) = (0, Brokers::new(dir.path(), false, Arc::new(|n: &str| match n {
+            let (_d, brokers) = (0, Brokers::new(store_of(dir.path()), false, Arc::new(|n: &str| match n {
                 "ALPACA_KEY_ID" => Some("key-123".to_owned()),
                 "ALPACA_SECRET_KEY" => Some("secret-456".to_owned()),
                 _ => None,
@@ -1859,7 +1859,7 @@ mod tests {
             drop(dep);
             drop(m);
             let no_env: EnvFn = Arc::new(|_| None);
-            let m = Manager::open_with(dir.path(), Arc::new(Brokers::new(dir.path(), false, no_env))).unwrap();
+            let m = Manager::open_with(dir.path(), Arc::new(Brokers::new(store_of(dir.path()), false, no_env))).unwrap();
             let dep = m.get(&s.id).unwrap();
             assert_eq!(dep.status(), Status::Paused);
             let d = dep.detail(&Cursor::default());
@@ -1872,19 +1872,7 @@ mod tests {
         #[test]
         fn real_money_connections_need_the_server_flag_a_typed_confirmation_limits_and_real_prices() {
             let (_f, dir, m) = setup();
-            let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join("brokers/alpaca-paper.json")).unwrap()).unwrap();
-            v["name"] = "real".into();
-            v["environment"] = "live".into();
-            // a live connection always uses its mapping's hosts: give it a mapping whose live host goes nowhere
-            v.as_object_mut().unwrap().remove("base_url");
-            v["mapping"] = "nowhere".into();
-            v["limits"] = serde_json::json!({});
-            std::fs::write(dir.path().join("brokers/real.json"), v.to_string()).unwrap();
-            let mut nowhere = bk::mapping::builtin("alpaca").unwrap();
-            nowhere["api"] = "nowhere".into();
-            nowhere["environments"]["live"] = serde_json::json!({"base_url": "https://broker.invalid", "urls": {"data": "https://broker.invalid"}});
-            std::fs::create_dir_all(dir.path().join("brokers/mappings")).unwrap();
-            std::fs::write(dir.path().join("brokers/mappings/nowhere.json"), nowhere.to_string()).unwrap();
+            add_live_connection(m.brokers());
             let live = |confirm: Option<&str>, limits: bk::Limits, feed: FeedSpec| {
                 let mut r = request(THRESHOLD, feed);
                 r.execution = Execution::Broker { broker: "real".into(), limits, confirm: confirm.map(str::to_owned) };
@@ -1897,7 +1885,7 @@ mod tests {
             m.shutdown();
 
             let env: EnvFn = Arc::new(|_| Some("value1234".into()));
-            let m = Manager::open_with(dir.path(), Arc::new(Brokers::new(dir.path(), true, env))).unwrap();
+            let m = Manager::open_with(dir.path(), Arc::new(Brokers::new(store_of(dir.path()), true, env))).unwrap();
             assert!(m.deploy(live(None, lim.clone(), quotes())).unwrap_err().to_string().contains("type its name"));
             assert!(m.deploy(live(Some("real"), bk::Limits::default(), quotes())).unwrap_err().to_string().contains("max_order_value"));
             assert!(m.deploy(live(Some("real"), lim, csv_feed(&[1.0, 2.0], 50))).unwrap_err().to_string().contains("real prices"));

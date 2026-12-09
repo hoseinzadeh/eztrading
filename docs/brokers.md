@@ -10,9 +10,11 @@ brokerage with a conventional HTTP API; see [Connections and mappings](#connecti
 
 > **Read this first.**
 >
+> * Nothing is built in: Studio starts with no brokerage at all, and you add the
+>   mappings and connections you want (by importing JSON or in the dashboard).
 > * Everything here was tested against **local imitations** of two brokerage APIs
->   >   (`ezt-fakebroker`), never against a real brokerage. The shipped Alpaca and
->   Tradier mappings (`alpaca-paper`, `tradier-sandbox`, see [tradier.md](tradier.md))
+>   (`ezt-fakebroker`), never against a real brokerage. The example Alpaca and
+>   Tradier mappings in [`examples/brokers/`](../examples/brokers/) (see [tradier.md](tradier.md))
 >   were written from those services' public documentation and are **unverified**. Use the **Test** button, then the paper
 >   or sandbox environment, before trusting any connection.
 > * Real-money connections are off by default and need four separate things (see
@@ -27,13 +29,15 @@ brokerage with a conventional HTTP API; see [Connections and mappings](#connecti
 
 ```sh
 cargo run -p broker --bin ezt-fakebroker -- --flavor alpaca --key demo --price ACME=100 &
-mkdir -p strategies/brokers
-cat > strategies/brokers/demo.json <<'JSON'
+cat > /tmp/demo.json <<'JSON'
 { "name": "demo", "mapping": "alpaca", "environment": "paper", "base_url": "http://127.0.0.1:18900",
   "credentials": { "key_id": "ALPACA_KEY_ID", "secret_key": "ALPACA_SECRET_KEY" } }
 JSON
-ALPACA_KEY_ID=demo ALPACA_SECRET_KEY=x cargo run -p studio
+ALPACA_KEY_ID=demo ALPACA_SECRET_KEY=x cargo run -p studio -- \
+  --import examples/brokers/mappings/alpaca.json --import /tmp/demo.json
 ```
+
+The import is saved, so later starts need no `--import`.
 
 Open **Live → Brokerage connections → Test**, deploy a strategy with *Orders go
 to: demo*, and move the market:
@@ -153,23 +157,43 @@ does) leaves the hour to `expiry_hour_utc`.
 
 ## Connections and mappings
 
-Two kinds of file describe a brokerage, and neither holds a secret.
+Two kinds of JSON document describe a brokerage, and neither holds a secret.
 
 * A **mapping** describes one brokerage's API: where it lives, which credentials it
-  needs, and how its requests and replies look. Mappings ship in
-  [`brokers/mappings/`](../brokers/mappings/) (`alpaca.json`, `tradier.json`) and
-  are copied into the Studio workspace's `brokers/mappings/` on first start. A
-  mapping in the workspace wins over the shipped one with the same `api` name, so
-  you can fix or extend one without rebuilding.
+  needs, and how its requests and replies look. It is saved under its `api` name.
 * A **connection** is one account at one brokerage: which mapping, paper or live,
-  where its credentials come from, and its limits. Connections live in
-  `brokers/<name>.json` in the workspace; the file name must equal `name`.
+  where its credentials come from, and its limits. It is saved under its `name`.
+
+**Nothing is built in.** Both are kept in Studio's configuration store, read when
+Studio starts and changed while it runs. There are three ways to put them there,
+and each checks a document before saving it (a broken one is refused with the
+reason, and the others still go in):
+
+* `ezt-studio --import <file or folder>` (may be repeated) imports a JSON file, or
+  every `.json` file in a folder; a file may hold one document or a list. A
+  document with an `api` is a mapping, one with a `mapping` is a connection, and
+  mappings go in first, so an API and its accounts can come in one file.
+* `POST /api/brokers/import` takes the same JSON from the dashboard.
+* The dashboard adds, edits and removes them one at a time (see [API](#api)).
+
+A mapping that a connection still uses cannot be removed, and neither can a
+connection a running deployment trades or reads quotes through. A document may be
+at most 64 KiB (`Brokers::with_max_document_bytes` changes this). The example
+mappings and connections in [`examples/brokers/`](../examples/brokers/) are only
+examples: nothing loads them unless you import them.
+
+Until the database layer's configuration store is available, the store is a JSON
+file in the workspace, `.studio/config.json` (git-ignored). Code reaches it only
+through the `ConfigStore` trait (`core/studio/src/config_store.rs`), so switching
+to the database changes one constructor. A workspace from before this change still
+has a `brokers/` folder; Studio no longer reads it and says how to import it once:
+`--import strategies/brokers/mappings --import strategies/brokers`.
 
 Every brokerage, Tradier included, goes through the same generic adapter
 (`RestBroker`, `core/broker/src/rest.rs`) driven by its mapping. There is no
 brokerage-specific code.
 
-### A connection file
+### A connection
 
 ```json
 {
@@ -193,7 +217,7 @@ brokerage-specific code.
 Credentials are read only from the names the connection gives: a mapping cannot
 read the server's environment (a `${NAME}` in a mapping is refused) or use a slot it
 did not declare, and an environment variable name must look like one (capitals,
-digits and `_`), so a token pasted in its place is refused. A connection file in
+digits and `_`), so a token pasted in its place is refused. A connection in
 the older format (`"adapter"` or `${NAME}` placeholders) is refused with a message
 saying so. Values are sent only to the hosts the
 mapping declares for that environment, never in a redirect (redirects are not
@@ -203,10 +227,10 @@ form. Studio shows which credentials are missing, by name.
 
 ### Writing a mapping
 
-A mapping is JSON with `"format": 1`. Start from
-[`alpaca.json`](../brokers/mappings/alpaca.json) (stocks, JSON bodies) or
-[`tradier.json`](../brokers/mappings/tradier.json) (stocks, options and spreads,
-form bodies). Studio checks a mapping when a connection is made and names the
+A mapping is JSON with `"format": 1`. Start from the example
+[`alpaca.json`](../examples/brokers/mappings/alpaca.json) (stocks, JSON bodies) or
+[`tradier.json`](../examples/brokers/mappings/tradier.json) (stocks, options and spreads,
+form bodies). Studio checks a mapping when it is imported or saved and names the
 field at fault; an unknown field or placeholder is an error, not ignored.
 
 **Who it is and where it lives**
@@ -341,9 +365,10 @@ brokerages and add, edit, test and remove accounts without knowing any of them.
 The section has the same shape as the database's (`com::db::settings_schema`), so
 one page can draw both:
 
-* `GET /api/brokers/schema` gives the brokerage section;
+* `GET /api/brokers/schema` gives the brokerage section, one backend per stored mapping;
 * `GET /api/brokers/{name}/settings` gives one connection's current values
   (credential *sources*, never values);
+* `PUT /api/brokers/connections/{name}` saves the form, `DELETE` removes it;
 * `POST /api/brokers/{name}/test` is the `test_connection` action.
 
 ```json
@@ -444,6 +469,10 @@ deployment is restored (state from the log) but stays paused, saying why.
 | `GET /api/brokers` | Connections (mapping, paper or live, hosts, limits), readiness, missing credentials, `kill_switch`, `allow_live` |
 | `GET /api/brokers/schema` | The brokerage section of the settings page: every mapping's form ([above](#in-the-dashboards-settings)) |
 | `GET /api/brokers/{name}/settings` | One connection's settings: credential sources, never values |
+| `POST /api/brokers/import` `doc or [docs]` | Save mappings and connections from JSON; replies with what was saved and what was refused, and why |
+| `PUT /api/brokers/connections/{name}` `connection` | Add or replace a connection (its `name` must match) |
+| `DELETE /api/brokers/connections/{name}` | Remove a connection no running deployment uses |
+| `GET` / `PUT` / `DELETE /api/brokers/mappings/{api}` | Read, add or replace (its `api` must match), or remove a mapping no connection uses |
 | `POST /api/brokers/{name}/test` `{"symbol"?}` | Read-only check: credentials, account, positions, open orders, a quote. Never places an order. |
 | `POST /api/brokers/kill` `{"on": true\|false}` | Kill switch |
 | `POST /api/live/emergency-stop` | Kill switch on, pause and cancel as above |
@@ -465,7 +494,7 @@ stateful fake brokerage you can test against.
 
 * Unit and integration tests for the paper broker (market/limit/stop, gaps, cash
   and holdings limits, idempotent client ids), the guard, record/replay and
-  divergence detection, and the generic adapter with the shipped Alpaca and
+  divergence detection, and the generic adapter with the example Alpaca and
   Tradier mappings against two fake brokerages with different dialects (errors vs
   outages, lost replies, wrong credentials, secret redaction, single-object/`"null"`
   lists, options, spreads, per-contract sizes); mapping and connection checks

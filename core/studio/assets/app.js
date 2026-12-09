@@ -1109,7 +1109,7 @@ function renderBrokers() {
     if (c.missing_env && c.missing_env.length) li.append(el('div', { className: 'bw', textContent: 'Set in the server\'s environment: ' + c.missing_env.join(', ') }));
     ul.append(li);
   }
-  if (!b.list.length) ul.append(el('li', { className: 'muted', textContent: 'None. Add a description file under brokers/ in your workspace.' }));
+  if (!b.list.length) ul.append(el('li', { className: 'muted', textContent: 'None yet. Import a mapping and a connection (ezt-studio --import, or POST /api/brokers/import); see docs/brokers.md.' }));
 }
 
 async function toggleKill() {

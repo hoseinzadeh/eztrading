@@ -54,6 +54,12 @@ struct Args {
     /// Each such deployment additionally needs typed confirmation and order/position value limits.
     #[arg(long)]
     allow_live: bool,
+
+    /// Import brokerage mappings and connections from a JSON file, or from every .json file in a
+    /// folder, into the configuration store before starting (they replace ones of the same name).
+    /// Nothing is built in: see examples/brokers/ and docs/brokers.md. May be repeated.
+    #[arg(long = "import", value_name = "PATH")]
+    import: Vec<PathBuf>,
 }
 
 #[actix_web::main]
@@ -80,7 +86,22 @@ async fn main() -> std::io::Result<()> {
         }
     };
 
-    let brokers = Arc::new(studio::brokers::Brokers::from_process_env(&args.dir, args.allow_live));
+    let brokers = studio::brokers::Brokers::from_process_env(&args.dir, args.allow_live);
+    for path in &args.import {
+        let docs = studio::config_store::read_import(path, brokers.max_document_bytes()).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        let r = brokers.import(&docs);
+        println!("Imported from {}: {} mapping(s), {} connection(s)", path.display(), r.mappings.len(), r.connections.len());
+        for e in &r.errors {
+            eprintln!("warning: not imported: {e}");
+        }
+    }
+    if brokers.list().is_empty() && brokers.mappings().is_empty() && args.dir.join("brokers").is_dir() {
+        eprintln!(
+            "note: brokerage setups are no longer read from {0}; import them once with --import {0}/mappings --import {0}",
+            args.dir.join("brokers").display()
+        );
+    }
+    let brokers = Arc::new(brokers);
     let connections = brokers.list();
     if !connections.is_empty() {
         println!("Brokerage connections: {}", connections.iter().map(|b| format!("{}{}", b.name, if b.ready { "" } else { " (not ready)" })).collect::<Vec<_>>().join(", "));

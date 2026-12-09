@@ -1,5 +1,5 @@
 //! The mapping-driven adapter against the two stand-in brokerages, using the
-//! shipped mappings in `brokers/mappings/` with only the host swapped for the
+//! example mappings in `examples/brokers/mappings/` with only the host swapped for the
 //! local stand-in (a paper connection's `base_url`).
 
 use ezt_broker::fake::{FakeServer, Flavor};
@@ -7,13 +7,13 @@ use ezt_broker::*;
 use serde_json::{json, Value};
 
 fn mapping(api: &str) -> Value {
-    let text = std::fs::read_to_string(format!("{}/../../brokers/mappings/{api}.json", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let text = std::fs::read_to_string(format!("{}/../../examples/brokers/mappings/{api}.json", env!("CARGO_MANIFEST_DIR"))).unwrap();
     serde_json::from_str(&text).unwrap()
 }
 
-/// A shipped connection file, pointed at a local stand-in.
+/// An example connection, pointed at a local stand-in.
 fn connection(file: &str, base: &str) -> ConnectionSpec {
-    let text = std::fs::read_to_string(format!("{}/../../brokers/{file}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let text = std::fs::read_to_string(format!("{}/../../examples/brokers/connections/{file}", env!("CARGO_MANIFEST_DIR"))).unwrap();
     let mut v: Value = serde_json::from_str(&text).unwrap();
     v["base_url"] = base.into();
     ConnectionSpec::load(&v, &|api| Ok(mapping(api))).unwrap()
@@ -49,20 +49,18 @@ fn both() -> Vec<(FakeServer, RestBroker)> {
 }
 
 #[test]
-fn shipped_connections_parse_and_name_their_credential_sources() {
+fn example_connections_parse_and_name_their_credential_sources() {
     for (file, names) in [
         ("alpaca-paper.json", vec!["ALPACA_KEY_ID", "ALPACA_SECRET_KEY"]),
         ("tradier-sandbox.json", vec!["TRADIER_ACCOUNT", "TRADIER_TOKEN"]),
         ("tradier-live.json.example", vec!["TRADIER_LIVE_ACCOUNT", "TRADIER_LIVE_TOKEN"]),
     ] {
-        let v: Value = serde_json::from_str(&std::fs::read_to_string(format!("{}/../../brokers/{file}", env!("CARGO_MANIFEST_DIR"))).unwrap()).unwrap();
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(format!("{}/../../examples/brokers/connections/{file}", env!("CARGO_MANIFEST_DIR"))).unwrap()).unwrap();
         let c = ConnectionSpec::load(&v, &|api| Ok(mapping(api))).unwrap_or_else(|e| panic!("{file}: {e}"));
         assert_eq!(c.env_names(), names);
         assert!(c.limits().max_order_value.is_some() && c.limits().max_position_value.is_some());
     }
-    // the shipped mappings are also built in, identical to the files
-    for (api, _) in ezt_broker::mapping::BUILTIN {
-        assert_eq!(ezt_broker::mapping::builtin(api).unwrap(), mapping(api));
+    for api in ["alpaca", "tradier"] {
         Mapping::parse(&mapping(api)).unwrap();
     }
 }

@@ -1,4 +1,4 @@
-//! A connection (`brokers/<name>.json`) is one brokerage account: which
+//! A connection is one brokerage account: which
 //! [`Mapping`] (API) it uses, which environment (paper by default), where each
 //! credential comes from, and the safety limits.
 //!
@@ -355,8 +355,13 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// The example Tradier mapping (`examples/brokers/mappings/tradier.json`); nothing is built in.
     fn tradier() -> Value {
-        crate::mapping::builtin("tradier").unwrap()
+        serde_json::from_str(include_str!("../../../examples/brokers/mappings/tradier.json")).unwrap()
+    }
+
+    fn mapping(api: &str) -> std::result::Result<Value, String> {
+        (api == "tradier").then(tradier).ok_or_else(|| format!("no mapping `{api}`"))
     }
 
     fn conn(extra: Value) -> std::result::Result<ConnectionSpec, String> {
@@ -364,7 +369,7 @@ mod tests {
         for (k, x) in extra.as_object().unwrap() {
             v[k] = x.clone();
         }
-        ConnectionSpec::load(&v, &|api| crate::mapping::builtin(api).ok_or_else(|| format!("no mapping `{api}`")))
+        ConnectionSpec::load(&v, &mapping)
     }
 
     #[test]
@@ -385,7 +390,7 @@ mod tests {
         assert_eq!((token["kind"].clone(), token["required"].clone(), token["sources"].clone()), (json!("secret"), json!(true), json!(["env", "file", "store"])));
         assert_eq!(field("credentials.account")["kind"], "text");
         // the same section shape as the database settings
-        let section = crate::mapping::settings_schema(&[live.mapping.clone()]);
+        let section = crate::mapping::settings_schema(std::slice::from_ref(&live.mapping));
         assert_eq!((section["section"].clone(), section["key"].clone(), section["backends"][0]["name"].clone()), (json!("brokers"), json!("mapping"), json!("tradier")));
         assert!(section["common"].as_array().unwrap().iter().any(|f| f["key"] == "environment" && f["default"] == "paper"));
         assert_eq!(section["actions"][0]["id"], "test_connection");
@@ -411,7 +416,7 @@ mod tests {
         assert_eq!(c.env_names(), ["ACCT"]);
         let file = c.to_file();
         assert_eq!(file["credentials"]["token"], json!({"store": "tradier-token"}));
-        assert_eq!(ConnectionSpec::load(&file, &|a| Ok(crate::mapping::builtin(a).unwrap())).unwrap().credentials, c.credentials);
+        assert_eq!(ConnectionSpec::load(&file, &mapping).unwrap().credentials, c.credentials);
         // a file on the server, or the value itself for a credential that is not secret
         let c = conn(json!({"credentials": {"token": {"file": "/run/secrets/tradier"}, "account": {"value": "VA123"}}})).unwrap();
         assert_eq!(c.to_file()["credentials"]["account"], json!({"value": "VA123"}));

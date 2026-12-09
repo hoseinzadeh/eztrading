@@ -149,7 +149,7 @@ pages from controlling your deployments (see [studio.md](studio.md#security)).
 
 ## What is not here
 
-A tested adapter for any real brokerage (the mappings in `brokers/mappings/` are
+A tested adapter for any real brokerage (the example mappings in `examples/brokers/` are
 unverified), running deployments on `jobsrv`, alerts and notifications, user
 accounts and permissions, and live tick data. The deployment engine is a good
 seam for `jobsrv`: a backend there would replace the in-process stepping while

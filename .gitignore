@@ -375,8 +375,8 @@ TSWLatexianTemp*
 .env
 .env.*
 !.env.example
-# A real-money connection is local configuration: copy brokers/tradier-live.json.example
-/brokers/tradier-live.json
+# Studio's own configuration store (brokerage mappings and connections) in a workspace
+.studio/
 
 # Test artifacts
 memory.bin

@@ -141,6 +141,12 @@ pub fn configure(cfg: &mut web::ServiceConfig, state: web::Data<AppState>) {
                 .route("/api/brokers", web::get().to(brokers_list))
                 .route("/api/brokers/kill", web::post().to(brokers_kill))
                 .route("/api/brokers/schema", web::get().to(brokers_schema))
+                .route("/api/brokers/import", web::post().to(brokers_import))
+                .route("/api/brokers/mappings/{api}", web::get().to(broker_mapping_get))
+                .route("/api/brokers/mappings/{api}", web::put().to(broker_mapping_put))
+                .route("/api/brokers/mappings/{api}", web::delete().to(broker_mapping_delete))
+                .route("/api/brokers/connections/{name}", web::put().to(broker_connection_put))
+                .route("/api/brokers/connections/{name}", web::delete().to(broker_connection_delete))
                 .route("/api/brokers/{name}/settings", web::get().to(brokers_settings))
                 .route("/api/brokers/{name}/test", web::post().to(brokers_test))
                 .route("/api/live", web::get().to(live_list))
@@ -558,6 +564,7 @@ async fn brokers_list(state: web::Data<AppState>) -> ApiResult {
         "brokers": brokers.list(),
         "kill_switch": brokers.kill_switch().is_tripped(),
         "allow_live": brokers.allow_live(),
+        "storage": brokers.storage(),
     })))
 }
 
@@ -578,6 +585,78 @@ async fn brokers_settings(state: web::Data<AppState>, name: web::Path<String>) -
     }
     let v = state.live.brokers().settings(&name).map_err(ApiError::bad)?;
     Ok(HttpResponse::Ok().json(v))
+}
+
+/// Saves mappings and connections from JSON: one document, or a list of them (mappings
+/// first, so an API and its accounts can come in one file). Each is checked; the reply
+/// says what was saved and why anything was refused.
+async fn brokers_import(state: web::Data<AppState>, body: web::Json<Value>) -> ApiResult {
+    let brokers = state.live.brokers().clone();
+    let docs = match body.into_inner() {
+        Value::Array(a) => a,
+        v => vec![v],
+    };
+    let report = web::block(move || brokers.import(&docs)).await.map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(HttpResponse::Ok().json(report))
+}
+
+/// A stored mapping, to show or edit (mappings hold no credentials).
+async fn broker_mapping_get(state: web::Data<AppState>, api: web::Path<String>) -> ApiResult {
+    let api = api.into_inner();
+    if !crate::brokers::valid_name(&api) {
+        return Err(ApiError::bad("invalid mapping name"));
+    }
+    let v = state.live.brokers().mapping_json(&api).map_err(ApiError::not_found)?;
+    Ok(HttpResponse::Ok().json(v))
+}
+
+/// Adds or replaces a mapping; its `api` must be the name in the address.
+async fn broker_mapping_put(state: web::Data<AppState>, api: web::Path<String>, body: web::Json<Value>) -> ApiResult {
+    let (api, doc) = (api.into_inner(), body.into_inner());
+    if doc.get("api").and_then(Value::as_str) != Some(api.as_str()) {
+        return Err(ApiError::bad(format!("the mapping's `api` must be `{api}`")));
+    }
+    let brokers = state.live.brokers().clone();
+    let name = web::block(move || brokers.save_mapping(&doc)).await.map_err(|e| ApiError::internal(e.to_string()))?.map_err(ApiError::bad)?;
+    Ok(HttpResponse::Ok().json(json!({ "saved": name })))
+}
+
+async fn broker_mapping_delete(state: web::Data<AppState>, api: web::Path<String>) -> ApiResult {
+    if !crate::brokers::valid_name(&api) {
+        return Err(ApiError::bad("invalid mapping name"));
+    }
+    let removed = state.live.brokers().delete_mapping(&api).map_err(ApiError::conflict)?;
+    if !removed {
+        return Err(ApiError::not_found(format!("there is no mapping named `{api}`")));
+    }
+    Ok(HttpResponse::Ok().json(json!({ "deleted": api.into_inner() })))
+}
+
+/// Adds or replaces a connection; its `name` must be the name in the address. Credentials
+/// are named (an environment variable, a file on the server or a saved secret), never sent.
+async fn broker_connection_put(state: web::Data<AppState>, name: web::Path<String>, body: web::Json<Value>) -> ApiResult {
+    let (name, doc) = (name.into_inner(), body.into_inner());
+    if doc.get("name").and_then(Value::as_str) != Some(name.as_str()) {
+        return Err(ApiError::bad(format!("the connection's `name` must be `{name}`")));
+    }
+    let brokers = state.live.brokers().clone();
+    let saved = web::block(move || brokers.save_connection(&doc)).await.map_err(|e| ApiError::internal(e.to_string()))?.map_err(ApiError::bad)?;
+    Ok(HttpResponse::Ok().json(json!({ "saved": saved })))
+}
+
+/// Removes a connection that no running deployment trades or reads quotes through.
+async fn broker_connection_delete(state: web::Data<AppState>, name: web::Path<String>) -> ApiResult {
+    let name = name.into_inner();
+    let quotes = format!("quotes from {name} ");
+    let in_use: Vec<String> = state.live.list().into_iter().filter(|d| !d.status.is_final() && (d.execution == name || d.feed.contains(&quotes))).map(|d| d.name).collect();
+    if !in_use.is_empty() {
+        return Err(ApiError::conflict(format!("`{name}` is used by {}: stop those deployments first", in_use.join(", "))));
+    }
+    let removed = state.live.brokers().delete_connection(&name).map_err(ApiError::bad)?;
+    if !removed {
+        return Err(ApiError::not_found(format!("there is no connection named `{name}`")));
+    }
+    Ok(HttpResponse::Ok().json(json!({ "deleted": name })))
 }
 
 #[derive(Deserialize)]
@@ -709,7 +788,7 @@ async fn live_delete(state: web::Data<AppState>, id: web::Path<String>) -> ApiRe
 pub fn prepare_workspace(dir: &std::path::Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let has_strategies = std::fs::read_dir(dir)?.flatten().any(|e| e.file_name().to_string_lossy().ends_with(".sm"));
-    if !has_strategies && std::fs::read_dir(dir)?.flatten().all(|e| e.file_name() == "brokers" || e.file_name() == ".live") {
+    if !has_strategies && std::fs::read_dir(dir)?.flatten().all(|e| e.file_name() == ".studio" || e.file_name() == ".live") {
         for (name, content) in [
             ("threshold.sm", include_str!("../../../examples/threshold.sm")),
             ("threshold.test.json", include_str!("../../../examples/threshold.test.json")),
@@ -721,18 +800,6 @@ pub fn prepare_workspace(dir: &std::path::Path) -> std::io::Result<()> {
             ("options.test.json", include_str!("../../../examples/options.test.json")),
         ] {
             std::fs::write(dir.join(name), content)?;
-        }
-    }
-    // Brokerage connections and the API mappings they use (read-only for the UI;
-    // edit them as files). Shipped mappings are also built in, so a workspace only
-    // needs its own copy to change one or to add a new API.
-    let brokers = dir.join("brokers");
-    if !brokers.exists() {
-        std::fs::create_dir_all(brokers.join("mappings"))?;
-        std::fs::write(brokers.join("alpaca-paper.json"), include_str!("../../../brokers/alpaca-paper.json"))?;
-        std::fs::write(brokers.join("tradier-sandbox.json"), include_str!("../../../brokers/tradier-sandbox.json"))?;
-        for (api, text) in ezt_broker::mapping::BUILTIN {
-            std::fs::write(brokers.join("mappings").join(format!("{api}.json")), text)?;
         }
     }
     Ok(())
@@ -782,6 +849,14 @@ mod tests {
 
     fn post(uri: &str, body: Value) -> atest::TestRequest {
         atest::TestRequest::post().uri(uri).insert_header((header::HOST, "127.0.0.1:8787")).set_json(body)
+    }
+
+    fn put(uri: &str, body: Value) -> atest::TestRequest {
+        atest::TestRequest::put().uri(uri).insert_header((header::HOST, "127.0.0.1:8787")).set_json(body)
+    }
+
+    fn delete(uri: &str) -> atest::TestRequest {
+        atest::TestRequest::delete().uri(uri).insert_header((header::HOST, "127.0.0.1:8787"))
     }
 
     #[test]
@@ -1044,6 +1119,60 @@ mod tests {
         st.live.shutdown();
     }
 
+    #[actix_web::test]
+    async fn brokerage_setups_are_imported_and_edited_from_the_dashboard() {
+        use crate::brokers::tests::example;
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), None);
+        let app = app!(st);
+        let l: Value = atest::call_and_read_body_json(&app, get("/api/brokers").to_request()).await;
+        assert_eq!(l["brokers"], json!([]), "nothing is built in");
+        let m: Value = atest::call_and_read_body_json(&app, get("/api/brokers/schema").to_request()).await;
+        assert_eq!(m["backends"], json!([]));
+
+        // one import: an API and an account on it
+        let body = json!([example("connections/tradier-sandbox.json"), example("mappings/tradier.json"), {"name": "odd"}]);
+        let r: Value = atest::call_and_read_body_json(&app, post("/api/brokers/import", body).to_request()).await;
+        assert_eq!((r["mappings"].clone(), r["connections"].clone(), r["errors"].as_array().unwrap().len()), (json!(["tradier"]), json!(["tradier-sandbox"]), 1), "{r}");
+        let m: Value = atest::call_and_read_body_json(&app, get("/api/brokers/mappings/tradier").to_request()).await;
+        assert_eq!(m["api"], "tradier");
+
+        // edit a connection, and add one with a non-secret value written in it
+        let mut c = example("connections/tradier-sandbox.json");
+        c["description"] = "edited".into();
+        let ok = atest::call_service(&app, put("/api/brokers/connections/tradier-sandbox", c.clone()).to_request()).await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        let wrong = atest::call_service(&app, put("/api/brokers/connections/other", c.clone()).to_request()).await;
+        assert_eq!(wrong.status(), StatusCode::BAD_REQUEST);
+        c["name"] = "mine".into();
+        c["credentials"]["token"] = json!({"value": "pasted-token"});
+        let refused = atest::call_service(&app, put("/api/brokers/connections/mine", c.clone()).to_request()).await;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "a secret's value is never stored");
+        c["credentials"]["token"] = json!({"store": "tradier-token"});
+        c["credentials"]["account"] = json!({"value": "VA123"});
+        let ok = atest::call_service(&app, put("/api/brokers/connections/mine", c).to_request()).await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        let reserved = json!({"name": "schema", "mapping": "tradier", "credentials": {"token": "T", "account": "A"}});
+        assert_eq!(atest::call_service(&app, put("/api/brokers/connections/schema", reserved).to_request()).await.status(), StatusCode::BAD_REQUEST);
+        let l: Value = atest::call_and_read_body_json(&app, get("/api/brokers").to_request()).await;
+        assert_eq!(l["brokers"].as_array().unwrap().len(), 2, "{l}");
+        assert_eq!(l["brokers"][1]["description"], "edited");
+
+        // a mapping in use stays until its connections go; then it can be removed
+        assert_eq!(atest::call_service(&app, delete("/api/brokers/mappings/tradier").to_request()).await.status(), StatusCode::CONFLICT);
+        for n in ["mine", "tradier-sandbox"] {
+            assert_eq!(atest::call_service(&app, delete(&format!("/api/brokers/connections/{n}")).to_request()).await.status(), StatusCode::OK);
+        }
+        assert_eq!(atest::call_service(&app, delete("/api/brokers/connections/mine").to_request()).await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(atest::call_service(&app, delete("/api/brokers/mappings/tradier").to_request()).await.status(), StatusCode::OK);
+        assert_eq!(atest::call_service(&app, get("/api/brokers/mappings/tradier").to_request()).await.status(), StatusCode::NOT_FOUND);
+
+        // a write from another web page is refused
+        let foreign = put("/api/brokers/mappings/tradier", example("mappings/tradier.json")).insert_header((header::ORIGIN, "https://evil.example")).to_request();
+        assert!(atest::call_service(&app, foreign).await.status().is_client_error());
+        st.live.shutdown();
+    }
+
     fn deploy_body(feed: Value) -> Value {
         json!({
             "name": "api test",
@@ -1156,8 +1285,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().join("ws");
         prepare_workspace(&ws).unwrap();
-        assert_eq!(std::fs::read_dir(&ws).unwrap().count(), 9, "eight example files and the brokers folder");
-        assert!(ws.join("brokers/alpaca-paper.json").is_file());
+        assert_eq!(std::fs::read_dir(&ws).unwrap().count(), 8, "eight example files, and no brokerage setups");
         std::fs::remove_file(ws.join("momentum.sm")).unwrap();
         prepare_workspace(&ws).unwrap();
         assert!(!ws.join("momentum.sm").exists(), "existing workspaces are left alone");

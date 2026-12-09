@@ -1,8 +1,7 @@
 //! A broker *mapping*: how one brokerage's HTTP API expresses the platform's
 //! operations (account, positions, quotes, orders, option spreads).
 //!
-//! A mapping is a JSON file (`brokers/mappings/<api>.json`) that describes an
-//! API, not an account: it names the hosts of each environment (`paper`,
+//! A mapping is a JSON document that describes an API, not an account: it names the hosts of each environment (`paper`,
 //! `live`), the credentials the API needs as *slots* (`token`, `account`...),
 //! where each operation lives, how request bodies are built and which fields of
 //! the replies mean what. It never holds a secret and never names an
@@ -768,17 +767,6 @@ pub fn settings_schema(mappings: &[Mapping]) -> Value {
             {"id": "test_connection", "label": "Test connection", "help": "Reads the account, positions, open orders and a quote; never places an order"}
         ],
     })
-}
-/// The mappings shipped with EZTrading (the files in `brokers/mappings/`), by `api`.
-/// A workspace's own `mappings/<api>.json` takes precedence over these.
-pub const BUILTIN: &[(&str, &str)] = &[
-    ("alpaca", include_str!("../../../brokers/mappings/alpaca.json")),
-    ("tradier", include_str!("../../../brokers/mappings/tradier.json")),
-];
-
-/// A shipped mapping's JSON, by `api`.
-pub fn builtin(api: &str) -> Option<Value> {
-    BUILTIN.iter().find(|(n, _)| *n == api).and_then(|(_, text)| serde_json::from_str(text).ok())
 }
 
 #[cfg(test)]
