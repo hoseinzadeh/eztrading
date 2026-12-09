@@ -29,6 +29,10 @@ impl SettingsStore for DbSettingsStore {
     fn describe(&self) -> String {
         DbSettingsStore::describe(self)
     }
+
+    fn warning(&self) -> Option<String> {
+        DbSettingsStore::warning(self)
+    }
 }
 
 /// Registers the Database section and its Test connection button.

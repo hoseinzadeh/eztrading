@@ -61,6 +61,8 @@ pub struct DbSettingsStore {
     db: Mutex<Box<dyn Store>>,
     vault: Option<Vault>,
     place: String,
+    /// What to do when no master key is set, naming this database's own key variable.
+    no_key: String,
 }
 
 impl DbSettingsStore {
@@ -72,16 +74,18 @@ impl DbSettingsStore {
             Some(k) => Some(Vault::new(k).with_previous(super::MasterKey::load_previous()?)),
             None => None,
         };
-        Ok(Self::new(db, vault, cfg.to_url()))
+        let mut store = Self::new(db, vault, cfg.to_url());
+        store.no_key = no_key_help(&cfg);
+        Ok(store)
     }
 
     /// `place` says where the database is, for [`Self::describe`] (no password).
     pub fn new(db: Box<dyn Store>, vault: Option<Vault>, place: String) -> Self {
-        Self { db: Mutex::new(db), vault, place }
+        Self { db: Mutex::new(db), vault, place, no_key: no_key_help(&DbConfig::default()) }
     }
 
     fn vault(&self) -> Result<&Vault, String> {
-        self.vault.as_ref().ok_or_else(|| no_key_help(&DbConfig::default()))
+        self.vault.as_ref().ok_or_else(|| self.no_key.clone())
     }
 
     /// Where settings are kept, in words (no secrets).
@@ -90,6 +94,18 @@ impl DbSettingsStore {
             Some(v) => format!("the database {} (secrets encrypted with master key {})", self.place, v.key_id()),
             None => format!("the database {} (no master key is set, so secrets can't be saved)", self.place),
         }
+    }
+
+    /// A problem to show at the top of the Settings page: with no master key, secrets can't be
+    /// saved, and this says how to set one.
+    pub fn warning(&self) -> Option<String> {
+        self.vault.is_none().then(|| {
+            let mut help = self.no_key.clone();
+            if let Some(c) = help.get_mut(..1) {
+                c.make_ascii_uppercase();
+            }
+            format!("{help}. Until then, Studio keeps your other settings but refuses to save any secret.")
+        })
     }
 
     /// The two documents: `(settings, secrets)`.
@@ -289,6 +305,14 @@ mod tests {
     fn store(vault: bool) -> DbSettingsStore {
         let db = crate::db::open(&DbConfig::from_url("sqlite::memory:").unwrap()).unwrap();
         DbSettingsStore::new(db, vault.then(|| Vault::new(MasterKey::from_bytes([3; 32]))), "sqlite::memory:".into())
+    }
+
+    #[test]
+    fn a_missing_master_key_is_a_warning_that_says_how_to_set_one() {
+        assert_eq!(store(true).warning(), None);
+        let w = store(false).warning().unwrap();
+        assert!(w.starts_with("No master key is set"), "{w}");
+        assert!(w.contains("EZTRADING_MASTER_KEY") && w.contains("ezt-db master-key new"), "{w}");
     }
 
     #[test]

@@ -43,7 +43,9 @@ shared with the servers, with secrets encrypted under the master key (`EZTRADING
 [database.md](database.md)). Only the database's own connection stays in the environment. Without
 `--db-url`, Studio uses `FileStore`, files in the workspace's `.studio/` folder, and the Settings
 page says so. A connection added here and a record imported with `ezt-db import` are the same
-thing, so either way of setting things up shows in both.
+thing, so either way of setting things up shows in both. A store can also report a problem to fix
+(`SettingsStore::warning`): when the database has no master key, secrets can't be saved, and the
+page says so at the top with how to set one.
 
 **Export JSON** downloads every saved value as `eztrading-settings.json`
 (`{"format": "eztrading-settings/1", "sections": {...}}`). Secret values are never in it; a
