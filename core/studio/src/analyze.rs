@@ -13,7 +13,10 @@ pub fn analyze(s: &Strategy) -> Vec<Diagnostic> {
     }
     for m in &s.machines {
         machine(m, &mut out);
+        calls(s, m, &mut out);
     }
+    loops(s, &mut out);
+    out.dedup();
     out.sort_by_key(|d| (d.line, d.col));
     out
 }
@@ -158,11 +161,116 @@ fn identifiers(m: &Machine) -> HashSet<&str> {
     for list in stmt_lists {
         walk_stmt_exprs(list, &mut |e, _| take(e));
     }
-    for ev in &m.events {
+    for ev in m.events.iter().chain(&m.functions) {
         walk_stmt_exprs(&ev.body, &mut |e, _| take(e));
     }
     let owned = names;
     m.params.iter().map(|p| p.name.as_str()).filter(|n| owned.contains(*n)).collect()
+}
+
+/// Every statement list of a machine (variables, processes, events, functions)
+/// with the strategy's shared events and functions.
+fn bodies<'a>(s: &'a Strategy, m: &'a Machine) -> Vec<&'a [Stmt]> {
+    let mut out: Vec<&[Stmt]> = vec![&m.vars];
+    for p in &m.processes {
+        out.push(&p.prologue);
+        out.extend(p.states.iter().map(|st| st.actions.as_slice()));
+    }
+    out.extend(s.events.iter().chain(&m.events).chain(&s.functions).chain(&m.functions).map(|e| e.body.as_slice()));
+    out
+}
+
+/// Calls to functions that do not exist or with the wrong number of
+/// arguments, and AI calls in guards (they run on every wake-up).
+fn calls(s: &Strategy, m: &Machine, out: &mut Vec<Diagnostic>) {
+    let mut known: HashMap<&str, usize> = HashMap::new();
+    for f in s.events.iter().chain(&m.events).chain(&s.functions).chain(&m.functions) {
+        known.insert(f.name.as_str(), f.params.len());
+    }
+    let mut seen = HashSet::new();
+    for f in s.functions.iter().chain(&m.functions) {
+        if !seen.insert(f.name.as_str()) {
+            out.push(Diagnostic::new(f.line, 1, Severity::Error, format!("function `{}` is defined twice", f.name)));
+        }
+    }
+    let mut check = |e: &Expr, line: usize, out: &mut Vec<Diagnostic>| {
+        walk_expr(e, &mut |x| {
+            if let Expr::Call(f, args) = x {
+                if let Expr::Ident(name) = &**f {
+                    match known.get(name.as_str()) {
+                        Some(&n) if n != args.len() => {
+                            out.push(Diagnostic::new(line, 1, Severity::Error, format!("`{name}` takes {n} argument(s), but {} are passed", args.len())))
+                        }
+                        Some(_) => {}
+                        None if !crate::sim::stdlib::FUNCTIONS.contains(&name.as_str()) => out.push(Diagnostic::new(
+                            line,
+                            1,
+                            Severity::Warning,
+                            format!("unknown function `{name}`: not a `fn` or event of this strategy, or a standard-library function"),
+                        )),
+                        None => {}
+                    }
+                }
+            }
+        })
+    };
+    for body in bodies(s, m) {
+        walk_stmt_exprs(body, &mut |e, line| check(e, line, out));
+    }
+    for p in &m.processes {
+        for st in &p.states {
+            for g in &st.gotos {
+                if let Some(e) = &g.guard {
+                    check(e, g.line, out);
+                    if calls_ai(e) {
+                        out.push(Diagnostic::new(
+                            g.line,
+                            g.col,
+                            Severity::Info,
+                            "this guard asks AI on every wake-up; to save calls (and cost), ask in the state's actions and keep the answer in a variable",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn calls_ai(e: &Expr) -> bool {
+    let mut found = false;
+    walk_expr(e, &mut |x| {
+        if let Expr::Call(f, _) = x {
+            if matches!(&**f, Expr::Member(_, m) if matches!(m.as_str(), "ask" | "choose" | "score" | "yes" | "json")) {
+                found = true;
+            }
+        }
+    });
+    found
+}
+
+/// `break` and `continue` outside a loop.
+fn loops(s: &Strategy, out: &mut Vec<Diagnostic>) {
+    fn visit(stmts: &[Stmt], in_loop: bool, out: &mut Vec<Diagnostic>) {
+        for st in stmts {
+            match &st.kind {
+                StmtKind::Break | StmtKind::Continue if !in_loop => {
+                    let word = if matches!(st.kind, StmtKind::Break) { "break" } else { "continue" };
+                    out.push(Diagnostic::new(st.line, 1, Severity::Error, format!("`{word}` is only allowed inside a loop")));
+                }
+                StmtKind::If(_, a, b) => {
+                    visit(a, in_loop, out);
+                    visit(b, in_loop, out);
+                }
+                StmtKind::While(_, b) | StmtKind::Loop(b) | StmtKind::For(_, _, b) => visit(b, true, out),
+                _ => {}
+            }
+        }
+    }
+    for m in &s.machines {
+        for body in bodies(s, m) {
+            visit(body, false, out);
+        }
+    }
 }
 
 /// Constructs the simulator cannot run, reported with their line.
@@ -189,7 +297,7 @@ pub fn simulation_blockers(s: &Strategy, machine_name: Option<&str>) -> Vec<Diag
             }
         }
     }
-    for ev in s.events.iter().chain(&m.events) {
+    for ev in s.events.iter().chain(&m.events).chain(&s.functions).chain(&m.functions) {
         check(&ev.body, &mut out);
     }
     out.dedup();
@@ -245,6 +353,19 @@ mod tests {
     fn hints_when_orders_repeat_while_waiting_for_a_guard() {
         let m = messages("machine M { param n: float = 1.0; init { launch (p, A); } process p { let pos: Position; state A: goto A on pos > 0 { pos = account.buy(s, n); } } }");
         assert!(m.iter().any(|x| x.contains("orders repeat")), "{m:?}");
+    }
+
+    #[test]
+    fn checks_calls_and_loop_keywords() {
+        let m = messages(
+            "fn f(a: float) -> float { return a; }\nmachine M { param x: float = 1.0; init { launch (p, A); } process p { state A: goto A on f(x, 2) > 0 || AI.yes(\"up?\", false) { nope(1); break; for i in 0..3 { if i > 1 { break; } } } } }",
+        );
+        assert!(m.iter().any(|x| x.contains("`f` takes 1 argument(s), but 2")), "{m:?}");
+        assert!(m.iter().any(|x| x.contains("unknown function `nope`")), "{m:?}");
+        assert_eq!(m.iter().filter(|x| x.contains("only allowed inside a loop")).count(), 1, "{m:?}");
+        assert!(m.iter().any(|x| x.contains("asks AI on every wake-up")), "{m:?}");
+        assert!(!m.iter().any(|x| x.contains("`x` is never used")), "{m:?}");
+        assert_eq!(messages("fn g() -> float { return sqrt(4); }\nmachine M { init { launch (p, A); } process p { state A: goto A { g(); } } }"), Vec::<String>::new());
     }
 
     #[test]
