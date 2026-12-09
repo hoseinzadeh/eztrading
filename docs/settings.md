@@ -40,7 +40,9 @@ documents: the values, and the secrets kept apart). Studio uses `FileStore`, fil
 workspace's `.studio/` folder, until the platform database provides its own store; then
 `Settings::with_store(store, env)` keeps every section and secret in the database, and only the
 database's own connection stays in `system.toml` and the environment. When no database is set
-up, Studio falls back to the workspace files and the Settings page says so.
+up, Studio falls back to the workspace files and the Settings page says so. A store can also report a
+problem to fix (`SettingsStore::warning`), such as secrets that can't be saved because no master
+key is set; the page shows it at the top.
 
 **Export JSON** downloads every saved value as `eztrading-settings.json`
 (`{"format": "eztrading-settings/1", "sections": {...}}`). Secret values are never in it; a

@@ -1074,6 +1074,7 @@ function renderSettingsBanner() {
   $('set-file-row').hidden = !d.editable;
   const box = $('set-banner');
   box.textContent = '';
+  if (d.storage_warning) box.append(el('div', { className: 'warn-box', textContent: d.storage_warning }));
   if (/^files in /.test(d.storage || '')) box.append(el('div', { className: 'hint', textContent: 'No database is set up, so these settings are kept in files in this workspace. Once a database is set up they are kept there instead.' }));
   if (d.restart_pending.length) box.append(el('div', { className: 'warn-box', textContent: `Restart Studio to apply the changes to: ${d.restart_pending.join(', ')}.` }));
   if (!d.editable) {

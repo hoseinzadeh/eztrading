@@ -625,6 +625,11 @@ pub trait SettingsStore: Send + Sync {
     fn save(&self, stored: &Stored) -> Result<(), String>;
     /// Where the settings are, in words, e.g. "files in /ws/.studio" (no secrets).
     fn describe(&self) -> String;
+    /// A problem the user should fix, shown at the top of the Settings page, e.g. that secrets
+    /// can't be saved because no master key is set and how to set one.
+    fn warning(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Settings in the workspace's `.studio/` folder, the fallback when no database is set up: `settings.toml` for values and `secrets.toml`
@@ -1013,6 +1018,7 @@ impl Settings {
             "schema": sections,
             "sections": out,
             "storage": self.storage(),
+            "storage_warning": self.store.as_ref().and_then(|s| s.warning()),
             "saved_secrets": data.secrets.get(SAVED).map(|m| m.keys().cloned().collect::<Vec<_>>()).unwrap_or_default(),
         })
     }
@@ -1812,6 +1818,29 @@ mod tests {
         fn describe(&self) -> String {
             "a test store".into()
         }
+    }
+
+    struct NoKeyStore;
+    impl SettingsStore for NoKeyStore {
+        fn load(&self) -> Result<Stored, String> {
+            Ok(Stored::default())
+        }
+        fn save(&self, _: &Stored) -> Result<(), String> {
+            Ok(())
+        }
+        fn describe(&self) -> String {
+            "a store without a key".into()
+        }
+        fn warning(&self) -> Option<String> {
+            Some("secrets can't be saved: set a master key".into())
+        }
+    }
+
+    #[test]
+    fn a_store_warning_reaches_the_page() {
+        let s = Settings::with_store(Box::new(NoKeyStore), env_of(&[])).unwrap();
+        assert_eq!(s.view()["storage_warning"], "secrets can't be saved: set a master key");
+        assert!(Settings::in_memory(env_of(&[])).view()["storage_warning"].is_null());
     }
 
     #[test]
