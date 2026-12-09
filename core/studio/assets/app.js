@@ -1242,10 +1242,57 @@ async function exportSettings() {
   } catch (e) { say(e.message, 'err'); }
 }
 
+/** Where each kind of record in an `eztrading-config` file is imported. */
+const CONFIG_IMPORTS = [
+  { kinds: ['broker_mapping', 'brokers'], url: '/api/brokers/import', say: (r) => [
+    r.mappings && r.mappings.length ? `brokerage types ${r.mappings.join(', ')}` : '',
+    r.connections && r.connections.length ? `accounts ${r.connections.join(', ')}` : '',
+  ], errors: (r) => r.errors || [] },
+  { kinds: ['inference_provider', 'inference_connection'], url: '/api/inference/import', say: (r) => [
+    r.imported && r.imported.providers && r.imported.providers.length ? `AI providers ${r.imported.providers.join(', ')}` : '',
+    r.imported && r.imported.connections && r.imported.connections.length ? `AI connections ${r.imported.connections.join(', ')}` : '',
+  ], errors: () => [] },
+  { kinds: ['data_provider'], url: '/api/data-providers/import', say: (r) => [r.imported && r.imported.length ? `market-data providers ${r.imported.join(', ')}` : ''], errors: () => [] },
+];
+
+/** Imports an `eztrading-config` file: brokerage types and accounts, AI providers and connections, market-data providers. */
+async function importConfigDoc(doc, name) {
+  const records = Array.isArray(doc.configs) ? doc.configs : null;
+  const groups = [];
+  for (const g of CONFIG_IMPORTS) {
+    let part = null;
+    if (records) {
+      const mine = records.filter((c) => g.kinds.includes(c && c.kind));
+      if (mine.length) part = { ...doc, configs: mine };
+    } else if (g.url.includes('brokers') && (doc.api || doc.mapping)) part = doc;
+    else if (g.url.includes('inference') && doc.provider && doc.model) part = doc;
+    if (part) groups.push([g, part]);
+  }
+  const other = records ? records.filter((c) => !CONFIG_IMPORTS.some((g) => g.kinds.includes(c && c.kind))) : [];
+  if (!groups.length) { say(`Nothing was imported: ${name} has no brokerage, AI or market-data records Studio can read here.`, 'err'); return; }
+  const names = groups.map(([g]) => (g.url.includes('brokers') ? 'brokerage' : g.url.includes('inference') ? 'AI' : 'market-data')).join(', ');
+  const ok = await choose({ title: `Import ${name}?`, text: `It holds ${names} records. Records with the same name are replaced.`, options: [{ id: 'import', label: 'Import', cls: 'primary' }] });
+  if (!ok) return;
+  const done = [];
+  const problems = [];
+  for (const [g, part] of groups) {
+    try {
+      const r = await api('POST', g.url, part);
+      done.push(...g.say(r).filter(Boolean));
+      problems.push(...g.errors(r));
+    } catch (e) { problems.push(e.message); }
+  }
+  if (other.length) problems.push(`skipped ${other.length} record(s) of other kinds (${[...new Set(other.map((c) => c && c.kind))].join(', ')})`);
+  if (done.length) say('Imported: ' + done.join('; ') + (problems.length ? '. Problems: ' + problems.join(' | ') : '.'), problems.length ? 'err' : 'ok');
+  else say('Nothing was imported: ' + (problems.join(' | ') || 'no records'), 'err');
+  await openSettings();
+}
+
 async function importSettings(file) {
   if (!file) return;
   let doc;
   try { doc = JSON.parse(await file.text()); } catch { say('That file is not JSON.', 'err'); return; }
+  if (doc && (doc.format === 'eztrading-config' || doc.api || doc.mapping || doc.provider)) { await importConfigDoc(doc, file.name); return; }
   const n = Object.keys((doc && doc.sections) || {}).length;
   const ok = await choose({ title: `Import ${file.name}?`, text: `It changes ${n} section(s): values are replaced and connections with the same name are edited. If any value is invalid, nothing is changed.`, options: [{ id: 'import', label: 'Import', cls: 'primary' }] });
   if (!ok) return;
@@ -1349,7 +1396,12 @@ function typeOf(s, id) { return s.types.find((t) => t.id === id); }
 function renderConnectionSection(s, body) {
   const list = settingsUi.data.sections[s.id].connections || [];
   if (!s.types.length) {
-    body.append(el('p', { className: 'muted', textContent: 'No connection types are available yet.' }));
+    body.append(el('p', { className: 'muted', textContent: 'No connection types are available yet. Studio has none built in: import a file that describes one, such as examples/brokers/alpaca.json or tradier.json from the project folder. The file can also bring its paper-trading account.' }));
+    if (settingsUi.data.editable) {
+      const pick = el('button', { type: 'button', className: 'btn primary', textContent: 'Import a file…' });
+      pick.addEventListener('click', () => $('set-import-file').click());
+      body.append(el('div', { className: 'row' }, pick));
+    }
     return;
   }
   const ul = el('ul', { className: 'conn-list' });
@@ -1735,7 +1787,7 @@ function renderBrokers() {
     if (c.missing_env && c.missing_env.length) li.append(el('div', { className: 'bw', textContent: 'Set in the server\'s environment: ' + c.missing_env.join(', ') }));
     ul.append(li);
   }
-  if (!b.list.length) ul.append(el('li', { className: 'muted', textContent: 'None yet. Import a brokerage file such as examples/brokers/tradier.json (ezt-studio --import, or POST /api/brokers/import), then add or edit accounts under Settings → Brokerage accounts; see docs/brokers.md.' }));
+  if (!b.list.length) ul.append(el('li', { className: 'muted', textContent: 'None yet. Import a brokerage file such as examples/brokers/tradier.json (Settings → Import JSON), then add or edit accounts under Settings → Brokerage accounts; see docs/brokers.md.' }));
 }
 
 async function toggleKill() {
