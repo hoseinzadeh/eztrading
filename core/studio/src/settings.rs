@@ -255,7 +255,7 @@ impl Field {
 }
 
 fn valid_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    !matches!(id, "export" | "import") && !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
 
 impl Field {
@@ -540,7 +540,141 @@ struct Data {
     secrets: BTreeMap<String, Map<String, Value>>,
 }
 
+impl Data {
+    fn from_stored(st: Stored) -> Data {
+        let mut data = Data::default();
+        if let Some(Value::Object(v)) = st.settings.get("values") {
+            for (sec, m) in v {
+                if let Value::Object(m) = m {
+                    data.values.insert(sec.clone(), m.clone());
+                }
+            }
+        }
+        if let Some(Value::Object(c)) = st.settings.get("connections") {
+            for (sec, list) in c {
+                let conns = list
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|c| {
+                                Some(StoredConn {
+                                    name: c.get("name")?.as_str()?.to_owned(),
+                                    kind: c.get("type")?.as_str()?.to_owned(),
+                                    values: c.get("values").and_then(Value::as_object).cloned().unwrap_or_default(),
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                data.connections.insert(sec.clone(), conns);
+            }
+        }
+        if let Value::Object(s) = st.secrets {
+            for (k, m) in s {
+                if let Value::Object(m) = m {
+                    data.secrets.insert(k, m);
+                }
+            }
+        }
+        data
+    }
+
+    fn to_stored(&self) -> Stored {
+        let mut values = Map::new();
+        for (sec, m) in &self.values {
+            let m = strip_nulls(m);
+            if !m.is_empty() {
+                values.insert(sec.clone(), Value::Object(m));
+            }
+        }
+        let mut conns = Map::new();
+        for (sec, list) in &self.connections {
+            if list.is_empty() {
+                continue;
+            }
+            conns.insert(sec.clone(), Value::Array(list.iter().map(|c| json!({ "name": c.name, "type": c.kind, "values": Value::Object(strip_nulls(&c.values)) })).collect()));
+        }
+        let mut secrets = Map::new();
+        for (k, m) in &self.secrets {
+            let m = strip_nulls(m);
+            if !m.is_empty() {
+                secrets.insert(k.clone(), Value::Object(m));
+            }
+        }
+        Stored { settings: json!({ "values": values, "connections": conns }), secrets: Value::Object(secrets) }
+    }
+}
+
+/// Everything Settings keeps, as two JSON documents a [`SettingsStore`] saves.
+///
+/// * `settings`: `{"values": {section: {key: value}}, "connections": {section: [{"name", "type",
+///   "values"}]}}`. Secret fields hold only `{"env": NAME}` references here, never a value.
+/// * `secrets`: `{bucket: {key: value}}` where a bucket is a section id, `section/connection`, or
+///   `@saved` for secrets saved by id. Keep this one encrypted or owner-only, and never log it.
+#[derive(Debug, Clone, Default)]
+pub struct Stored {
+    pub settings: Value,
+    pub secrets: Value,
+}
+
+/// Where Settings keeps its values. Studio uses [`FileStore`]; the platform database provides
+/// another so every server shares one configuration. `save` gets the whole state each time
+/// (it is small) and should replace what was there atomically.
+pub trait SettingsStore: Send + Sync {
+    fn load(&self) -> Result<Stored, String>;
+    fn save(&self, stored: &Stored) -> Result<(), String>;
+    /// Where the settings are, in words, e.g. "files in /ws/.studio" (no secrets).
+    fn describe(&self) -> String;
+}
+
+/// Settings in the workspace's `.studio/` folder: `settings.toml` for values and `secrets.toml`
+/// (owner-only, 0600) for secrets. The folder is owner-only and has a `.gitignore` of `*`.
+pub struct FileStore {
+    dir: PathBuf,
+}
+
+impl FileStore {
+    pub fn new(workspace: &Path) -> Result<FileStore, String> {
+        let dir = workspace.join(".studio");
+        create_private_dir(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        let gi = dir.join(".gitignore");
+        if !gi.exists() {
+            std::fs::write(&gi, "# Studio settings and secrets: never commit these.\n*\n").map_err(|e| format!("cannot write {}: {e}", gi.display()))?;
+        }
+        Ok(FileStore { dir })
+    }
+
+    fn read(&self, name: &str) -> Result<Value, String> {
+        let p = self.dir.join(name);
+        match std::fs::read_to_string(&p) {
+            Ok(t) => toml::from_str::<Value>(&t).map_err(|e| format!("{}: {e}", p.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
+            Err(e) => Err(format!("cannot read {}: {e}", p.display())),
+        }
+    }
+}
+
+impl SettingsStore for FileStore {
+    fn load(&self) -> Result<Stored, String> {
+        Ok(Stored { settings: self.read("settings.toml")?, secrets: self.read("secrets.toml")? })
+    }
+
+    fn save(&self, stored: &Stored) -> Result<(), String> {
+        let settings = toml::to_string(&stored.settings).map_err(|e| format!("cannot write the settings: {e}"))?;
+        let header = "# Studio settings. Edit in Studio (Settings) or here while Studio is stopped.\n# Secret values are kept in secrets.toml next to this file.\n\n";
+        write_private(&self.dir.join("settings.toml"), &format!("{header}{settings}"), false).map_err(|e| format!("cannot save the settings: {e}"))?;
+        let secrets = toml::to_string(&stored.secrets).map_err(|e| format!("cannot write the secrets: {e}"))?;
+        write_private(&self.dir.join("secrets.toml"), &format!("# Secret values entered in Studio. Owner-only (0600). Do not commit or share.\n\n{secrets}"), true)
+            .map_err(|e| format!("cannot save the secrets: {e}"))
+    }
+
+    fn describe(&self) -> String {
+        format!("files in {}", self.dir.display())
+    }
+}
+
 const MAX_CONNECTIONS: usize = 100;
+const EXPORT_FORMAT: &str = "eztrading-settings/1";
 /// The bucket in `secrets.toml` for saved secrets that code looks up by id (no section id can
 /// contain `@`).
 const SAVED: &str = "@saved";
@@ -565,7 +699,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 pub struct Settings {
     /// `None` keeps everything in memory (tests).
-    dir: Option<PathBuf>,
+    store: Option<Box<dyn SettingsStore>>,
     sections: RwLock<Vec<Section>>,
     testers: RwLock<HashMap<(String, String), Tester>>,
     listeners: RwLock<Vec<(String, Listener)>>,
@@ -579,57 +713,20 @@ pub struct Settings {
 
 impl Settings {
     /// Opens (creating if needed) `<workspace>/.studio/` and loads what is saved.
+    /// Settings kept in files in the workspace (see [`FileStore`]).
     pub fn open(workspace: &Path, env: EnvFn) -> Result<Arc<Self>, String> {
-        let dir = workspace.join(".studio");
-        create_private_dir(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-        let gi = dir.join(".gitignore");
-        if !gi.exists() {
-            std::fs::write(&gi, "# Studio settings and secrets: never commit these.\n*\n").map_err(|e| format!("cannot write {}: {e}", gi.display()))?;
-        }
-        let mut data = Data::default();
-        let read = |name: &str| -> Result<Value, String> {
-            let p = dir.join(name);
-            match std::fs::read_to_string(&p) {
-                Ok(t) => toml::from_str::<Value>(&t).map_err(|e| format!("{}: {e}", p.display())),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
-                Err(e) => Err(format!("cannot read {}: {e}", p.display())),
-            }
-        };
-        let settings = read("settings.toml")?;
-        if let Some(Value::Object(v)) = settings.get("values") {
-            for (sec, m) in v {
-                if let Value::Object(m) = m {
-                    data.values.insert(sec.clone(), m.clone());
-                }
-            }
-        }
-        if let Some(Value::Object(c)) = settings.get("connections") {
-            for (sec, list) in c {
-                let conns = list
-                    .as_array()
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|c| {
-                                Some(StoredConn {
-                                    name: c.get("name")?.as_str()?.to_owned(),
-                                    kind: c.get("type")?.as_str()?.to_owned(),
-                                    values: c.get("values").and_then(Value::as_object).cloned().unwrap_or_default(),
-                                })
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                data.connections.insert(sec.clone(), conns);
-            }
-        }
-        if let Value::Object(s) = read("secrets.toml")? {
-            for (k, m) in s {
-                if let Value::Object(m) = m {
-                    data.secrets.insert(k, m);
-                }
-            }
-        }
-        Ok(Arc::new(Self::with(Some(dir), data, env)))
+        Self::with_store(Box::new(FileStore::new(workspace)?), env)
+    }
+
+    /// Settings kept in any [`SettingsStore`], such as the platform database.
+    pub fn with_store(store: Box<dyn SettingsStore>, env: EnvFn) -> Result<Arc<Self>, String> {
+        let data = Data::from_stored(store.load()?);
+        Ok(Arc::new(Self::with(Some(store), data, env)))
+    }
+
+    /// Where the settings are kept, in words (for the page and the logs).
+    pub fn storage(&self) -> String {
+        self.store.as_ref().map_or("memory (not saved)".into(), |s| s.describe())
     }
 
     /// A store that is never written to disk.
@@ -637,9 +734,9 @@ impl Settings {
         Arc::new(Self::with(None, Data::default(), env))
     }
 
-    fn with(dir: Option<PathBuf>, data: Data, env: EnvFn) -> Self {
+    fn with(store: Option<Box<dyn SettingsStore>>, data: Data, env: EnvFn) -> Self {
         Self {
-            dir,
+            store,
             sections: RwLock::new(vec![]),
             testers: RwLock::new(HashMap::new()),
             listeners: RwLock::new(vec![]),
@@ -915,6 +1012,7 @@ impl Settings {
             "restart_pending": lock(&self.restart_pending).iter().cloned().collect::<Vec<_>>(),
             "schema": sections,
             "sections": out,
+            "storage": self.storage(),
             "saved_secrets": data.secrets.get(SAVED).map(|m| m.keys().cloned().collect::<Vec<_>>()).unwrap_or_default(),
         })
     }
@@ -1040,6 +1138,95 @@ impl Settings {
         drop(data);
         self.notify(section);
         Ok(json!({ "ok": true }))
+    }
+
+    // ---- JSON files ------------------------------------------------------------
+
+    /// Everything saved, as a JSON document to keep in a file or move to another installation:
+    /// `{"format": "eztrading-settings/1", "sections": {id: {"values": {…}} or {"connections":
+    /// [{"name", "type", "values"}]}}}`. Secret values are never included; a secret that reads an
+    /// environment variable is written as `"${NAME}"`. Command-line values are not included.
+    pub fn export(&self) -> Value {
+        let sections = self.sections.read().unwrap_or_else(|p| p.into_inner()).clone();
+        let data = lock(&self.data);
+        let refs = |m: Option<&Map<String, Value>>| -> Map<String, Value> {
+            m.map(|m| m.iter().filter(|(_, v)| !v.is_null()).map(|(k, v)| (k.clone(), env_ref(v).map_or_else(|| v.clone(), |n| Value::String(format!("${{{n}}}"))))).collect()).unwrap_or_default()
+        };
+        let mut out = Map::new();
+        for sec in &sections {
+            match &sec.kind {
+                SectionKind::Single { .. } => {
+                    let v = refs(data.values.get(&sec.id));
+                    if !v.is_empty() {
+                        out.insert(sec.id.clone(), json!({ "values": v }));
+                    }
+                }
+                SectionKind::Connections { .. } => {
+                    let list: Vec<Value> = data.connections.get(&sec.id).into_iter().flatten().map(|c| json!({ "name": c.name, "type": c.kind, "values": refs(Some(&c.values)) })).collect();
+                    if !list.is_empty() {
+                        out.insert(sec.id.clone(), json!({ "connections": list }));
+                    }
+                }
+            }
+        }
+        json!({ "format": EXPORT_FORMAT, "sections": out })
+    }
+
+    /// Reads a document in the [`Settings::export`] format (secrets may be given as values or
+    /// `${NAME}`). Values are merged: a section's values are changed, a connection is added or,
+    /// if one has its name, edited. Every value is checked as if typed on the page, and nothing is
+    /// kept unless all of it is valid. Sections this installation doesn't have are skipped and
+    /// listed in the answer.
+    pub fn import(&self, doc: &Value) -> Res<Value> {
+        if let Some(f) = doc.get("format").and_then(Value::as_str) {
+            if f != EXPORT_FORMAT {
+                return Err(SettingsError::Invalid(format!("this file is in the format `{f}`; Studio reads `{EXPORT_FORMAT}`")));
+            }
+        }
+        let sections = doc.get("sections").and_then(Value::as_object).ok_or_else(|| SettingsError::Invalid("the file needs a `sections` object".into()))?;
+        let before = lock(&self.data).clone();
+        let (mut changed, mut added, mut skipped) = (vec![], vec![], vec![]);
+        let result = (|| -> Res<()> {
+            for (id, body) in sections {
+                if self.section(id).is_err() {
+                    skipped.push(id.clone());
+                    continue;
+                }
+                let err = |e: SettingsError| match e {
+                    SettingsError::Invalid(m) | SettingsError::Conflict(m) | SettingsError::NotFound(m) => SettingsError::Invalid(format!("{id}: {m}")),
+                    other => other,
+                };
+                if let Some(values) = body.get("values").and_then(Value::as_object) {
+                    self.update(id, values).map_err(err)?;
+                    changed.push(id.clone());
+                }
+                for c in body.get("connections").and_then(Value::as_array).into_iter().flatten() {
+                    let name = c.get("name").and_then(Value::as_str).ok_or_else(|| SettingsError::Invalid(format!("{id}: a connection needs a `name`")))?;
+                    let kind = c.get("type").and_then(Value::as_str).ok_or_else(|| SettingsError::Invalid(format!("{id}/{name}: a connection needs a `type`")))?;
+                    let values = c.get("values").and_then(Value::as_object).cloned().unwrap_or_default();
+                    if self.connection(id, name).is_some() {
+                        self.update_connection(id, name, Some(kind), None, &values).map_err(err)?;
+                        changed.push(format!("{id}/{name}"));
+                    } else {
+                        self.add_connection(id, name, kind, &values).map_err(err)?;
+                        added.push(format!("{id}/{name}"));
+                    }
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            // all or nothing
+            let mut data = lock(&self.data);
+            self.save(&before)?;
+            *data = before;
+            drop(data);
+            for id in sections.keys() {
+                self.notify(id);
+            }
+            return Err(e);
+        }
+        Ok(json!({ "ok": true, "changed": changed, "added": added, "skipped": skipped }))
     }
 
     // ---- saved secrets ---------------------------------------------------------
@@ -1177,34 +1364,8 @@ impl Settings {
     }
 
     fn save(&self, data: &Data) -> Res<()> {
-        let Some(dir) = &self.dir else { return Ok(()) };
-        let mut values = Map::new();
-        for (sec, m) in &data.values {
-            let m = strip_nulls(m);
-            if !m.is_empty() {
-                values.insert(sec.clone(), Value::Object(m));
-            }
-        }
-        let mut conns = Map::new();
-        for (sec, list) in &data.connections {
-            if list.is_empty() {
-                continue;
-            }
-            conns.insert(sec.clone(), Value::Array(list.iter().map(|c| json!({ "name": c.name, "type": c.kind, "values": Value::Object(strip_nulls(&c.values)) })).collect()));
-        }
-        let mut secrets = Map::new();
-        for (k, m) in &data.secrets {
-            let m = strip_nulls(m);
-            if !m.is_empty() {
-                secrets.insert(k.clone(), Value::Object(m));
-            }
-        }
-        let settings = toml::to_string(&json!({ "values": values, "connections": conns })).map_err(|e| SettingsError::Internal(format!("cannot write the settings: {e}")))?;
-        let header = "# Studio settings. Edit in Studio (Settings) or here while Studio is stopped.\n# Secret values are kept in secrets.toml next to this file.\n\n";
-        write_private(&dir.join("settings.toml"), &format!("{header}{settings}"), false).map_err(|e| SettingsError::Internal(format!("cannot save the settings: {e}")))?;
-        let secrets = toml::to_string(&Value::Object(secrets)).map_err(|e| SettingsError::Internal(format!("cannot write the secrets: {e}")))?;
-        write_private(&dir.join("secrets.toml"), &format!("# Secret values entered in Studio. Owner-only (0600). Do not commit or share.\n\n{secrets}"), true)
-            .map_err(|e| SettingsError::Internal(format!("cannot save the secrets: {e}")))
+        let Some(store) = &self.store else { return Ok(()) };
+        store.save(&data.to_stored()).map_err(|e| SettingsError::Internal(format!("cannot save the settings: {e}")))
     }
 }
 
@@ -1636,5 +1797,68 @@ mod tests {
         assert_eq!((j["credentials"]["token"].clone(), j["limits"]["max_order_value"].clone()), (json!("tok-12345"), json!(2000.0)));
         assert!(!s.view().to_string().contains("tok-12345"));
         assert!(Field::from_json(&json!({ "key": "a..b" })).is_err());
+    }
+
+    #[derive(Clone, Default)]
+    struct SharedStore(Arc<Mutex<Stored>>);
+    impl SettingsStore for SharedStore {
+        fn load(&self) -> Result<Stored, String> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+        fn save(&self, st: &Stored) -> Result<(), String> {
+            *self.0.lock().unwrap() = st.clone();
+            Ok(())
+        }
+        fn describe(&self) -> String {
+            "a test store".into()
+        }
+    }
+
+    #[test]
+    fn any_store_can_hold_the_settings() {
+        let store = SharedStore::default();
+        let s = Settings::with_store(Box::new(store.clone()), env_of(&[])).unwrap();
+        sample(&s);
+        s.update("limits", &obj(json!({ "max_running": 4, "token": "tok-1234" }))).unwrap();
+        let st = store.0.lock().unwrap().clone();
+        assert!(!st.settings.to_string().contains("tok-1234") && st.secrets.to_string().contains("tok-1234"));
+        let again = Settings::with_store(Box::new(store), env_of(&[])).unwrap();
+        sample(&again);
+        assert_eq!((again.int("limits", "max_running"), again.str("limits", "token")), (4, "tok-1234".to_owned()));
+        assert_eq!(again.storage(), "a test store");
+    }
+
+    #[test]
+    fn export_leaves_secrets_out_and_import_is_all_or_nothing() {
+        let s = Settings::in_memory(env_of(&[("KEY", "from-env")]));
+        sample(&s);
+        s.update("limits", &obj(json!({ "max_running": 5, "token": "tok-1234" }))).unwrap();
+        s.add_connection("data", "td", "rest", &obj(json!({ "base_url": "https://a.example", "api_key": "${KEY}" }))).unwrap();
+        s.add_connection("data", "ws1", "ws", &obj(json!({ "url": "wss://w.example", "api_key": "k-5678" }))).unwrap();
+        let doc = s.export();
+        let text = doc.to_string();
+        assert!(!text.contains("tok-1234") && !text.contains("k-5678") && !text.contains("from-env"), "{text}");
+        assert!(text.contains("${KEY}"));
+
+        let t = Settings::in_memory(env_of(&[("KEY", "from-env")]));
+        sample(&t);
+        let r = t.import(&doc).unwrap();
+        assert_eq!(r["added"], json!(["data/td", "data/ws1"]));
+        assert_eq!(t.int("limits", "max_running"), 5);
+        assert_eq!(t.connection("data", "td").unwrap().str("api_key"), "from-env");
+        // importing again edits by name; an unknown section is skipped
+        let mut again = doc.clone();
+        again["sections"]["limits"]["values"]["max_running"] = json!(6);
+        again["sections"]["nope"] = json!({ "values": {} });
+        let r = t.import(&again).unwrap();
+        assert_eq!((t.int("limits", "max_running"), r["skipped"].clone()), (6, json!(["nope"])));
+        // one bad value: nothing changes
+        let bad = json!({ "sections": {
+            "limits": { "values": { "max_running": 7 } },
+            "data": { "connections": [{ "name": "new", "type": "rest", "values": { "base_url": "not a url" } }] } } });
+        assert!(t.import(&bad).is_err());
+        assert_eq!(t.int("limits", "max_running"), 6);
+        assert!(t.connection("data", "new").is_none());
+        assert!(t.import(&json!({ "format": "other/9", "sections": {} })).is_err());
     }
 }

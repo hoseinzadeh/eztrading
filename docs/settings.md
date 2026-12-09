@@ -33,6 +33,23 @@ sections are waiting for a restart. Everything else applies at once.
 
 The defaults are the values that used to be in the code, so an existing setup behaves the same.
 
+## Where settings are kept, and JSON files
+
+Settings go through one storage interface, `SettingsStore` (`load` and `save` of two JSON
+documents: the values, and the secrets kept apart). Studio uses `FileStore`, files in the
+workspace's `.studio/` folder, until the platform database provides its own store; then
+`Settings::with_store(store, env)` keeps every section and secret in the database, and only the
+database's own connection stays in `system.toml` and the environment. The page shows where its
+settings are kept.
+
+**Export JSON** downloads every saved value as `eztrading-settings.json`
+(`{"format": "eztrading-settings/1", "sections": {...}}`). Secret values are never in it; a
+secret that reads an environment variable is written as `"${NAME}"`. **Import JSON** loads such
+a file: values are replaced, connections with the same name are edited and new ones added. Every
+value is checked as if typed on the page and, if any is invalid, nothing changes. Sections this
+Studio doesn't have are skipped and listed. A file you write by hand may give secrets as values;
+they are stored like secrets typed on the page.
+
 ## Secrets
 
 Fields of kind `secret` (API keys, passwords, tokens) are handled differently from everything else:
@@ -85,6 +102,8 @@ changes, because they use the saved secrets to contact other services.
 | `POST /api/settings/{section}/connections/{name}/test` | Test a saved connection |
 | `PUT /api/settings/saved-secrets/{id}` `{value}` | Save a secret by id (1 to 40 letters, digits, `-` or `_`) |
 | `DELETE /api/settings/saved-secrets/{id}` | Remove a saved secret |
+| `GET /api/settings/export` | Every saved value as JSON, without secret values (needs the token like a change) |
+| `POST /api/settings/import` `{format?, sections}` | Merge a JSON file in, all or nothing |
 
 Errors: 400 for an invalid value, 403 without permission, 404 for an unknown section or
 connection, 409 for a duplicate name.

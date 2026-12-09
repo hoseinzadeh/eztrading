@@ -162,6 +162,9 @@ pub fn configure(cfg: &mut web::ServiceConfig, state: web::Data<AppState>) {
                 .route("/api/live/{id}/limits", web::put().to(live_limits))
                 .route("/api/live/{id}/{action}", web::post().to(live_action))
                 .route("/api/settings", web::get().to(settings_get))
+                // before `{section}`: these names are taken, no section may use them
+                .route("/api/settings/export", web::get().to(settings_export))
+                .route("/api/settings/import", web::post().to(settings_import))
                 // `saved-secrets` can't be a section id (ids have no `-`)
                 .route("/api/settings/saved-secrets/{id}", web::put().to(secret_put))
                 .route("/api/settings/saved-secrets/{id}", web::delete().to(secret_remove))
@@ -582,6 +585,21 @@ async fn settings_remove(state: web::Data<AppState>, req: actix_web::HttpRequest
     Ok(HttpResponse::Ok().json(r))
 }
 
+/// Every saved value as JSON, never a secret's value (see `Settings::export`).
+async fn settings_export(state: web::Data<AppState>, req: actix_web::HttpRequest) -> ApiResult {
+    // guarded like a change: the file names every connection and address
+    may_write(&state, &req)?;
+    Ok(HttpResponse::Ok().insert_header((header::CONTENT_DISPOSITION, "attachment; filename=\"eztrading-settings.json\"")).json(state.settings.export()))
+}
+
+async fn settings_import(state: web::Data<AppState>, req: actix_web::HttpRequest, body: web::Json<Value>) -> ApiResult {
+    may_write(&state, &req)?;
+    let settings = state.settings.clone();
+    let doc = body.into_inner();
+    let r = web::block(move || settings.import(&doc)).await.map_err(|e| ApiError::internal(e.to_string()))?.map_err(settings_err)?;
+    Ok(HttpResponse::Ok().json(r))
+}
+
 #[derive(Deserialize)]
 struct SecretBody {
     value: String,
@@ -977,6 +995,19 @@ mod tests {
         assert!(text.contains("broker-token") && !text.contains("tok-very-secret"));
         let r = atest::call_service(&app, atest::TestRequest::delete().uri("/api/settings/saved-secrets/broker-token").insert_header((header::HOST, "127.0.0.1:8787")).to_request()).await;
         assert_eq!(r.status(), StatusCode::OK);
+
+        // export leaves secret values out; import merges and checks every value
+        let ex = atest::TestRequest::get().uri("/api/settings/export").insert_header((header::HOST, "127.0.0.1:8787")).to_request();
+        let doc: Value = atest::call_and_read_body_json(&app, ex).await;
+        assert_eq!(doc["sections"]["limits"]["values"]["max_running"], 3);
+        assert!(!doc.to_string().contains("sk-very-secret"));
+        let imp = |body: Value| atest::TestRequest::post().uri("/api/settings/import").insert_header((header::HOST, "127.0.0.1:8787")).set_json(body).to_request();
+        let r = atest::call_service(&app, imp(json!({"sections": {"limits": {"values": {"max_running": 4}}}}))).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let r = atest::call_service(&app, imp(json!({"sections": {"limits": {"values": {"max_running": -1}}}}))).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let v: Value = atest::call_and_read_body_json(&app, get("/api/settings").to_request()).await;
+        assert_eq!(v["sections"]["limits"]["values"]["max_running"]["value"], 4);
     }
 
     #[actix_web::test]

@@ -43,7 +43,7 @@ function el(tag, props, ...children) {
 async function api(method, path, body) {
   const headers = body === undefined ? {} : { 'Content-Type': 'application/json' };
   // A Studio that listens beyond loopback can require a token to change settings.
-  const token = path.startsWith('/api/settings') && method !== 'GET' ? sessionStorage.getItem('ezt-settings-token') : null;
+  const token = path.startsWith('/api/settings') && (method !== 'GET' || path === '/api/settings/export') ? sessionStorage.getItem('ezt-settings-token') : null;
   if (token) headers['X-Settings-Token'] = token;
   const res = await fetch(path, {
     method,
@@ -1040,8 +1040,38 @@ async function openSettings(sectionId) {
   renderSettings();
 }
 
+async function exportSettings() {
+  try {
+    const doc = await api('GET', '/api/settings/export');
+    const url = URL.createObjectURL(new Blob([JSON.stringify(doc, null, 2) + '\n'], { type: 'application/json' }));
+    const a = el('a', { href: url, download: 'eztrading-settings.json' });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    say('Exported. Secret values are not in the file; add them again where you import it, or use ${NAME}.', 'ok');
+  } catch (e) { say(e.message, 'err'); }
+}
+
+async function importSettings(file) {
+  if (!file) return;
+  let doc;
+  try { doc = JSON.parse(await file.text()); } catch { say('That file is not JSON.', 'err'); return; }
+  const n = Object.keys((doc && doc.sections) || {}).length;
+  const ok = await choose({ title: `Import ${file.name}?`, text: `It changes ${n} section(s): values are replaced and connections with the same name are edited. If any value is invalid, nothing is changed.`, options: [{ id: 'import', label: 'Import', cls: 'primary' }] });
+  if (!ok) return;
+  try {
+    const r = await api('POST', '/api/settings/import', doc);
+    const parts = [r.added.length ? `added ${r.added.join(', ')}` : '', r.changed.length ? `changed ${r.changed.join(', ')}` : '', r.skipped.length ? `skipped ${r.skipped.join(', ')} (not in this Studio)` : ''].filter(Boolean);
+    say('Imported: ' + (parts.join('; ') || 'nothing to change') + '.', 'ok');
+    await openSettings();
+  } catch (e) { say('Nothing was imported: ' + e.message, 'err'); }
+}
+
 function renderSettingsBanner() {
   const d = settingsUi.data;
+  $('set-storage').textContent = d.storage || 'this workspace';
+  $('set-file-row').hidden = !d.editable;
   const box = $('set-banner');
   box.textContent = '';
   if (d.restart_pending.length) box.append(el('div', { className: 'warn-box', textContent: `Restart Studio to apply the changes to: ${d.restart_pending.join(', ')}.` }));
@@ -2128,6 +2158,9 @@ function wire() {
   $('view-cluster').addEventListener('click', () => setView('cluster'));
   $('btn-cluster-deploy').addEventListener('click', openClusterDeploy);
   $('view-settings').addEventListener('click', () => setView('settings'));
+  $('set-export').addEventListener('click', exportSettings);
+  $('set-import').addEventListener('click', () => $('set-import-file').click());
+  $('set-import-file').addEventListener('change', (e) => { importSettings(e.target.files[0]); e.target.value = ''; });
   $('conn-form').addEventListener('submit', saveConnection);
   $('cn-type').addEventListener('change', renderConnectionFields);
   $('cn-test').addEventListener('click', testConnection);
