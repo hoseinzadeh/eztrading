@@ -62,7 +62,13 @@ impl Struct {
                                 ),
                                 None,
                             )),
-                            Box::new(val),
+                            // the default as the parameter's type, so both branches agree
+                            Box::new(Expr::Ident(
+                                Token::from(
+                                    format!("{}({})", v.ty.header().print("").trim(), val.header().print("").trim()).as_str(),
+                                ),
+                                None,
+                            )),
                         )),
                     )))
                 } else if let Some(val) = &v.value {
@@ -356,7 +362,8 @@ impl Compile for Struct {
         if self.is_model {
             lines = lines << "uint32_t __run_id;" << NewLine
                     << "Scheduler *__scheduler;" << NewLine
-                    << "std::vector<Worker*> workers;" << NewLine;
+                    << "std::vector<Worker*> workers;" << NewLine
+                    << "std::mutex workers_m;" << NewLine;
         }
 
         for f in &self.scope.defs {
@@ -391,7 +398,9 @@ impl Compile for Struct {
                     }
                 }
                 lines = lines << ");" << NewLine
-                        << "machine->workers.push_back(__" << fname << "_process);" << NewLine
+                        << "{ std::lock_guard<std::mutex> __lock(machine->workers_m); machine->workers.push_back(__" << fname << "_process); }" << NewLine
+                        // a process launched after the run failed stops at once
+                        << "if (machine->failed()) __" << fname << "_process->stop();" << NewLine
                         << "}" << NewLine
                         << "static void work(" << &self.ident << " *process";
                 for (arg, ty) in &func.args {
@@ -422,7 +431,7 @@ impl Compile for Struct {
                     Token::from(format!("\"{}\"", v.ident.as_str()).as_str())
                 };
                 lines = lines << "param = __contents::param(\"" << v.ident.as_str() << "\", " << &name << ");" << NewLine
-                    << "param.type = \"" << v.ty.header() << "\";" << NewLine
+                    << "param.type = \"" << v.ty.header().print("").trim().replace("sml::Text", "string") << "\";" << NewLine
                     << "param.value = __contents::mk_any<" << v.ty.header() << ">(" << if let Some(expr) = v.value.as_ref() {
                         expr.source("")
                     } else {
@@ -442,8 +451,15 @@ impl Compile for Struct {
             lines = lines << "return machine;" << NewLine
                     << "}" << NewLine
                     << "void die() {" << NewLine
+                    << "std::lock_guard<std::mutex> __lock(workers_m);" << NewLine
                     << "for (Worker *worker: workers) {" << NewLine
                     << "worker->die();" << NewLine
+                    << "}" << NewLine
+                    << "}" << NewLine
+                    << "void stop_all() override {" << NewLine
+                    << "std::lock_guard<std::mutex> __lock(workers_m);" << NewLine
+                    << "for (Worker *worker: workers) {" << NewLine
+                    << "worker->stop();" << NewLine
                     << "}" << NewLine
                     << "}" << NewLine;
         }

@@ -193,6 +193,9 @@ impl Var {
             self.ty.or("uint8_t")
         } else if self.val_is_signal {
             self.ty.or("auto&")
+        } else if matches!(self.value, Some(Expr::Vec(_))) {
+            // `let xs = {1, 2}`: a list, not a C++ initializer_list
+            self.ty.or("sml::List")
         } else {
             self.ty.or("auto")
         };

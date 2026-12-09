@@ -15,6 +15,7 @@
 
 pub mod chat;
 pub mod client;
+pub mod engine;
 pub mod gate;
 pub mod registry;
 pub mod runtime;

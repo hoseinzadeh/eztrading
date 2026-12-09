@@ -512,6 +512,8 @@ impl Compile for Path {
     fn header(&self) -> Lines {
         let lines = Lines::new();
         match self {
+            // SML's `string` is the runtime's text type (std::string with SML's methods)
+            Path::Ident(t) if t.as_str() == "string" => lines << "sml::Text",
             Path::Ident(t) => lines << t,
             Path::Spec(t, v) => {
                 lines << t << "<" << v.iter().map(|ty| ty.header()).collect::<Lines>().join(", ") << ">"

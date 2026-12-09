@@ -1,0 +1,26 @@
+// Parity example: indicators, offsets and crossings. A wake is skipped until every
+// indicator it reads has enough bars, in Studio and in the compiled engine alike.
+use std::*;
+
+machine Indicators {
+    param sym: Symbol = "TEST" as "Symbol";
+
+    init { launch (p, A); launch (q, A); }
+
+    process p {
+        state A: goto A {
+            printf("%s %s %.4f %.4f %s %s %s", Tickers[sym].sma(5), Tickers[sym].change(3), Tickers[sym].ema(5), Tickers[sym].stddev(4),
+                   Tickers[sym].highest(5), Tickers[sym].lowest(5), Tickers[sym].sma(5)[-1]);
+            printf("%.6f %.6f %.3f %s", Tickers[sym].rsi(14), Tickers[sym].atr(14), Tickers[sym].pct_change(2), bar_index());
+        }
+    }
+
+    process q {
+        state A: goto A {
+            if crosses_above(Tickers[sym], 104.5) { printf("price up"); }
+            if crosses_below(Tickers[sym], 104.5) { printf("price down"); }
+            if crosses_above(Tickers[sym].sma(2), Tickers[sym].sma(4)) { printf("fast above slow"); }
+            if crosses_below(Tickers[sym].sma(2), Tickers[sym].sma(4)) { printf("fast below slow"); }
+        }
+    }
+}

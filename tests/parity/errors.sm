@@ -1,0 +1,22 @@
+// Parity example: runaway recursion stops the whole strategy with the same message, so the
+// other process (q) does not run again after the error either.
+use std::*;
+
+fn f(n: int) -> int {
+    return f(n + 1);
+}
+
+machine Errors {
+    param sym: Symbol = "TEST" as "Symbol";
+
+    init { launch (p, A); launch (q, A); }
+
+    process p {
+        state A: goto B { printf("before"); }
+        state B: goto B { f(0); }
+    }
+
+    process q {
+        state A: goto A { printf("q %s", bar_index()); }
+    }
+}

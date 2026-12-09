@@ -4,9 +4,7 @@
 #include <chrono>
 #include <cstring>
 
-template <class T>
-using Vec = std::vector<T>;
-
+// `Vec`, SML's list type, is defined in sml.h.
 
 /// @brief This vector class can be used between processes and reconstruct from
 /// the shared memory. It can also reconstruct from a Rust Vec object. This is

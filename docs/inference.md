@@ -188,6 +188,25 @@ them with a run with AI off.
 * A call holds up the deployment's next bar until it is answered or times out,
   so keep `timeout_secs` well below the bar interval.
 
+## The compiled engine
+
+A compiled strategy asks its AI questions through one hook, so the engine never
+knows which provider answers:
+
+```c
+void ezt_set_inference(int (*ask)(void *ctx, const char *conn, const char *system,
+                                  const char *prompt, void *sink,
+                                  void (*write)(void *sink, const char *s, size_t n)),
+                       void *ctx);   // ask returns 0 answered, 1 failed (fallback), 2 fatal
+void ezt_ai_set_stopped(int stopped); // the kill switch: no call is made while it is on
+```
+
+`ezt_inference::engine::EngineBridge` turns any `Inference` (live, recording,
+replay, cache, scripted) into that hook, so the engine gets the same
+connections, limits, recorded answers and kill switch as Studio. With no hook
+installed (a backtest) every call gets its fallback. The connections themselves
+come from the configuration store, never from the engine.
+
 ## Tests
 
 In a `.test.json` case, `"ai_answers": [{"match": "text in the question",

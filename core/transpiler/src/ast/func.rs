@@ -149,11 +149,10 @@ impl Compile for Func {
             Lines::new()
         } else {
             match self {
-                Func::Cons(f)
-                | Func::Fn(f)
-                | Func::Index(f)
-                | Func::Static(f) => f.source(ns),
-                Func::Const(f) => f.source(&format!("{}|const", ns)),
+                Func::Cons(f) | Func::Index(f) => f.source(ns),
+                // a function guards against runaway recursion (32 calls deep, like Studio)
+                Func::Fn(f) | Func::Static(f) => f.source_guarded(ns),
+                Func::Const(f) => f.source_guarded(&format!("{}|const", ns)),
                 Func::Event(f) => f.source(ns),
                 Func::Process(f) => f.source(ns),
             }
@@ -235,18 +234,7 @@ impl Compile for Fn {
     }
 
     fn source(&self, ns: &str) -> Lines {
-        if self.is_directive { return Lines::new() }
-        let mut lines = Lines::new();
-        let parts: Vec<&str> = ns.split("|").collect();
-        let mut renamed = self.clone();
-        renamed.ident.ident = format!("{}{}", parts[0], self.ident.ident);
-        lines = lines << renamed.header()
-            << self.initializers.as_str()
-            << if parts.len() == 2 {" const {"} else {" {"} << NewLine
-            << self.block.source(ns) << NewLine
-            << "}";
-        lines
-        
+        self.source_with(ns, false)
     }
 
     fn specialize(mut self, generics: &mut HashMap<Token, Type>, ns: &NameSpace) -> Self {
@@ -293,6 +281,7 @@ impl Compile for ProcFn {
             .map(|(name, ty)| ty.header() << " " << name)
             .collect::<Lines>().join(", ") << ") {" << NewLine
             << "auto *__current_process__ = __" << &self.func.ident << "_process;" << NewLine
+            << "try {" << NewLine
             << self.func.block.source(ns) << NewLine;
         if let Some(int) = &self.func.interval {
             if !int.is_continual() {
@@ -315,28 +304,38 @@ impl Compile for ProcFn {
             << "snprintf(__cache_filepath, 128, \"" << ns.replace("::", "_") << &self.func.ident << "_%u\", __run_id);" << NewLine
             << "__load_state(__cache_filepath);" << NewLine
             << "while (__current_process__->is_running()) {" << NewLine
-            <<    "__current_process__->acquire();" << NewLine;
+            <<    "__current_process__->acquire();" << NewLine
+            // another process stopped the run while this one waited: hand back and exit
+            <<    "if (!__current_process__->is_running()) { __current_process__->notify(); break; }" << NewLine;
 
         if let Some(int) = &self.func.interval {
             if !int.is_continual() {
                 lines = lines <<  "__current_process__->set_next_cycle(" << int.source("") << ");" << NewLine;
             }
         }
-        lines = lines <<    "switch (__current_process__->state) {" << NewLine;
+        // An indicator without enough bars skips the wake (as in Studio); any other error is
+        // reported and stops the whole run, as in Studio.
+        lines = lines << "try {" << NewLine
+            <<    "switch (__current_process__->state) {" << NewLine;
         for state in self.func.block.states() {
             lines += state.source(self.func.ident.as_str());
         }
-        // todo!("interval?");
+        let catch = format!(
+            "}} catch (const sml::NoHistory &) {{\n}} catch (const std::exception &__e) {{\nsml::report(\"process {}\", __e.what());\n__current_process__->stop();\nthis->fail(__e.what());\n}}\n",
+            self.func.ident.as_str()
+        );
         if resubmit {
-            lines << "}" << NewLine
+            lines << "}" << NewLine << catch.as_str()
                 << "__current_process__->resubmit();" << NewLine
                 << "}" << NewLine
+                << catch.as_str()
                 << "}"
         } else {
-            lines << "}" << NewLine
+            lines << "}" << NewLine << catch.as_str()
                 << "__save_state(__cache_filepath); // TODO: store all variables into a file" << NewLine
                 << "__current_process__->notify();" << NewLine
                 << "}" << NewLine
+                << catch.as_str()
                 << "}"
         }
     }
@@ -578,5 +577,28 @@ impl Compile for Event {
 
     fn goto_def(&self) -> Option<Token> {
         self.func.goto_def()
+    }
+}
+impl Fn {
+    /// The function's C++ source, with a recursion guard (see `sml::CallDepth`).
+    pub fn source_guarded(&self, ns: &str) -> Lines {
+        self.source_with(ns, true)
+    }
+
+    fn source_with(&self, ns: &str, guarded: bool) -> Lines {
+        if self.is_directive {
+            return Lines::new();
+        }
+        let mut lines = Lines::new();
+        let parts: Vec<&str> = ns.split("|").collect();
+        let mut renamed = self.clone();
+        renamed.ident.ident = format!("{}{}", parts[0], self.ident.ident);
+        lines = lines << renamed.header()
+            << self.initializers.as_str()
+            << if parts.len() == 2 {" const {"} else {" {"} << NewLine;
+        if guarded {
+            lines = lines << "sml::CallDepth __depth;" << NewLine;
+        }
+        lines << self.block.source(ns) << NewLine << "}"
     }
 }
