@@ -145,6 +145,15 @@ fn route(st: &Arc<Mutex<State>>, method: &str, path: &str, query: &BTreeMap<Stri
                 None => (200, json!({"quotes": {"unmatched_symbols": {"symbol": sym}}})),
             }
         }
+        ("GET", "/v1/markets/options/expirations") => match query.get("symbol").map(String::as_str) {
+            Some("SPY") => (200, json!({"expirations": {"date": ["2025-01-17", "2025-02-21", "2025-01-10"]}})),
+            Some("ONE") => (200, json!({"expirations": {"date": "2025-01-17"}})),
+            _ => (200, json!({"expirations": "null"})),
+        },
+        ("GET", "/v1/markets/options/strikes") => match (query.get("symbol").map(String::as_str), query.get("expiration").map(String::as_str)) {
+            (Some("SPY"), Some("2025-01-17")) => (200, json!({"strikes": {"strike": [490.0, 495.0, 500.0, 505.0, 510.0]}})),
+            _ => (200, json!({"strikes": "null"})),
+        },
         ("GET", p) if p == format!("{acct}/balances") => (
             200,
             json!({"balances": {"total_cash": 10000.0, "total_equity": 12000.0, "account_type": "margin", "margin": {"stock_buying_power": 20000.0, "option_buying_power": 10000.0}}}),
@@ -274,7 +283,7 @@ fn spreads_send_indexed_legs_with_a_net_price() {
     let mut b = m.broker();
     let spread = MultiLegRequest {
         underlying: "SPY".into(),
-        legs: vec![Leg { symbol: CALL.into(), side: Side::Buy, qty: 1.0 }, Leg { symbol: CALL2.into(), side: Side::Sell, qty: 1.0 }],
+        legs: vec![Leg::new(CALL, Side::Buy, 1.0), Leg::new(CALL2, Side::Sell, 1.0)],
         price: NetPrice::Debit { price: 2.35 },
         tif: Tif::Gtc,
         client_id: "dep-7".into(),
@@ -293,7 +302,7 @@ fn spreads_send_indexed_legs_with_a_net_price() {
     m.hold(CALL, 1.0, 500.0);
     m.hold(CALL2, -1.0, -260.0);
     let close = MultiLegRequest {
-        legs: vec![Leg { symbol: CALL.into(), side: Side::Sell, qty: 1.0 }, Leg { symbol: CALL2.into(), side: Side::Buy, qty: 1.0 }],
+        legs: vec![Leg::new(CALL, Side::Sell, 1.0), Leg::new(CALL2, Side::Buy, 1.0)],
         price: NetPrice::Credit { price: 4.0 },
         client_id: "dep-8".into(),
         ..spread
@@ -374,7 +383,7 @@ fn the_guard_prices_options_per_contract_and_blocks_uncovered_shorts() {
     assert_eq!(g.place_order(&req(CALL2, Side::Sell, 1.0, Kind::Market, "c")).unwrap_err().kind, ErrorKind::Blocked);
     let spread = |id: &str, short_qty: f64| MultiLegRequest {
         underlying: "SPY".into(),
-        legs: vec![Leg { symbol: CALL.into(), side: Side::Buy, qty: 1.0 }, Leg { symbol: CALL2.into(), side: Side::Sell, qty: short_qty }],
+        legs: vec![Leg::new(CALL, Side::Buy, 1.0), Leg::new(CALL2, Side::Sell, short_qty)],
         price: NetPrice::Debit { price: 2.0 },
         tif: Tif::Day,
         client_id: id.into(),
@@ -400,4 +409,25 @@ fn the_shipped_files_parse_as_tradier_connections() {
         assert_eq!((c.env_names(), c.environment()), (env_names.iter().map(|s| s.to_string()).collect::<Vec<_>>(), environment));
         assert!(c.limits().max_order_value.is_some() && c.limits().max_position_value.is_some());
     }
+}
+
+#[test]
+fn expirations_and_strikes_come_from_the_option_endpoints() {
+    let m = Mock::start();
+    let mut b = m.broker();
+    let e = b.option_expirations("SPY").unwrap();
+    assert_eq!(e, ["2025-01-17", "2025-02-21", "2025-01-10"]);
+    assert_eq!(b.option_expirations("ONE").unwrap(), ["2025-01-17"], "a single date is not a list");
+    assert!(b.option_expirations("NONE").unwrap().is_empty());
+    assert_eq!(b.option_strikes("SPY", "2025-01-17").unwrap(), [490.0, 495.0, 500.0, 505.0, 510.0]);
+    assert!(b.option_strikes("SPY", "2025-01-24").unwrap().is_empty());
+    assert_eq!(b.option_strikes("SPY", "soon").unwrap_err().kind, ErrorKind::Rejected);
+    assert_eq!(b.option_expirations("SPY&x=1").unwrap_err().kind, ErrorKind::Rejected);
+    let target = options::days_from_civil(2025, 1, 12);
+    let mut strikes = |exp: &str| b.option_strikes("SPY", exp);
+    let o = options::choose("SPY", options::Right::Call, 502.0, target, &e, &mut strikes).unwrap();
+    assert_eq!(o.occ(), "SPY250117C00500000");
+    let log = m.log();
+    assert!(log.iter().any(|l| l.starts_with("GET /v1/markets/options/strikes?symbol=SPY&expiration=2025-01-17")), "{log:?}");
+    assert!(log.iter().all(|l| l.starts_with("GET")));
 }

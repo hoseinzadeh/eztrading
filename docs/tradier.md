@@ -76,9 +76,18 @@ Live trading needs all of these, on purpose:
 
 ## Not done yet
 
-* **SML has no option calls yet.** Strategies written in SML trade shares; the
-  option and spread orders are available to Rust callers (`Broker` trait) and
-  the next step is exposing them in the language and Studio's runtime.
+* **Expiry is simulated in cash.** SML strategies trade options through Tradier
+  ([brokers.md](brokers.md#options-in-sml)), but Studio books an option still held
+  at expiry as settled in cash; Tradier exercises or assigns it into shares, which
+  Studio does not track yet. Close options before they expire.
+* **Contract size and expiry time are assumed.** Studio and the safety checks use
+  the configured contract size (100) and expiry time (4 pm New York) rather than
+  the values Tradier reports per contract, so adjusted and non-standard contracts
+  are valued wrongly.
+* **Index weeklies are not listed.** `call_option` asks for the underlying's own
+  root, so `SPXW`-style roots are not offered for `SPX`.
+* The option endpoints (expirations, strikes, multi-leg orders) are tested against
+  a stand-in server built from Tradier's documentation, not against the sandbox.
 * No streaming (Tradier's streaming API is a separate session API); quotes are polled.
 * No OCO/OTO/bracket orders, no order changes (cancel and re-place instead).
 * Tradier's rate limits are not tracked; each placement makes about four calls

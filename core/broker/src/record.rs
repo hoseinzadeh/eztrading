@@ -80,6 +80,15 @@ impl<B: Broker> Broker for Recording<B> {
     fn find_by_client_id(&mut self, client_id: &str) -> Result<Option<Order>> {
         recorded!(self, "find_by_client_id", client_id, self.inner.find_by_client_id(client_id))
     }
+    fn option_expirations(&mut self, underlying: &str) -> Result<Vec<String>> {
+        recorded!(self, "option_expirations", underlying, self.inner.option_expirations(underlying))
+    }
+    fn option_strikes(&mut self, underlying: &str, expiry: &str) -> Result<Vec<f64>> {
+        recorded!(self, "option_strikes", &format!("{underlying} {expiry}"), self.inner.option_strikes(underlying, expiry))
+    }
+    fn on_clock(&mut self, now: f64) {
+        self.inner.on_clock(now)
+    }
     fn on_bar(&mut self, c: &BTreeMap<String, Candle>) {
         self.inner.on_bar(c)
     }
@@ -260,6 +269,15 @@ impl<B: Broker> Broker for Replay<B> {
     }
     fn find_by_client_id(&mut self, client_id: &str) -> Result<Option<Order>> {
         replayed!(self, "find_by_client_id", client_id, self.inner.find_by_client_id(client_id))
+    }
+    fn option_expirations(&mut self, underlying: &str) -> Result<Vec<String>> {
+        replayed!(self, "option_expirations", underlying, self.inner.option_expirations(underlying))
+    }
+    fn option_strikes(&mut self, underlying: &str, expiry: &str) -> Result<Vec<f64>> {
+        replayed!(self, "option_strikes", &format!("{underlying} {expiry}"), self.inner.option_strikes(underlying, expiry))
+    }
+    fn on_clock(&mut self, now: f64) {
+        self.inner.on_clock(now)
     }
     fn on_bar(&mut self, c: &BTreeMap<String, Candle>) {
         self.inner.on_bar(c)

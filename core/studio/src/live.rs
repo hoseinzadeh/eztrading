@@ -143,6 +143,10 @@ pub struct DeployRequest {
     pub fee_bps: f64,
     #[serde(default)]
     pub max_position_value: Option<f64>,
+    /// How options are listed, priced and settled when the deployment trades on a
+    /// simulated account, and the contract size and expiry time the engine assumes.
+    #[serde(default)]
+    pub options: bk::options::SimulatedOptions,
     /// Flatten and pause when the drawdown from the peak reaches this percentage.
     #[serde(default)]
     pub max_drawdown_pct: Option<f64>,
@@ -177,6 +181,8 @@ struct Stored {
     /// The risk guards the engine was created with (later changes are in the log).
     initial_risk: Risk,
     max_drawdown_pct: Option<f64>,
+    #[serde(default)]
+    options: bk::options::SimulatedOptions,
     #[serde(default)]
     execution: Execution,
     created_ms: u64,
@@ -525,7 +531,7 @@ impl Manager {
             let sink = call_sink(&dir).map_err(LiveError::Internal)?;
             trading = Some(self.brokers.trading(broker, effective, sink, vec![], bk::ReplayGate::opened()).map_err(LiveError::Invalid)?);
         }
-        let cfg = Config { machine: req.machine.clone(), params: req.params.clone(), initial_cash, fee_bps, risk: risk.clone(), client_prefix: Some(id.clone()) };
+        let cfg = Config { machine: req.machine.clone(), params: req.params.clone(), initial_cash, fee_bps, risk: risk.clone(), options: req.options.clone(), client_prefix: Some(id.clone()) };
         let strategy = Arc::new(strategy);
         let engine = match trading {
             Some(b) => Engine::with_broker(strategy, &req.feed.symbols(), bar_seconds, &cfg, b),
@@ -556,6 +562,7 @@ impl Manager {
             fee_bps,
             initial_risk: risk,
             max_drawdown_pct: req.max_drawdown_pct,
+            options: req.options,
             execution,
             created_ms: now_ms(),
             status: if req.start { Status::Running } else { Status::Paused },
@@ -617,6 +624,7 @@ impl Manager {
             initial_cash: stored.initial_cash,
             fee_bps: stored.fee_bps,
             risk: stored.initial_risk.clone(),
+            options: stored.options.clone(),
             client_prefix: Some(stored.id.clone()),
         };
 
@@ -1250,6 +1258,7 @@ mod tests {
             initial_cash: 100_000.0,
             fee_bps: 0.0,
             max_position_value: None,
+            options: Default::default(),
             max_drawdown_pct: None,
             start: true,
             execution: Execution::Simulated,

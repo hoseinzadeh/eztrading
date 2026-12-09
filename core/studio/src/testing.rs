@@ -36,6 +36,9 @@ pub struct TestCase {
     pub params: BTreeMap<String, serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
+    /// How the simulated account lists and prices options (defaults when left out).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<ezt_broker::options::SimulatedOptions>,
     #[serde(default)]
     pub expect: Expect,
 }
@@ -114,7 +117,7 @@ pub fn run_tests(strategy: &Strategy, file: &TestFile) -> Vec<TestResult> {
 
 fn run_one(strategy: &Strategy, t: &TestCase) -> TestResult {
     let market = sim::market_from_closes(&t.symbol, &t.prices, 86_400.0);
-    let cfg = Config { machine: t.machine.clone(), params: t.params.clone(), ..Default::default() };
+    let cfg = Config { machine: t.machine.clone(), params: t.params.clone(), options: t.options.clone().unwrap_or_default(), ..Default::default() };
     match sim::backtest(strategy, &market, &cfg) {
         Err(e) => TestResult { name: t.name.clone(), passed: false, failures: vec![], error: Some(e.to_string()), trades: 0 },
         Ok(b) => {
@@ -209,6 +212,7 @@ pub fn golden(name: &str, symbol: &str, prices: Vec<f64>, params: BTreeMap<Strin
         prices,
         params,
         machine,
+        options: None,
         expect: Expect {
             trades: Some(trades),
             final_shares: Some(b.position.last().copied().unwrap_or(0.0)),

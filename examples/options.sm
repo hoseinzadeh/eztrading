@@ -1,0 +1,106 @@
+// Options: buy a call after two up days, then sell it on a profit target, a stop loss,
+// or a week before it expires. The second machine trades a call debit spread the same way.
+//
+// account.call_option(symbol, strike, time) picks the listed contract that expires first
+// on or after `time` from now, at the strike nearest the one asked for. A contract is a
+// Symbol and trades like a share: one unit is one contract (100 shares by default).
+
+use std::*;
+
+// True when the price did not fall on either of the last two days.
+event rising(const signal ticker: Ticker) {
+    for i in 0..2 {
+        if ticker[-i days] < ticker[-(i+1) days] {
+            return false;
+        }
+    }
+    return true;
+}
+
+machine CallMomentum {
+    param equities: Vec<Symbol> as "Equities";
+    param account: Account = SandBox as "Brokerage Account";
+    param contracts: int = 1 as "Contracts per trade";
+    param days_out: duration = 45 days as "Time to expiry when buying";
+    param otm: float = 0.05 as "Strike above the price";
+    param take_profit: float = 0.5 as "Profit target";
+    param stop_loss: float = 0.5 as "Stop loss";
+    param exit_days: float = 7 as "Sell this many days before expiry";
+
+    init { launch (single(sym), FLAT) for sym in equities; }
+
+    process single(sym: Symbol) every 1 day {
+        let call: Symbol;
+        let pos: Position;
+        let paid: float;
+
+        listen Tickers[sym];
+
+        state FLAT: goto ENTER on rising(Tickers[sym]);
+
+        state ENTER: goto LONG {
+            call = account.call_option(sym, Tickers[sym].close * (1 + otm), days_out);
+            paid = account.ask(call);
+            pos = account.buy(call, contracts);
+        }
+
+        state LONG:
+            goto FLAT on account.position(call) == 0,     // nothing was bought
+            goto EXIT on account.last(call) >= paid * (1 + take_profit),
+            goto EXIT on account.last(call) <= paid * (1 - stop_loss),
+            goto EXIT on call.days_left() <= exit_days;
+
+        state EXIT: goto FLAT { pos = account.sell(call, account.position(call).shares); }
+    }
+}
+
+// A call debit spread: buy the call at the price, sell a higher one, both legs together.
+machine CallSpread {
+    param equities: Vec<Symbol> as "Equities";
+    param account: Account = SandBox as "Brokerage Account";
+    param contracts: int = 1 as "Spreads per trade";
+    param days_out: duration = 45 days as "Time to expiry when buying";
+    param spread_width: float = 0.05 as "Sold strike above the bought one";
+    param take_profit: float = 0.5 as "Profit target";
+    param stop_loss: float = 0.5 as "Stop loss";
+    param exit_days: float = 7 as "Close this many days before expiry";
+
+    init { launch (spread(sym), FLAT) for sym in equities; }
+
+    process spread(sym: Symbol) every 1 day {
+        let low: Symbol;
+        let high: Symbol;
+        let entry: Order;
+        let leave: Order;
+        let cost: float;
+
+        listen Tickers[sym];
+
+        state FLAT: goto ENTER on rising(Tickers[sym]);
+
+        state ENTER: goto ENTERING {
+            low = account.call_option(sym, Tickers[sym].close, days_out);
+            high = account.call_option(sym, low.strike() * (1 + spread_width), days_out);
+            cost = account.ask(low) - account.bid(high);
+            entry = account.buy_spread(low, high, contracts, cost);
+        }
+
+        state ENTERING:
+            goto OPEN on entry.is_filled(),
+            goto FLAT on !entry.is_open();                // refused or cancelled
+
+        state OPEN:
+            goto CLOSE on account.last(low) - account.last(high) >= entry.price() * (1 + take_profit),
+            goto CLOSE on account.last(low) - account.last(high) <= entry.price() * (1 - stop_loss),
+            goto CLOSE on low.days_left() <= exit_days;
+
+        // Selling the spread back: sell the bought call, buy back the sold one.
+        state CLOSE: goto CLOSING {
+            leave = account.sell_spread(low, high, contracts, account.bid(low) - account.ask(high));
+        }
+
+        state CLOSING:
+            goto FLAT on leave.is_filled(),
+            goto CLOSE on !leave.is_open();                // try again at the new prices
+    }
+}

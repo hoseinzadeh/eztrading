@@ -300,6 +300,23 @@ fn list(v: Option<&Value>) -> Vec<Value> {
     }
 }
 
+/// A list of plain values: an array, one value, or `"null"`/missing (none).
+fn scalars(v: Option<&Value>) -> Vec<Value> {
+    match v {
+        Some(Value::Array(a)) => a.clone(),
+        Some(Value::String(s)) if s == "null" => Vec::new(),
+        Some(x @ (Value::String(_) | Value::Number(_))) => vec![x.clone()],
+        _ => Vec::new(),
+    }
+}
+
+fn check_root(underlying: &str) -> Result<()> {
+    if underlying.is_empty() || underlying.len() > 10 || !underlying.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '/') {
+        return Err(BrokerError::rejected(format!("`{underlying}` is not a symbol")));
+    }
+    Ok(())
+}
+
 fn error_text(parsed: &Value, raw: &str) -> String {
     let errs = list(parsed.pointer("/errors/error")).iter().chain(parsed.pointer("/errors/error").filter(|e| e.is_string())).filter_map(text).collect::<Vec<_>>();
     if !errs.is_empty() {
@@ -353,6 +370,7 @@ fn parse_order(v: &Value) -> Result<Order> {
             symbol: l.get("option_symbol").and_then(text).or_else(|| l.get("symbol").and_then(text)).unwrap_or_default(),
             side: side_of(&l.get("side").and_then(text).unwrap_or_default()),
             qty: number(l.get("quantity")).unwrap_or(0.0),
+            price: number(l.get("avg_fill_price")).unwrap_or(0.0),
         })
         .collect();
     let side = match g("type").as_str() {
@@ -558,6 +576,29 @@ impl Broker for TradierBroker {
         // Tradier lists the whole day's orders; only the working ones are open.
         let all = self.all_orders()?;
         Ok(all.iter().map(parse_order).collect::<Result<Vec<_>>>()?.into_iter().filter(|o| !o.state.is_done()).collect())
+    }
+
+    fn option_expirations(&mut self, underlying: &str) -> Result<Vec<String>> {
+        check_root(underlying)?;
+        // Only the standard root (SPX, not SPXW), so every listed expiry's contracts use `underlying` as their OCC root.
+        let reply = self.get("/v1/markets/options/expirations", &[("symbol", underlying.to_owned())])?;
+        let dates: Vec<String> = scalars(reply.pointer("/expirations/date")).iter().filter_map(text).filter(|d| crate::options::day_of(d).is_some()).collect();
+        if dates.is_empty() && reply.get("expirations").is_none() {
+            return Err(BrokerError::unavailable(format!("Tradier's expirations reply is not understood: {}", short(&reply))));
+        }
+        Ok(dates)
+    }
+
+    fn option_strikes(&mut self, underlying: &str, expiry: &str) -> Result<Vec<f64>> {
+        check_root(underlying)?;
+        if crate::options::day_of(expiry).is_none() {
+            return Err(BrokerError::rejected(format!("`{expiry}` is not a date (YYYY-MM-DD)")));
+        }
+        let reply = self.get("/v1/markets/options/strikes", &[("symbol", underlying.to_owned()), ("expiration", expiry.to_owned())])?;
+        if reply.get("strikes").is_none() {
+            return Err(BrokerError::unavailable(format!("Tradier's strikes reply is not understood: {}", short(&reply))));
+        }
+        Ok(scalars(reply.pointer("/strikes/strike")).iter().filter_map(|v| number(Some(v))).collect())
     }
 
     fn drain_notes(&mut self) -> Vec<String> {

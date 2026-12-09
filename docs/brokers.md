@@ -82,6 +82,69 @@ Rules worth knowing:
   fill when a later bar's range reaches them (at the limit/stop price, or at the
   open if the bar gapped past it). "Day" orders are treated as good-till-cancelled.
 
+## Options in SML
+
+An option contract is a `Symbol` holding its OCC code (`SPY240216C00500000`: root,
+`YYMMDD` expiry, `C`/`P`, strike × 1000). Get one from the account, then trade it with
+the calls above: `buy`, `sell`, `buy_limit`, `sell_stop`, `position`, `bid`/`ask`/`last`
+all take a contract, and quantities count **contracts**.
+
+| Call | Meaning |
+| --- | --- |
+| `account.call_option(sym, strike, time)` / `put_option` | The listed contract that expires first on or after `time` from now (`30 days`, or a number of days; `0` is the nearest expiry), at the listed strike nearest `strike` (the lower one on a tie). Asks the broker for its expiries and strikes. |
+| `c.strike()`, `c.expiry()`, `c.days_left()` | Strike, expiry date (`YYYY-MM-DD`) and days until the contract stops trading (fractional). |
+| `c.is_call()`, `c.is_put()`, `c.is_option()`, `c.underlying()` | What kind of symbol it is; `underlying()` of a share is the share itself. |
+| `account.buy_spread(a, b, n, max_debit)` | Buy `n` of `a` and sell `n` of `b` as **one order** that fills together or not at all, for a net debit of at most `max_debit` per share. Returns an `Order`. |
+| `account.sell_spread(a, b, n, min_credit)` | Sell `a` and buy `b` together for a net credit of at least `min_credit`. Closes a spread bought with `buy_spread(a, b, ...)`, or opens a credit spread. |
+
+```
+call = account.call_option(sym, Tickers[sym].close * 1.05, 45 days);
+pos = account.buy(call, 2);                    // two contracts
+...
+goto EXIT on call.days_left() <= 7;
+```
+
+Rules worth knowing:
+
+* A contract is worth `price × contract size` (100 shares by default). Cash,
+  `position(c).value()`, the position cap and P&L all use it; fractional contracts
+  are rounded down, with a note.
+* A single option is never sold short: `sell` sells at most what the strategy holds.
+  The only short options are the sold legs of spreads, and the broker refuses a
+  spread that would leave a short leg uncovered.
+* An option still held when it expires is settled **in cash at its intrinsic value**
+  against the underlying's last close, and shows as a trade by `expiry`. A real
+  brokerage usually exercises or assigns an in-the-money option into shares instead,
+  so close options before expiry when trading through one (Studio says so in the log).
+* Positions are per account symbol: two processes trading the same contract share
+  one position, so give each process its own contracts (see the two machines in
+  [`examples/options.sm`](../examples/options.sm)).
+* These calls are **Studio-runtime only**, like the rest of the order API above.
+
+### How a simulated account lists and prices options
+
+Backtests and simulated deployments price options with a Black–Scholes model on the
+underlying's last close. Nothing is fixed: every rule is a setting under `options`
+in the backtest/deploy request and in a test case (`"options": {...}` in a
+`.test.json`), with these defaults:
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `contract_size` | `100` | Shares per contract. |
+| `expiry_hour_utc` | `21` | When contracts stop trading on their expiry date (4 pm New York). |
+| `expiry_weekdays` | `[5]` | Weekdays with an expiry, 1 = Monday ... 7 = Sunday. |
+| `listing_days` | `730` | How far ahead expiries are listed. |
+| `strike_range` | `[0.5, 2.0]` | Strikes listed from half to twice the price. |
+| `strike_steps` | `[[25, 0.5], [200, 1], [1000, 5], [1000000, 10]]` | Strike spacing by price: `[up to price, step]`. |
+| `volatility` | unset | A fixed yearly volatility (`0.3` = 30%). Unset: measured from recent closes. |
+| `default_volatility` | `0.3` | Used until enough closes have been seen. |
+| `volatility_window`, `min_returns` | `30`, `10` | Closes used to measure volatility, and the fewest returns needed. |
+| `rate` | `0.04` | Yearly interest rate in the model. |
+
+With a brokerage connection, expiries and strikes come from the brokerage
+(Tradier's option endpoints); `contract_size` and `expiry_hour_utc` are still what
+Studio books positions and expiry with.
+
 ## A connection file
 
 Files live in `brokers/<name>.json` in the Studio workspace; the file name must

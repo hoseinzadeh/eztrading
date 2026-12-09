@@ -11,7 +11,9 @@
 use crate::*;
 use serde::{Deserialize, Serialize};
 
-/// Shares per standard US equity option contract.
+/// Shares per standard US equity option contract: the default of
+/// [`SimulatedOptions::contract_size`], and what brokerage adapters assume until
+/// the brokerage reports a contract's own size.
 pub const CONTRACT_SIZE: f64 = 100.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,6 +35,27 @@ pub struct OptionSymbol {
 }
 
 impl OptionSymbol {
+    /// The OCC symbol: root, `YYMMDD`, `C`/`P`, strike × 1000 in eight digits.
+    pub fn occ(&self) -> String {
+        let (y, m, d) = (&self.expiry[2..4], &self.expiry[5..7], &self.expiry[8..10]);
+        let cp = if self.right == Right::Call { 'C' } else { 'P' };
+        format!("{}{y}{m}{d}{cp}{:08}", self.root, (self.strike * 1000.0).round() as u64)
+    }
+
+    /// When the contract stops trading, in days since 1970-01-01 (UTC): the
+    /// expiry date's 4 pm New York close, taken as 21:00 UTC.
+    pub fn expires_at(&self) -> f64 {
+        day_of(&self.expiry).map_or(0.0, |d| d as f64 + EXPIRY_HOUR_UTC / 24.0)
+    }
+
+    /// What the contract is worth at expiry with the underlying at `spot`.
+    pub fn intrinsic(&self, spot: f64) -> f64 {
+        match self.right {
+            Right::Call => (spot - self.strike).max(0.0),
+            Right::Put => (self.strike - spot).max(0.0),
+        }
+    }
+
     /// Parses `ROOT` + `YYMMDD` + `C|P` + 8-digit strike (x1000). Spaces padding the
     /// root (the 21-character OSI form) are accepted.
     pub fn parse(s: &str) -> Option<OptionSymbol> {
@@ -87,8 +110,21 @@ pub struct Leg {
     /// OCC option symbol.
     pub symbol: String,
     pub side: Side,
-    /// Contracts (whole numbers).
+    /// Contracts (whole numbers), per spread.
     pub qty: f64,
+    /// Average fill price of this leg, per share, when the brokerage reports it (0 otherwise).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub price: f64,
+}
+
+impl Leg {
+    pub fn new(symbol: impl Into<String>, side: Side, qty: f64) -> Leg {
+        Leg { symbol: symbol.into(), side, qty, price: 0.0 }
+    }
+}
+
+fn is_zero(x: &f64) -> bool {
+    *x == 0.0
 }
 
 /// The net price of a multi-leg order.
@@ -152,6 +188,234 @@ fn same_underlying(root: &str, underlying: &str) -> bool {
     root == underlying || (root.len() == underlying.len() + 1 && root.starts_with(underlying) && root.ends_with('W'))
 }
 
+// ---- dates -------------------------------------------------------------------
+
+/// Expiring US equity options stop trading at 4 pm New York time, taken as 21:00 UTC
+/// (the default of [`SimulatedOptions::expiry_hour_utc`]).
+pub const EXPIRY_HOUR_UTC: f64 = 21.0;
+
+/// Days since 1970-01-01 of a civil date (Howard Hinnant's algorithm).
+pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// The civil date of a day number (days since 1970-01-01).
+pub fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// `YYYY-MM-DD` of a day number.
+pub fn date_of(day: i64) -> String {
+    let (y, m, d) = civil_from_days(day);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// The day number of `YYYY-MM-DD` (anything after the date is ignored).
+pub fn day_of(date: &str) -> Option<i64> {
+    let b = date.as_bytes();
+    if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let (y, m, d): (i64, i64, i64) = (date[0..4].parse().ok()?, date[5..7].parse().ok()?, date[8..10].parse().ok()?);
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    Some(days_from_civil(y, m, d))
+}
+
+/// A point in time from a bar label such as `2024-03-15`, `2024-03-15T14:30:00Z` or
+/// `2024-03-15 14:30`, in days since 1970-01-01 (UTC). `None` if it is not a date.
+pub fn time_of(label: &str) -> Option<f64> {
+    let day = day_of(label)? as f64;
+    let rest = label[10..].trim_start_matches(['T', ' ']);
+    let mut parts = rest.split(|c: char| !c.is_ascii_digit()).filter(|p| !p.is_empty());
+    let hh: f64 = parts.next().and_then(|x| x.parse().ok()).unwrap_or(0.0);
+    let mm: f64 = parts.next().and_then(|x| x.parse().ok()).unwrap_or(0.0);
+    let ss: f64 = parts.next().and_then(|x| x.parse().ok()).unwrap_or(0.0);
+    Some(day + (hh * 3600.0 + mm * 60.0 + ss) / 86_400.0)
+}
+
+// ---- choosing a contract ---------------------------------------------------------
+
+/// Picks a listed contract: the first expiry on or after `target_day` (the last one
+/// if all are earlier) and, among `strikes`, the one nearest `strike` (the lower on a tie).
+pub fn choose(root: &str, right: Right, strike: f64, target_day: i64, expirations: &[String], strikes_of: &mut dyn FnMut(&str) -> Result<Vec<f64>>) -> Result<OptionSymbol> {
+    let mut dated: Vec<(i64, &String)> = expirations.iter().filter_map(|e| day_of(e).map(|d| (d, e))).collect();
+    dated.sort();
+    let Some(&(_, expiry)) = dated.iter().find(|(d, _)| *d >= target_day).or(dated.last()) else {
+        return Err(BrokerError::rejected(format!("no option expirations are listed for `{root}`")));
+    };
+    let mut listed = strikes_of(expiry)?;
+    listed.retain(|k| k.is_finite() && *k > 0.0);
+    listed.sort_by(f64::total_cmp);
+    let Some(best) = listed.iter().copied().min_by(|a, b| (a - strike).abs().total_cmp(&(b - strike).abs())) else {
+        return Err(BrokerError::rejected(format!("no strikes are listed for `{root}` expiring {expiry}")));
+    };
+    Ok(OptionSymbol { root: root.to_owned(), expiry: expiry.clone(), right, strike: best })
+}
+
+// ---- simulated listings and prices ------------------------------------------------
+
+/// How a simulated account lists, prices and settles options. Nothing here is fixed:
+/// every field has a default (US equity options) and a backtest's or deployment's
+/// config can change any of them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SimulatedOptions {
+    /// Shares one contract stands for.
+    pub contract_size: f64,
+    /// Hour (UTC, may be fractional) on the expiry date when contracts stop trading and settle.
+    pub expiry_hour_utc: f64,
+    /// Weekdays that have an expiry: 1 = Monday ... 7 = Sunday.
+    pub expiry_weekdays: Vec<u8>,
+    /// How many days ahead expiries are listed.
+    pub listing_days: i64,
+    /// Strikes are listed from `strike_range[0]` to `strike_range[1]` times the underlying's price.
+    pub strike_range: [f64; 2],
+    /// Strike spacing by price: `[up_to_price, step]` pairs in rising order; prices above the
+    /// last bound use the last step.
+    pub strike_steps: Vec<[f64; 2]>,
+    /// A fixed yearly volatility (0.3 = 30%). Unset: measured from the underlying's recent closes.
+    pub volatility: Option<f64>,
+    /// Volatility used until enough closes have been seen to measure one.
+    pub default_volatility: f64,
+    /// How many recent closes the measured volatility uses.
+    pub volatility_window: usize,
+    /// The fewest returns needed before the measured volatility is used.
+    pub min_returns: usize,
+    /// Yearly risk-free interest rate used in pricing.
+    pub rate: f64,
+}
+
+impl Default for SimulatedOptions {
+    fn default() -> Self {
+        Self {
+            contract_size: CONTRACT_SIZE,
+            expiry_hour_utc: EXPIRY_HOUR_UTC,
+            expiry_weekdays: vec![5],
+            listing_days: 730,
+            strike_range: [0.5, 2.0],
+            strike_steps: vec![[25.0, 0.5], [200.0, 1.0], [1000.0, 5.0], [1_000_000.0, 10.0]],
+            volatility: None,
+            default_volatility: 0.30,
+            volatility_window: 30,
+            min_returns: 10,
+            rate: 0.04,
+        }
+    }
+}
+
+impl SimulatedOptions {
+    /// Checks the settings, naming the first one that cannot work.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        let ok = |c: bool, what: &str| if c { Ok(()) } else { Err(what.to_owned()) };
+        ok(self.contract_size.is_finite() && self.contract_size > 0.0, "options.contract_size must be positive")?;
+        ok((0.0..=24.0).contains(&self.expiry_hour_utc), "options.expiry_hour_utc must be between 0 and 24")?;
+        ok(!self.expiry_weekdays.is_empty() && self.expiry_weekdays.iter().all(|d| (1..=7).contains(d)), "options.expiry_weekdays must list days from 1 (Monday) to 7 (Sunday)")?;
+        ok((1..=3650).contains(&self.listing_days), "options.listing_days must be between 1 and 3650")?;
+        let [lo, hi] = self.strike_range;
+        ok(lo.is_finite() && hi.is_finite() && lo > 0.0 && hi >= 1.0 && lo <= 1.0, "options.strike_range must be [low, high] with 0 < low <= 1 <= high")?;
+        ok(
+            !self.strike_steps.is_empty()
+                && self.strike_steps.iter().all(|[b, s]| b.is_finite() && s.is_finite() && *b > 0.0 && *s > 0.0)
+                && self.strike_steps.windows(2).all(|w| w[0][0] < w[1][0]),
+            "options.strike_steps must be [price, step] pairs with positive values and rising prices",
+        )?;
+        ok(self.volatility.map_or(true, |v| v.is_finite() && v > 0.0 && v <= 5.0), "options.volatility must be above 0 and at most 5")?;
+        ok(self.default_volatility.is_finite() && self.default_volatility > 0.0 && self.default_volatility <= 5.0, "options.default_volatility must be above 0 and at most 5")?;
+        ok(self.min_returns >= 2 && self.volatility_window > self.min_returns, "options.volatility_window must be larger than options.min_returns, which must be at least 2")?;
+        ok(self.rate.is_finite() && self.rate.abs() <= 1.0, "options.rate must be between -1 and 1")?;
+        Ok(())
+    }
+
+    /// Shares per unit of `symbol`: the contract size for an option, 1 for anything else.
+    pub fn multiplier(&self, symbol: &str) -> f64 {
+        if is_option(symbol) {
+            self.contract_size
+        } else {
+            1.0
+        }
+    }
+
+    /// When `o` stops trading and settles, in days since 1970-01-01 (UTC).
+    pub fn expires_at(&self, o: &OptionSymbol) -> f64 {
+        day_of(&o.expiry).map_or(0.0, |d| d as f64 + self.expiry_hour_utc / 24.0)
+    }
+
+    /// Expiries listed at time `now`: every expiry weekday from today (until its own
+    /// close) for `listing_days`.
+    pub fn expirations(&self, now: f64) -> Vec<String> {
+        let today = (now - self.expiry_hour_utc / 24.0).ceil() as i64;
+        // 1970-01-01 was a Thursday (weekday 4).
+        let weekday = |d: i64| ((d + 3).rem_euclid(7) + 1) as u8;
+        (today..=today + self.listing_days).filter(|d| self.expiry_weekdays.contains(&weekday(*d))).map(date_of).collect()
+    }
+
+    /// Strike spacing for an underlying trading at `spot`.
+    pub fn strike_step(&self, spot: f64) -> f64 {
+        self.strike_steps.iter().find(|[bound, _]| spot < *bound).or(self.strike_steps.last()).map_or(1.0, |p| p[1])
+    }
+
+    /// Strikes listed for an underlying trading at `spot`.
+    pub fn strikes(&self, spot: f64) -> Vec<f64> {
+        if !(spot.is_finite() && spot > 0.0) {
+            return Vec::new();
+        }
+        let step = self.strike_step(spot);
+        let lo = ((spot * self.strike_range[0]) / step).ceil().max(1.0) as i64;
+        let hi = ((spot * self.strike_range[1]) / step).floor() as i64;
+        (lo..=hi).map(|i| (i as f64 * step * 1000.0).round() / 1000.0).collect()
+    }
+}
+
+/// Standard normal cumulative distribution (Abramowitz & Stegun 26.2.17, error < 7.5e-8).
+fn norm_cdf(x: f64) -> f64 {
+    let t = 1.0 / (1.0 + 0.231_641_9 * x.abs());
+    let poly = t * (0.319_381_530 + t * (-0.356_563_782 + t * (1.781_477_937 + t * (-1.821_255_978 + t * 1.330_274_429))));
+    let tail = (-x * x / 2.0).exp() / (2.0 * std::f64::consts::PI).sqrt() * poly;
+    if x >= 0.0 {
+        1.0 - tail
+    } else {
+        tail
+    }
+}
+
+/// Black–Scholes value of a European option, per share. `years` to expiry,
+/// annual `vol` and `rate`. At or past expiry it is the intrinsic value.
+/// Simulated accounts use it; it ignores dividends and early exercise.
+pub fn model_price(right: Right, spot: f64, strike: f64, years: f64, vol: f64, rate: f64) -> f64 {
+    let intrinsic = match right {
+        Right::Call => (spot - strike).max(0.0),
+        Right::Put => (strike - spot).max(0.0),
+    };
+    if !(years > 0.0 && vol > 0.0 && spot > 0.0 && strike > 0.0) {
+        return intrinsic;
+    }
+    let sd = vol * years.sqrt();
+    let d1 = ((spot / strike).ln() + (rate + vol * vol / 2.0) * years) / sd;
+    let d2 = d1 - sd;
+    let disc = strike * (-rate * years).exp();
+    let v = match right {
+        Right::Call => spot * norm_cdf(d1) - disc * norm_cdf(d2),
+        Right::Put => disc * norm_cdf(-d2) - spot * norm_cdf(-d1),
+    };
+    v.max(0.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,8 +438,8 @@ mod tests {
         MultiLegRequest {
             underlying: "SPY".into(),
             legs: vec![
-                Leg { symbol: "SPY250117C00500000".into(), side: Side::Buy, qty: 1.0 },
-                Leg { symbol: "SPY250117C00510000".into(), side: Side::Sell, qty: 1.0 },
+                Leg::new("SPY250117C00500000", Side::Buy, 1.0),
+                Leg::new("SPY250117C00510000", Side::Sell, 1.0),
             ],
             price: NetPrice::Debit { price: 2.5 },
             tif: Tif::Day,
@@ -206,5 +470,75 @@ mod tests {
         r.legs[0].symbol = "SPXW250117C05000000".into();
         r.legs[1].symbol = "SPXW250117C05010000".into();
         assert!(r.validate().is_ok());
+    }
+
+    #[test]
+    fn dates_and_symbols_round_trip() {
+        assert_eq!(day_of("1970-01-01"), Some(0));
+        assert_eq!(date_of(days_from_civil(2025, 1, 17)), "2025-01-17");
+        assert_eq!(time_of("2024-01-02T12:00:00Z"), Some(days_from_civil(2024, 1, 2) as f64 + 0.5));
+        assert_eq!(time_of("2024-01-02 06:00"), Some(days_from_civil(2024, 1, 2) as f64 + 0.25));
+        assert_eq!(time_of("t+3"), None);
+        let o = OptionSymbol::parse("SPY251219P00412500").unwrap();
+        assert_eq!(o.occ(), "SPY251219P00412500");
+        assert_eq!(o.intrinsic(400.0), 12.5);
+        assert_eq!(o.intrinsic(420.0), 0.0);
+        assert!((o.expires_at() - (days_from_civil(2025, 12, 19) as f64 + 0.875)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn simulated_listings_follow_their_settings() {
+        let us = SimulatedOptions::default();
+        let monday = days_from_civil(2024, 1, 1) as f64;
+        assert_eq!(us.expirations(monday)[..4], ["2024-01-05", "2024-01-12", "2024-01-19", "2024-01-26"]);
+        let friday = days_from_civil(2024, 1, 5) as f64;
+        assert_eq!(us.expirations(friday)[0], "2024-01-05", "a Friday lists itself until its close");
+        assert_eq!(us.expirations(friday + 0.9)[0], "2024-01-12", "and not after it");
+        let k = us.strikes(100.0);
+        assert_eq!((k[0], *k.last().unwrap(), k.len()), (50.0, 200.0, 151));
+        assert_eq!(us.strikes(400.0)[1] - us.strikes(400.0)[0], 5.0);
+        assert_eq!((us.multiplier("AAPL250117C00150000"), us.multiplier("AAPL")), (100.0, 1.0));
+
+        let other = SimulatedOptions {
+            contract_size: 10.0,
+            expiry_hour_utc: 12.0,
+            expiry_weekdays: vec![1, 3, 5],
+            listing_days: 7,
+            strike_range: [0.9, 1.1],
+            strike_steps: vec![[1_000.0, 2.0]],
+            ..Default::default()
+        };
+        other.validate().unwrap();
+        assert_eq!(other.expirations(monday), ["2024-01-01", "2024-01-03", "2024-01-05", "2024-01-08"]);
+        assert_eq!(other.strikes(100.0), [90.0, 92.0, 94.0, 96.0, 98.0, 100.0, 102.0, 104.0, 106.0, 108.0, 110.0]);
+        assert_eq!(other.multiplier("AAPL250117C00150000"), 10.0);
+        let o = OptionSymbol::parse("AAPL240105C00150000").unwrap();
+        assert_eq!(other.expires_at(&o), friday + 0.5);
+        let bad = SimulatedOptions { expiry_weekdays: vec![8], ..Default::default() };
+        assert!(bad.validate().unwrap_err().contains("expiry_weekdays"));
+        let parsed: SimulatedOptions = serde_json::from_str(r#"{"contract_size": 10, "volatility": 0.2}"#).unwrap();
+        assert_eq!((parsed.contract_size, parsed.volatility, parsed.listing_days), (10.0, Some(0.2), 730));
+    }
+
+    #[test]
+    fn contracts_are_chosen_by_expiry_then_nearest_strike() {
+        let exp = vec!["2024-02-16".to_owned(), "2024-01-19".to_owned(), "2024-03-15".to_owned()];
+        let mut strikes = |_: &str| Ok(vec![95.0, 100.0, 105.0]);
+        let o = choose("ACME", Right::Call, 103.0, days_from_civil(2024, 1, 20), &exp, &mut strikes).unwrap();
+        assert_eq!((o.expiry.as_str(), o.strike), ("2024-02-16", 105.0));
+        let o = choose("ACME", Right::Put, 97.5, days_from_civil(2025, 1, 1), &exp, &mut strikes).unwrap();
+        assert_eq!((o.expiry.as_str(), o.strike, o.occ().as_str()), ("2024-03-15", 95.0, "ACME240315P00095000"), "tie goes to the lower strike; past the last expiry, the last");
+        assert!(choose("ACME", Right::Call, 1.0, 0, &[], &mut strikes).is_err());
+    }
+
+    #[test]
+    fn model_prices_behave() {
+        let c = model_price(Right::Call, 100.0, 100.0, 1.0, 0.2, 0.05);
+        let p = model_price(Right::Put, 100.0, 100.0, 1.0, 0.2, 0.05);
+        assert!((c - 10.4506).abs() < 1e-3, "{c}");
+        assert!((p - 5.5735).abs() < 1e-3, "{p}");
+        assert!((c - p - (100.0 - 100.0 * (-0.05f64).exp())).abs() < 1e-6, "put-call parity");
+        assert_eq!(model_price(Right::Call, 110.0, 100.0, 0.0, 0.2, 0.05), 10.0);
+        assert_eq!(model_price(Right::Put, 110.0, 100.0, -1.0, 0.2, 0.05), 0.0);
     }
 }
