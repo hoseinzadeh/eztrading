@@ -1,0 +1,111 @@
+// Trend rider: hold a symbol while it trends up, sized to a volatility target,
+// with a trailing stop and a hard stop.
+//
+// Rules, on daily closes:
+//   * Enter when the close is above its `trend_bars` average AND makes a new
+//     `entry_bars` high (it beats the highest close of the bars before it).
+//   * Size the position so it swings about `target_vol` a year: the share of
+//     capital is target_vol divided by the symbol's recent yearly volatility,
+//     capped at `max_invest`. Quiet symbols get more, wild ones less.
+//   * Exit on the first of: the close falls `stop_atr` average true ranges below
+//     the best close since entry (trailing stop); the close falls `max_loss`
+//     below the entry price (hard stop); the close falls below the trend average.
+//
+// Long only, one position per symbol. It decides on a bar's close and trades on
+// the next bar, so it never acts on a price it could not have seen. It keeps its
+// own running capital (starting at `capital`, plus closed-trade profits), so it
+// runs the same in Studio and in the compiled C++ engine, which does not track
+// cash. Every entry and exit is printed to the log.
+//
+// What to expect: trend following does not predict prices. On a random walk it
+// loses a little to buy-and-hold on average (it is out of the market part of the
+// time); it gives up the start of every rise; it pays off by stepping aside
+// during long falls and cutting drawdowns. See docs/strategies/trend_rider.md
+// for backtests across seeds, and paper-trade before using real money.
+
+use std::*;
+
+// Standard deviation of daily returns over the last `n` bars.
+fn daily_vol(sym: Symbol, n: int) -> float {
+    let total = 0.0;
+    let sq = 0.0;
+    for i in 0..n {
+        let r = Tickers[sym].pct_change(1)[-i] / 100;
+        total = total + r;
+        sq = sq + r * r;
+    }
+    let mean = total / n;
+    let var = (sq - n * mean * mean) / (n - 1);
+    if var <= 0 {
+        return 0;
+    }
+    return sqrt(var);
+}
+
+// Shares to buy: a volatility-targeted share of `equity`, capped at `max_invest`.
+fn shares_to_buy(sym: Symbol, equity: float, target_vol: float, max_invest: float, vol_bars: int) -> float {
+    let price = Tickers[sym].close;
+    let yearly = daily_vol(sym, vol_bars) * sqrt(252);
+    let share = clamp(max_invest, 0, 1);
+    if yearly > 0 {
+        share = clamp(target_vol / yearly, 0, clamp(max_invest, 0, 1));
+    }
+    if price <= 0 || equity <= 0 {
+        return 0;
+    }
+    return floor(equity * share / price);
+}
+
+machine TrendRider {
+    param equities: Vec<Symbol> as "Equities";
+    param account: Account = SandBox as "Brokerage Account";
+    param capital: float = 100000.0 as "Capital per symbol ($)";
+    param trend_bars: int = 50 as "Trend average (bars)";
+    param entry_bars: int = 20 as "Breakout: beat the highest close of (bars)";
+    param stop_atr: float = 4.0 as "Trailing stop (ATRs below the best close)";
+    param max_loss: float = 0.10 as "Hard stop: largest loss from entry (0 to 1)";
+    param target_vol: float = 0.25 as "Target yearly volatility (0 to 1)";
+    param max_invest: float = 1.0 as "Largest share of capital in one position (0 to 1)";
+    param vol_bars: int = 20 as "Bars used to measure volatility";
+
+    init { launch (trade(sym), OUT) for sym in equities; }
+
+    process trade(sym: Symbol) every 1 day {
+        let pos: Position;
+        let equity = capital;
+        let shares = 0.0;
+        let entry = 0.0;
+        let best = 0.0;
+
+        listen Tickers[sym];
+
+        state OUT: goto BUY on bar_index() > vol_bars
+            && Tickers[sym].close > Tickers[sym].sma(trend_bars)
+            && Tickers[sym].close > Tickers[sym].highest(entry_bars)[-1];
+
+        state BUY: goto IN {
+            shares = shares_to_buy(sym, equity, target_vol, max_invest, vol_bars);
+            if shares > 0 {
+                pos = account.buy(sym, shares);
+                entry = Tickers[sym].close;
+                best = entry;
+                printf("%s buy %d at %.2f (equity %.0f)", sym, shares, entry, equity);
+            }
+        }
+
+        state IN:
+            goto OUT on shares <= 0,
+            goto SELL on Tickers[sym].close < best - stop_atr * Tickers[sym].atr(14),
+            goto SELL on Tickers[sym].close < entry * (1 - max_loss),
+            goto SELL on Tickers[sym].close < Tickers[sym].sma(trend_bars) {
+            best = max(best, Tickers[sym].close);
+        }
+
+        state SELL: goto OUT {
+            pos = account.sell(sym, shares);
+            equity = equity + shares * (Tickers[sym].close - entry);
+            printf("%s sell %d at %.2f (equity %.0f)", sym, shares, Tickers[sym].close, equity);
+            shares = 0;
+        }
+    }
+}

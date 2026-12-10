@@ -287,6 +287,9 @@ not configuration**. `ezt-agent` refuses to produce it unless you pass
   and a heartbeat process.
 * [`examples/rsi_rotation.sm`](../examples/rsi_rotation.sm) — mean reversion
   over several symbols with functions, indicators and a shared map.
+* [`examples/trend_rider.sm`](../examples/trend_rider.sm) — trend following with a
+  volatility target, a trailing stop and a hard stop; runs in Studio and the C++
+  engine. Backtests: [strategies/trend_rider.md](strategies/trend_rider.md).
 * [`examples/ai_news_gate.sm`](../examples/ai_news_gate.sm) — a moving-average
   crossover that asks AI whether to take each trade, with fixed sizing and exits.
 
