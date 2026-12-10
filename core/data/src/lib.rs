@@ -8,6 +8,7 @@
 //! [`source::Source`] talks to one provider.
 
 pub mod barsize;
+pub mod cache;
 pub mod config;
 pub mod json;
 pub mod keys;
@@ -19,6 +20,7 @@ pub mod stream;
 pub mod time;
 
 pub use barsize::BarSize;
+pub use cache::{Loaded, HISTORY_CACHE};
 pub use config::{Config, ConfigSource, MemoryConfig};
 pub use keys::{KeySource, Keys, SecretStore};
 pub use registry::{check_keys, check_mapping, ProviderInfo, Registry, TestResult};

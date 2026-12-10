@@ -392,6 +392,121 @@ enum DataSpec {
         symbol: String,
         csv: String,
     },
+    /// History from a market-data provider the user set up, saved for later runs.
+    Provider(ProviderHistory),
+}
+
+/// Which history to load from a provider: a date range (`start`, optional `end`) or the most
+/// recent `bars` finished bars.
+#[derive(Deserialize)]
+struct ProviderHistory {
+    provider: String,
+    symbol: String,
+    bar_size: ezt_data::BarSize,
+    #[serde(default)]
+    start: Option<String>,
+    #[serde(default)]
+    end: Option<String>,
+    #[serde(default)]
+    bars: Option<usize>,
+    /// IANA zone for `start`/`end` written with a clock time but no offset (default UTC).
+    #[serde(default)]
+    time_zone: Option<String>,
+    /// Ask the provider again instead of using saved history.
+    #[serde(default)]
+    refresh: bool,
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
+/// Reads a `start`/`end` field: a date (`2024-01-02`, the whole day in UTC), a date and time
+/// (`2024-01-02 09:30`, in `tz`), a time with an offset (RFC 3339) or Unix seconds.
+fn history_time(field: &str, text: &str, tz: ezt_data::time::Tz, end_of_day: bool) -> Result<i64, String> {
+    let t = text.trim();
+    let plain_date = t.len() == 10 && t.as_bytes().get(4) == Some(&b'-') && t.as_bytes().get(7) == Some(&b'-');
+    let v = ezt_data::time::parse(&Value::String(t.to_owned()), None, tz).ok_or_else(|| format!("`{field}`: `{t}` is not a date (use 2024-01-02, 2024-01-02 09:30 or an RFC 3339 time)"))?;
+    Ok(if plain_date && end_of_day { v + 86_399 } else { v })
+}
+
+/// Loads a provider's history for a backtest (blocking). Returns the bars and a summary of
+/// where they came from.
+fn provider_history(reg: &ezt_data::Registry, h: &ProviderHistory, now: i64) -> Result<(Vec<market::Bar>, Value), String> {
+    let symbol = h.symbol.trim();
+    if symbol.is_empty() {
+        return Err("choose a symbol".into());
+    }
+    let tz: ezt_data::time::Tz = match &h.time_zone {
+        Some(z) if !z.trim().is_empty() => z.trim().parse().map_err(|_| format!("`time_zone`: `{z}` is not an IANA time zone name"))?,
+        _ => ezt_data::time::Tz::UTC,
+    };
+    let size = h.bar_size;
+    let what = format!("{symbol} from {}", h.provider);
+    // Say what the provider can't do before looking at dates.
+    let spec = reg.spec(&h.provider)?;
+    if spec.plan(&size).is_none() {
+        let have: Vec<String> = spec.native_sizes().iter().map(|b| b.to_string()).collect();
+        return Err(format!("{} cannot provide {size} bars (it serves: {})", h.provider, if have.is_empty() { "none".into() } else { have.join(", ") }));
+    }
+    let loaded = match (h.start.as_deref().filter(|s| !s.trim().is_empty()), h.bars) {
+        (Some(start), _) => {
+            let from = history_time("start", start, tz, false)?;
+            let to = match h.end.as_deref().filter(|s| !s.trim().is_empty()) {
+                Some(e) => history_time("end", e, tz, true)?,
+                None => now,
+            };
+            if from > to {
+                return Err("the start date is after the end date".into());
+            }
+            if from > now {
+                return Err("the start date is in the future".into());
+            }
+            let approx = (to.min(now) - from) / size.secs().max(1);
+            if approx > (market::MAX_BARS as i64) * 4 {
+                return Err(format!("{} to {} is about {approx} {size} bars; a backtest takes at most {}. Shorten the range or use a larger bar size", market::iso_timestamp(from), market::iso_timestamp(to.min(now)), market::MAX_BARS));
+            }
+            reg.history_cached(&h.provider, symbol, &size, from, to, now, h.refresh)
+        }
+        (None, Some(n)) => {
+            if n == 0 || n > market::MAX_BARS {
+                return Err(format!("`bars` must be 1 to {}", market::MAX_BARS));
+            }
+            reg.last_bars_cached(&h.provider, symbol, &size, n, now, h.refresh)
+        }
+        (None, None) => return Err("give a start date, or a number of recent bars".into()),
+    }
+    .map_err(|e| format!("{what}: {}", e.message))?;
+    if loaded.bars.is_empty() {
+        return Err(format!("{what}: the provider sent no {size} bars for that range; check the symbol, the dates and the bar size"));
+    }
+    if loaded.bars.len() > market::MAX_BARS {
+        return Err(format!("{what}: {} bars; a backtest takes at most {}. Shorten the range or use a larger bar size", loaded.bars.len(), market::MAX_BARS));
+    }
+    let daily = size.secs() >= 86_400;
+    let label = |t: i64| {
+        let iso = market::iso_timestamp(t);
+        if daily && t.rem_euclid(86_400) == 0 {
+            iso[..10].to_owned()
+        } else {
+            iso
+        }
+    };
+    let bars: Vec<market::Bar> = loaded.bars.iter().map(|b| market::Bar { label: label(b.time), open: b.open, high: b.high, low: b.low, close: b.close, volume: b.volume }).collect();
+    let (first, last) = (loaded.bars.first().map(|b| b.time).unwrap_or(0), loaded.bars.last().map(|b| b.time).unwrap_or(0));
+    let info = json!({
+        "provider": h.provider,
+        "symbol": symbol,
+        "bar_size": size.to_string(),
+        "bars": bars.len(),
+        "first": market::iso_timestamp(first),
+        "last": market::iso_timestamp(last),
+        "from_cache": loaded.from_cache,
+        "fetched": loaded.fetched,
+        "meta": loaded.meta,
+        "cache_note": loaded.cache_note,
+    });
+    Ok((bars, info))
 }
 
 fn default_symbol() -> String {
@@ -414,8 +529,10 @@ struct BacktestReq {
     #[serde(default)]
     params: BTreeMap<String, Value>,
     data: DataSpec,
-    #[serde(default = "default_bar_seconds")]
-    bar_seconds: f64,
+    /// Seconds per bar for generated and CSV data (default one day). Provider history uses
+    /// its own bar size.
+    #[serde(default)]
+    bar_seconds: Option<f64>,
     #[serde(default = "default_cash")]
     initial_cash: f64,
     #[serde(default)]
@@ -458,24 +575,38 @@ fn backtest_value(st: &AppState, req: BacktestReq) -> Value {
         Ok(s) => s,
         Err(d) => return json!({ "ok": false, "error": { "line": d.line, "message": d.message } }),
     };
+    let mut bar_seconds = req.bar_seconds.unwrap_or_else(default_bar_seconds);
+    let mut data_info = Value::Null;
     let (symbol, bars) = match &req.data {
-        DataSpec::Generate { symbol, generator } => match market::generate(generator, req.bar_seconds) {
+        DataSpec::Generate { symbol, generator } => match market::generate(generator, bar_seconds) {
             Ok(b) => (symbol.clone(), b),
             Err(e) => return fail(e),
         },
-        DataSpec::Csv { symbol, csv } => match market::parse_csv(csv, req.bar_seconds) {
+        DataSpec::Csv { symbol, csv } => match market::parse_csv(csv, bar_seconds) {
             Ok(b) => (symbol.clone(), b),
+            Err(e) => return fail(e),
+        },
+        DataSpec::Provider(h) => match provider_history(st.live.data(), h, unix_now()) {
+            Ok((b, info)) => {
+                bar_seconds = h.bar_size.secs() as f64;
+                data_info = info;
+                (h.symbol.trim().to_owned(), b)
+            }
             Err(e) => return fail(e),
         },
     };
     let prices: Vec<f64> = bars.iter().map(|b| b.close).collect();
-    let market = Market::single(&symbol, bars, req.bar_seconds);
+    let market = Market::single(&symbol, bars, bar_seconds);
     let cfg = Config { machine: req.machine.clone(), params: req.params.clone(), initial_cash: req.initial_cash, fee_bps: req.fee_bps, options: req.options.clone(), ..Default::default() };
     match sim::backtest_with_ai(&strategy, &market, &cfg, ai) {
         Err(e) => json!({ "ok": false, "error": { "line": e.line, "bar": e.bar, "message": e.message } }),
         Ok(b) => {
             let golden = testing::golden("captured from backtest", &symbol, prices, req.params.clone(), req.machine.clone(), &b);
-            json!({ "ok": true, "backtest": b, "golden": golden })
+            let mut out = json!({ "ok": true, "backtest": b, "golden": golden });
+            if !data_info.is_null() {
+                out["data"] = data_info;
+            }
+            out
         }
     }
 }
@@ -1720,6 +1851,149 @@ mod tests {
         st.settings.set_write_policy(false, None);
         let t = atest::call_service(&app, post("/api/settings/cluster/test", json!({"values": {}})).to_request()).await;
         assert_eq!(t.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// A stand-in for Twelve Data's `/time_series`: daily weekday bars of 2026, newest first,
+    /// close 100 + day of the year. Counts the requests it answers.
+    fn fake_daily_history() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{BufRead, BufReader, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = count.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut line = String::new();
+                let _ = r.read_line(&mut line);
+                loop {
+                    let mut h = String::new();
+                    if r.read_line(&mut h).is_err() || h.trim().is_empty() {
+                        break;
+                    }
+                }
+                let target = line.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                let decode = |t: &str| {
+                    let b = t.replace('+', " ").into_bytes();
+                    let mut out = vec![];
+                    let mut i = 0;
+                    while i < b.len() {
+                        if b[i] == b'%' && i + 2 < b.len() {
+                            out.push(u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap(), 16).unwrap());
+                            i += 3;
+                        } else {
+                            out.push(b[i]);
+                            i += 1;
+                        }
+                    }
+                    String::from_utf8(out).unwrap()
+                };
+                let q: BTreeMap<String, String> = target.split_once('?').map(|(_, q)| q.split('&').filter_map(|kv| kv.split_once('=')).map(|(k, v)| (decode(k), decode(v))).collect()).unwrap_or_default();
+                let body = if q.get("apikey").map(String::as_str) != Some("td-test-key-1234") {
+                    json!({"code": 401, "message": "apikey is incorrect", "status": "error"})
+                } else if q.get("symbol").map(String::as_str) == Some("BAD") {
+                    json!({"code": 400, "message": "symbol BAD not found", "status": "error"})
+                } else {
+                    n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let at = |k: &str| ezt_data::time::parse(&json!(q[k]), Some("%Y-%m-%d %H:%M:%S"), ezt_data::time::Tz::UTC).unwrap();
+                    let (lo, hi) = (at("start_date"), at("end_date"));
+                    let jan1 = 1_767_225_600;
+                    let v: Vec<Value> = (0..365i64)
+                        .map(|d| jan1 + d * 86_400)
+                        .filter(|t| !matches!((t / 86_400).rem_euclid(7), 2 | 3) && *t >= lo && *t <= hi)
+                        .rev()
+                        .map(|t| {
+                            let c = 100 + (t - jan1) / 86_400;
+                            json!({"datetime": market::iso_timestamp(t)[..10].to_owned(), "open": c.to_string(), "high": (c + 1).to_string(), "low": (c - 1).to_string(), "close": c.to_string(), "volume": "500"})
+                        })
+                        .collect();
+                    if v.is_empty() {
+                        json!({"code": 400, "message": "No data is available on the specified dates.", "status": "error"})
+                    } else {
+                        json!({"meta": {"symbol": q["symbol"], "exchange": "NASDAQ"}, "values": v, "status": "ok"})
+                    }
+                };
+                let body = body.to_string();
+                let mut s = s;
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        (url, count)
+    }
+
+    #[actix_web::test]
+    async fn backtests_load_history_from_a_data_provider_and_reuse_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path());
+        let app = app!(st);
+        let src = include_str!("../../../examples/threshold.sm");
+        let provider = |extra: Value| {
+            let mut d = json!({"kind": "provider", "provider": "twelvedata", "symbol": "AAPL", "bar_size": "1day"});
+            d.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            json!({"source": src, "data": d, "bar_seconds": 60})
+        };
+        // Nothing is built in.
+        let r: Value = atest::call_and_read_body_json(&app, post("/api/backtest", provider(json!({"start": "2026-03-02"}))).to_request()).await;
+        assert_eq!(r["ok"], false);
+        assert!(r["error"]["message"].as_str().unwrap().contains("no data provider called `twelvedata`"), "{r}");
+
+        // The user imports the example mapping, points it at the stand-in and saves a key.
+        let (url, count) = fake_daily_history();
+        let reg = st.live.data().clone();
+        let file = format!("{}/../../examples/data-providers/twelvedata.json", env!("CARGO_MANIFEST_DIR"));
+        let mut m = web::block({
+            let reg = reg.clone();
+            move || {
+                reg.import_file(std::path::Path::new(&file)).unwrap();
+                reg.export("twelvedata").unwrap()
+            }
+        })
+        .await
+        .unwrap();
+        m["base_url"] = json!(url);
+        web::block({
+            let reg = reg.clone();
+            move || {
+                reg.save(&m).unwrap();
+                reg.set_key("twelvedata", "TWELVEDATA_API_KEY", "td-test-key-1234").unwrap();
+            }
+        })
+        .await
+        .unwrap();
+
+        let range = json!({"start": "2026-03-02", "end": "2026-03-27"});
+        let r: Value = atest::call_and_read_body_json(&app, post("/api/backtest", provider(range.clone())).to_request()).await;
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["backtest"]["stats"]["bars"], 20, "four weeks of weekdays, the whole last day included");
+        assert_eq!(r["data"]["first"], "2026-03-02T00:00:00Z");
+        assert_eq!(r["data"]["last"], "2026-03-27T00:00:00Z");
+        assert_eq!((r["data"]["fetched"].as_u64(), r["data"]["from_cache"].as_u64()), (Some(20), Some(0)));
+        assert_eq!(r["data"]["meta"]["exchange"], "NASDAQ");
+        let asked = count.load(std::sync::atomic::Ordering::SeqCst);
+
+        // The same backtest again reads the saved history and gives the same result.
+        let again: Value = atest::call_and_read_body_json(&app, post("/api/backtest", provider(range.clone())).to_request()).await;
+        assert_eq!((again["data"]["fetched"].as_u64(), again["data"]["from_cache"].as_u64()), (Some(0), Some(20)));
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), asked, "the provider was not asked again");
+        assert_eq!(again["backtest"]["stats"], r["backtest"]["stats"]);
+        assert_eq!(again["golden"]["prices"], r["golden"]["prices"]);
+
+        // Clear errors.
+        for (extra, want) in [
+            (json!({"symbol": "BAD", "start": "2026-03-02", "end": "2026-03-06"}), "AAPL"),
+            (json!({"start": "March"}), "not a date"),
+            (json!({}), "give a start date"),
+            (json!({"bar_size": "90s", "start": "2026-03-02"}), "cannot provide 90s"),
+            (json!({"start": "2026-03-02 09:30", "time_zone": "Mars/Olympus"}), "IANA"),
+            (json!({"bars": 0}), "1 to"),
+        ] {
+            let r: Value = atest::call_and_read_body_json(&app, post("/api/backtest", provider(extra.clone())).to_request()).await;
+            assert_eq!(r["ok"], false, "{extra}");
+            let msg = r["error"]["message"].as_str().unwrap();
+            let want = if extra["symbol"] == "BAD" { "BAD not found" } else { want };
+            assert!(msg.contains(want), "{extra}: {msg}");
+            assert!(!msg.contains("td-test-key-1234"));
+        }
     }
 
     #[actix_web::test]

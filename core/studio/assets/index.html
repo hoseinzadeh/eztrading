@@ -66,10 +66,10 @@
         <summary>Data</summary>
         <div class="grid">
           <label>Source
-            <select id="data-kind"><option value="generate">Synthetic</option><option value="csv">CSV</option></select>
+            <select id="data-kind"><option value="generate">Synthetic</option><option value="csv">CSV</option><option value="provider">Data provider</option></select>
           </label>
           <label>Symbol <input id="data-symbol" value="TEST"></label>
-          <label>Bar size
+          <label id="bar-seconds-wrap">Bar size
             <select id="bar-seconds">
               <option value="86400" selected>1 day</option><option value="604800">1 week</option>
               <option value="3600">1 hour</option><option value="300">5 minutes</option>
@@ -88,6 +88,20 @@
           <label>Start price <input id="gen-start" type="number" min="0.01" step="any" value="100"></label>
           <label>Volatility %/bar <input id="gen-vol" type="number" min="0" step="any" value="1.5"></label>
           <label>Cycle (bars) <input id="gen-period" type="number" min="2" value="60"></label>
+        </div>
+        <div id="provider-fields" hidden>
+          <div class="grid">
+            <label>Provider <select id="hist-provider"></select></label>
+            <label>Bar size <input id="hist-size" list="hist-sizes" value="1day" placeholder="1day, 1h, 5min"><datalist id="hist-sizes"></datalist></label>
+            <label>History
+              <select id="hist-mode"><option value="range">Date range</option><option value="recent">Most recent bars</option></select>
+            </label>
+            <label class="hist-range">From <input id="hist-start" type="date"></label>
+            <label class="hist-range">To <input id="hist-end" type="date"></label>
+            <label class="hist-recent" hidden>Bars <input id="hist-bars" type="number" min="1" max="20000" value="500"></label>
+            <label class="inline"><input id="hist-refresh" type="checkbox"> Fetch again</label>
+          </div>
+          <p class="hint" id="hist-hint">Bars come from a provider you set up under Live &gt; Market data, with its own keys. Dates are whole days in UTC; leave To empty for up to now. Loaded history is saved in the database, so running the backtest again doesn't ask the provider again; tick Fetch again to replace it.</p>
         </div>
         <div id="csv-fields" hidden>
           <textarea id="csv-text" rows="5" spellcheck="false" placeholder="date,close&#10;2024-01-02,101.5&#10;2024-01-03,102.1"></textarea>

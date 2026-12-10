@@ -246,6 +246,10 @@ page can offer, as for brokerage credentials.
   a bar size (each finished bar is applied once). Deployments saved with the old
   `twelve_data` feed load as quotes from a provider you added under the name
   `twelvedata`; without one they report that it is missing.
+* **Studio backtests**: source *Data provider* in the Backtest tab loads a
+  symbol's history for a date range or the most recent bars, and saves it in
+  the database (kind `data_history_cache`) so the same backtest later needs no
+  request; see [studio.md](studio.md#history-from-a-data-provider).
 * **Data server**: `datasrv --provider tradier --symbols AAPL,MSFT --bar-sizes 1min,5min,1day
   --history-bars 5000 --key-file TRADIER_TOKEN=/etc/eztrading/tradier-token`
   (or `provider`, `bar_sizes`, `history_bars` and a `[servers.datasrv.keys]`
@@ -259,7 +263,9 @@ page can offer, as for brokerage credentials.
   prices, listens on `--ws-addr` (default `127.0.0.1:9231`, this machine only;
   `ws_addr` and `reconnect_secs` in `system.toml`). The data server has no
   built-in database password; it reads providers and keys from the database.
-* **Library**: `ezt_data::Registry::with_config(com::db::DataConfig::open(&db_config)?).open("tradier")?.history("AAPL", &"5min".parse()?, start, end)`
+* **Library**: `ezt_data::Registry::with_config(com::db::DataConfig::open(&db_config)?).open("tradier")?.history("AAPL", &"5min".parse()?, start, end)`;
+  `registry.history_cached(...)` and `registry.last_bars_cached(...)` do the
+  same through the saved history
   (`ezt_data::MemoryConfig` keeps records in memory, for tests).
 
 ## Testing a mapping without a key

@@ -135,7 +135,10 @@ users set them up in Studio's Settings or from a JSON file.
 
 Market-data providers use the kinds `data_provider` (the mapping) and `data_provider_keys` (where
 each key comes from), with key values kept as secrets named `data_provider/<provider>/<KEY>`; see
-[data-providers.md](data-providers.md).
+[data-providers.md](data-providers.md). History that backtests loaded from a provider is kept as
+records of kind `data_history_cache`, named `<provider>/<symbol>/<bar size>`; they can be large, are
+safe to delete (they are fetched again), and you may want to leave them out of an export
+(`ezt-db export --kind data_provider`, for example).
 
 A record never holds a secret. Where it needs one, it holds a reference, `{"$secret": "name"}`, and
 the secret is stored apart, encrypted:
