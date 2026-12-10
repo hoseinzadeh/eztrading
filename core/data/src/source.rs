@@ -86,6 +86,7 @@ pub struct NewsItem {
 }
 
 const MAX_NEWS_REQUESTS: usize = 60;
+const NEWS_RETRIES: u64 = 4;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Quote {
@@ -274,7 +275,8 @@ impl Source {
             let t = Duration::from_secs(self.spec.timeout_secs.unwrap_or(15).clamp(1, 120));
             let c = Client::builder()
                 .timeout(t)
-                .connect_timeout(Duration::from_secs(5))
+                // Some APIs are slow to connect; allow them more when their timeout is longer.
+                .connect_timeout((t / 2).max(Duration::from_secs(5)))
                 // A redirect could carry the key to another host.
                 .redirect(reqwest::redirect::Policy::none())
                 .user_agent("ezt-data/0.1")
@@ -431,7 +433,18 @@ impl Source {
             }
             let to = from.saturating_add(window - 1).min(end);
             let vars = BTreeMap::from([("symbol", names.to_api(symbol)), ("start", time::format(from, fmt, self.tz)), ("end", time::format(to, fmt, self.tz))]);
-            let v = self.call(&n.request, &vars)?;
+            // A long range is many requests; wait out a rate limit or a dropped
+            // connection instead of losing the ones already made.
+            let mut tries = 0;
+            let v = loop {
+                match self.call(&n.request, &vars) {
+                    Err(e) if tries < NEWS_RETRIES && (e.kind == ErrorKind::Network || e.message.contains("HTTP 429")) => {
+                        tries += 1;
+                        std::thread::sleep(Duration::from_millis(self.spec.min_request_interval_ms.unwrap_or(1000).min(30_000) * tries));
+                    }
+                    other => break other?,
+                }
+            };
             for row in &json::list_at(&v, n.request.at.as_deref()) {
                 let field = |p: &Option<String>| p.as_deref().and_then(|p| pick(row, p)).and_then(text).unwrap_or_default();
                 let Some(at) = pick(row, &n.map.time).and_then(|t| time::parse(t, n.map.time_format.as_deref(), self.tz)) else { continue };
@@ -445,8 +458,9 @@ impl Source {
             let Some(next) = to.checked_add(1) else { break };
             from = next;
         }
+        // The same story is often carried by several sites on the same day.
         let mut seen = std::collections::HashSet::new();
-        Ok(out.into_values().filter(|i| seen.insert(i.headline.to_lowercase())).collect())
+        Ok(out.into_values().filter(|i| seen.insert((i.time.div_euclid(86_400), i.headline.to_lowercase()))).collect())
     }
 
     /// The latest quote for one symbol.
