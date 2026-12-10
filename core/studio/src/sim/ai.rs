@@ -49,7 +49,7 @@ pub fn for_backtest(
 /// The largest `max_calls` a backtest may ask for.
 pub const MAX_BACKTEST_CALLS: usize = 10_000;
 
-pub(crate) const METHODS: &[&str] = &["ask", "choose", "score", "yes", "json", "ok", "error"];
+pub(crate) const METHODS: &[&str] = &["ask", "choose", "score", "yes", "json", "sentiment", "ok", "error"];
 
 impl<'a> Interp<'a> {
     fn text_arg(&self, v: &Value) -> R<String> {
@@ -62,7 +62,7 @@ impl<'a> Interp<'a> {
 
     /// One call. `Ok(Err(why))` is a failure the strategy falls back from;
     /// `Err` stops the run (a restarted deployment that no longer matches its log).
-    fn ask_ai(&mut self, conn: &str, system: String, prompt: String) -> R<Result<String, String>> {
+    pub(super) fn ask_ai(&mut self, conn: &str, system: String, prompt: String) -> R<Result<String, String>> {
         self.st.ai_calls += 1;
         let p = Prompt { system, prompt };
         let r = match self.st.ai.as_mut() {
@@ -79,7 +79,7 @@ impl<'a> Interp<'a> {
         }
     }
 
-    fn fall_back(&mut self, why: String, fallback: Value) -> Value {
+    pub(super) fn fall_back(&mut self, why: String, fallback: Value) -> Value {
         self.st.ai_fallbacks += 1;
         let note = format!("AI: {why}; the fallback was used");
         if self.st.ai_reported.len() < 50 && self.st.ai_reported.insert(note.clone()) {
@@ -93,6 +93,7 @@ impl<'a> Interp<'a> {
         match (m, &args[..]) {
             ("ok", []) => Ok(Value::Bool(self.st.ai_last_error.is_none())),
             ("error", []) => Ok(Value::Str(self.st.ai_last_error.clone().unwrap_or_default())),
+            ("sentiment", _) => self.sentiment(conn, &args),
             ("ask", [prompt, fallback]) => {
                 let prompt = self.text_arg(prompt)?;
                 match self.ask_ai(conn, "Answer briefly and plainly.".into(), prompt)? {
@@ -174,7 +175,7 @@ impl<'a> Interp<'a> {
                 }
             }
             _ => self.err(format!(
-                "an AI connection has no method `{m}` with {} argument(s); use ask(prompt, fallback), choose(prompt, options, fallback), score(prompt, low, high, fallback), yes(prompt, fallback), json(prompt, fields), ok() or error()",
+                "an AI connection has no method `{m}` with {} argument(s); use sentiment(symbol, fallback), ask(prompt, fallback), choose(prompt, options, fallback), score(prompt, low, high, fallback), yes(prompt, fallback), json(prompt, fields), ok() or error()",
                 args.len()
             )),
         }

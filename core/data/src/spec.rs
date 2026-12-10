@@ -70,6 +70,9 @@ pub struct Spec {
     /// Which markets are open (optional; lets the data server skip fetches while a market is closed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub markets: Option<MarketsEndpoint>,
+    /// News headlines about a symbol (optional).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub news: Option<NewsEndpoint>,
     /// Live prices pushed over a WebSocket (optional; without it live prices are polled from `quote`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream: Option<StreamSpec>,
@@ -224,6 +227,42 @@ pub struct BarMap {
     pub close: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume: Option<String>,
+    /// Format of `time` when it is text and not detected automatically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_format: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct NewsEndpoint {
+    /// Placeholders: `{symbol} {start} {end}`.
+    #[serde(flatten)]
+    pub request: Request,
+    /// How `{start}`/`{end}` are written: `unix`, `unix_ms`, or a strftime pattern such as `%Y-%m-%d`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_format: Option<String>,
+    /// Ask for at most this many days at a time (for APIs that cap the items per reply).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_days: Option<u32>,
+    /// How this API writes the symbol, when it differs from `symbols` (e.g. a company name).
+    #[serde(default, skip_serializing_if = "SymbolMap::is_default")]
+    pub symbols: SymbolMap,
+    /// Fields of one article (paths inside each element of the list at `at`).
+    pub map: NewsMap,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct NewsMap {
+    /// When it was published.
+    pub time: String,
+    pub headline: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
     /// Format of `time` when it is text and not detected automatically.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_format: Option<String>,
@@ -433,8 +472,8 @@ impl Spec {
         for k in self.bar_sizes.keys() {
             BarSize::parse(k).ok_or_else(|| format!("`bar_sizes`: `{k}` is not a bar size (examples: 1min, 1h, 1day)"))?;
         }
-        if self.history.is_empty() && self.quote.is_none() && self.stream.is_none() {
-            return Err("describe at least one of `history`, `quote` or `stream`".into());
+        if self.history.is_empty() && self.quote.is_none() && self.stream.is_none() && self.news.is_none() {
+            return Err("describe at least one of `history`, `quote`, `stream` or `news`".into());
         }
         if !self.history.is_empty() && self.bar_sizes.is_empty() {
             return Err("`history` needs `bar_sizes`".into());
@@ -476,6 +515,12 @@ impl Spec {
             }
             if q.poll_secs == Some(0) {
                 return Err("`quote.poll_secs` must be at least 1".into());
+            }
+        }
+        if let Some(n) = &self.news {
+            check_req("news", &n.request, &["symbol", "start", "end"])?;
+            if n.window_days == Some(0) {
+                return Err("`news.window_days` must be at least 1".into());
             }
         }
         if let Some(e) = &self.earliest {

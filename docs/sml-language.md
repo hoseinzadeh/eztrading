@@ -191,6 +191,62 @@ and a guard that reads it is simply false.
 bar where `a` moves above (below) `b`, for example two averages.
 `bar_index()` is the number of the current bar, from 0.
 
+## Statistics, short selling and news
+
+These run in Studio (backtests, tests and paper deployments), **not** in the
+compiled C++ engine.
+
+**Statistics** work on lists of numbers. `Tickers[sym].closes(60)` gives the last
+60 closes, oldest first, and `returns(list)` turns prices into per-bar returns
+(0.01 = 1%).
+
+| Function | Gives |
+| --- | --- |
+| `variance(x)`, `stdev(x)` | spread (sample, divides by n-1) |
+| `median(x)`, `percentile(x, p)` | p from 0 to 100 |
+| `zscore(x)` | how many standard deviations the last value is from the mean |
+| `covariance(a, b)`, `correlation(a, b)`, `dot(a, b)` | two lists of equal length |
+| `linreg(y)` or `linreg(x, y)` | `Map` with `slope`, `intercept`, `r2` |
+| `regress({x1, x2}, y)` | least squares with several inputs: `{intercept, b1, b2}` |
+| `solve(matrix, values)` | solves a linear system; a matrix is a list of rows |
+| `cov_matrix({r1, r2, r3})` | covariance matrix of several return lists |
+| `min_variance_weights(matrix)` | long-only weights that add to 1 with the least risk |
+
+```sml
+let ra = returns(Tickers[a].closes(61));
+let rb = returns(Tickers[b].closes(61));
+let w = min_variance_weights(cov_matrix({ra, rb}));   // w[0] for a, w[1] for b
+```
+
+**Short selling.** `account.short(sym, shares)` sells shares you do not hold;
+`account.cover(sym, shares)` buys them back (never more than are short). A short
+position has negative `shares`. Total short value is limited to the account's
+equity, and there is no borrowing fee or margin call. `account.sell` still never
+sells more than you hold, and `short` is refused while you hold the stock. Only
+the simulated account does this: a brokerage connection refuses the order.
+
+**News.** `news(sym)` is a list of headlines from the last 3 days, newest first
+(`news(sym, 7 days)` looks further back). `brain.sentiment(sym, fallback)` or
+`brain.sentiment(sym, 7 days, fallback)` asks the AI to score them from -1 (bad
+for the price) to 1 (good). With no headlines it returns the fallback without
+calling the AI.
+
+```sml
+param brain: AI = "" as "AI connection";
+...
+state OUT: goto BUY on mood > 0.4 {
+    mood = brain.sentiment(sym, 3 days, 0);
+}
+```
+
+A backtest gets news only when you choose a news source (Backtest > News) and
+the prices have real dates. A bar sees only what was published before it closed
+(daily bars count as closing at 20:00 UTC). Paper and live deployments do not
+receive news yet. See [`examples/news_trader.sm`](../examples/news_trader.sm).
+
+**Several symbols.** Type `ORCL, AAPL, MSFT` in the backtest's symbol box. A
+`Vec<Symbol>` parameter then holds all of them, and buy-and-hold is an equal mix.
+
 ## Asking AI from a strategy
 
 A strategy can ask an AI model for a judgment: whether news reads as good or

@@ -28,10 +28,12 @@ use std::collections::{BTreeMap, HashMap};
 pub(crate) mod ai;
 pub(crate) mod indicators;
 mod stats;
+pub mod news;
+pub use news::News;
 
 /// Whether `name` is a function every strategy can call.
 pub(crate) fn is_builtin(name: &str) -> bool {
-    stdlib::FUNCTIONS.contains(&name) || stats::FUNCTIONS.contains(&name)
+    name == "news" || stdlib::FUNCTIONS.contains(&name) || stats::FUNCTIONS.contains(&name)
 }
 pub(crate) mod stdlib;
 #[cfg(test)]
@@ -153,6 +155,9 @@ pub struct Config {
     /// the moves happened.
     #[serde(skip)]
     pub detail: Arc<Detail>,
+    /// News the strategy can read (none: `news()` is empty).
+    #[serde(skip)]
+    pub news: Option<Arc<News>>,
     pub risk: Risk,
     /// How options are listed, priced and settled on the simulated account, and the
     /// contract size and expiry time the engine books them with. All have defaults.
@@ -175,7 +180,7 @@ pub struct Risk {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { machine: None, params: BTreeMap::new(), initial_cash: 100_000.0, fee_bps: 0.0, slippage_bps: 0.0, detail: Default::default(), risk: Risk::default(), options: options::SimulatedOptions::default(), client_prefix: None }
+        Self { machine: None, params: BTreeMap::new(), initial_cash: 100_000.0, fee_bps: 0.0, slippage_bps: 0.0, detail: Default::default(), news: None, risk: Risk::default(), options: options::SimulatedOptions::default(), client_prefix: None }
     }
 }
 
@@ -325,6 +330,7 @@ struct State {
     ai_reported: std::collections::HashSet<String>,
     ai_calls: u64,
     ai_fallbacks: u64,
+    news: Option<Arc<News>>,
 }
 
 struct Interp<'a> {
@@ -683,6 +689,7 @@ impl<'a> Interp<'a> {
                 Ok(Value::Unit)
             }
             "sleep" => Ok(Value::Unit),
+            "news" => self.news_builtin(&args),
             _ => self.builtin(name, args),
         }
     }
@@ -1849,6 +1856,9 @@ impl Engine {
         if !(cfg.fee_bps.is_finite() && (0.0..=1000.0).contains(&cfg.fee_bps)) {
             return Err(plain("fee_bps must be between 0 and 1000"));
         }
+        if !(cfg.slippage_bps.is_finite() && (0.0..=1000.0).contains(&cfg.slippage_bps)) {
+            return Err(plain("slippage_bps must be between 0 and 1000"));
+        }
         if let Some(cap) = cfg.risk.max_position_value {
             if !(cap.is_finite() && cap > 0.0) {
                 return Err(plain("max_position_value must be positive"));
@@ -1866,7 +1876,7 @@ impl Engine {
             let events: HashMap<&str, &EventDef> = strategy.events.iter().chain(&machine.events).chain(&strategy.functions).chain(&machine.functions).map(|e| (e.name.as_str(), e)).collect();
             let simulated = broker.environment() == bk::Environment::Simulated;
             let prefix = cfg.client_prefix.clone().unwrap_or_else(|| "sim".into());
-            let st = State { fee: if simulated { cfg.fee_bps / 10_000.0 } else { 0.0 }, risk: cfg.risk.clone(), opts: cfg.options.clone(), broker: Some(broker), prefix, ai, ..Default::default() };
+            let st = State { fee: if simulated { (cfg.fee_bps + cfg.slippage_bps) / 10_000.0 } else { 0.0 }, news: cfg.news.clone(), risk: cfg.risk.clone(), opts: cfg.options.clone(), broker: Some(broker), prefix, ai, ..Default::default() };
             let mut it = Interp { machine, market: &market, events, st };
             it.init_machine(&cfg.params).map_err(|f| fail_to_err(f, 0))?;
             let instances = it.launch_all().map_err(|f| fail_to_err(f, 0))?;

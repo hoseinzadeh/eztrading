@@ -24,6 +24,6 @@ pub use cache::{Loaded, HISTORY_CACHE};
 pub use config::{Config, ConfigSource, MemoryConfig};
 pub use keys::{KeySource, Keys, SecretStore};
 pub use registry::{check_keys, check_mapping, ProviderInfo, Registry, TestResult};
-pub use source::{Bar, Error, ErrorKind, History, MarketInfo, Quote, Source};
+pub use source::{Bar, Error, ErrorKind, History, MarketInfo, NewsItem, Quote, Source};
 pub use spec::Spec;
 pub use stream::Tick;

@@ -23,6 +23,7 @@ pub struct ProviderInfo {
     /// Bar sizes the API serves itself.
     pub bar_sizes: Vec<String>,
     pub history: bool,
+    pub news: bool,
     pub quotes: bool,
     pub streaming: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -127,6 +128,7 @@ impl Registry {
                     docs_url: spec.docs_url.clone(),
                     bar_sizes: spec.native_sizes().iter().map(BarSize::to_string).collect(),
                     history: !spec.history.is_empty(),
+                    news: spec.news.is_some(),
                     quotes: spec.quote.is_some(),
                     streaming: spec.stream.is_some(),
                     poll_secs: spec.quote.as_ref().and_then(|q| q.poll_secs),
@@ -143,6 +145,7 @@ impl Registry {
                 hosts: vec![],
                 bar_sizes: vec![],
                 history: false,
+                news: false,
                 quotes: false,
                 streaming: false,
                 poll_secs: None,

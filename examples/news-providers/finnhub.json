@@ -1,0 +1,33 @@
+{
+  "format": "eztrading-config",
+  "version": 1,
+  "configs": [
+    {
+      "kind": "data_provider",
+      "name": "finnhub",
+      "body": {
+        "name": "finnhub",
+        "description": "Finnhub company news by ticker. Needs a free API key from finnhub.io.",
+        "docs_url": "https://finnhub.io/docs/api/company-news",
+        "base_url": "https://finnhub.io",
+        "base_url_env": ["FINNHUB_API_URL"],
+        "keys": [{ "name": "FINNHUB_API_KEY", "label": "API key", "help": "From your Finnhub dashboard." }],
+        "headers": { "X-Finnhub-Token": "${FINNHUB_API_KEY}" },
+        "min_request_interval_ms": 1100,
+        "news": {
+          "path": "/api/v1/company-news",
+          "query": { "symbol": "{symbol}", "from": "{start}", "to": "{end}" },
+          "time_format": "%Y-%m-%d",
+          "window_days": 7,
+          "map": {
+            "time": "datetime",
+            "headline": "headline",
+            "summary": "summary",
+            "source": "source",
+            "url": "url"
+          }
+        }
+      }
+    }
+  ]
+}

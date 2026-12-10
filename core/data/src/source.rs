@@ -71,6 +71,22 @@ pub struct History {
     pub meta: BTreeMap<String, String>,
 }
 
+/// One news article about a symbol.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct NewsItem {
+    /// When it was published (Unix seconds).
+    pub time: i64,
+    pub headline: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub url: String,
+}
+
+const MAX_NEWS_REQUESTS: usize = 60;
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Quote {
     pub last: Option<f64>,
@@ -396,6 +412,41 @@ impl Source {
 
     fn sym_vars<'a>(&self, symbol: &str) -> BTreeMap<&'a str, String> {
         BTreeMap::from([("symbol", self.spec.symbols.to_api(symbol))])
+    }
+
+    /// News about a symbol published in `[start, end]`, oldest first, without repeated
+    /// headlines. A long range is asked for in pieces (`window_days`).
+    pub fn news(&self, symbol: &str, start: i64, end: i64) -> Result<Vec<NewsItem>> {
+        let n = self.spec.news.as_ref().ok_or_else(|| Error::config(format!("{} has no news endpoint", self.spec.name)))?;
+        let names = if n.symbols == Default::default() { &self.spec.symbols } else { &n.symbols };
+        let window = n.window_days.map_or(i64::MAX, |d| i64::from(d) * 86_400);
+        let fmt = n.time_format.as_deref();
+        let mut out: BTreeMap<(i64, String), NewsItem> = BTreeMap::new();
+        let mut from = start;
+        let mut asked = 0;
+        while from <= end {
+            asked += 1;
+            if asked > MAX_NEWS_REQUESTS {
+                return Err(Error::config(format!("that news range needs more than {MAX_NEWS_REQUESTS} requests; use a shorter range")));
+            }
+            let to = from.saturating_add(window - 1).min(end);
+            let vars = BTreeMap::from([("symbol", names.to_api(symbol)), ("start", time::format(from, fmt, self.tz)), ("end", time::format(to, fmt, self.tz))]);
+            let v = self.call(&n.request, &vars)?;
+            for row in &json::list_at(&v, n.request.at.as_deref()) {
+                let field = |p: &Option<String>| p.as_deref().and_then(|p| pick(row, p)).and_then(text).unwrap_or_default();
+                let Some(at) = pick(row, &n.map.time).and_then(|t| time::parse(t, n.map.time_format.as_deref(), self.tz)) else { continue };
+                let Some(headline) = pick(row, &n.map.headline).and_then(text).filter(|h| !h.trim().is_empty()) else { continue };
+                if at < start || at > end {
+                    continue;
+                }
+                let item = NewsItem { time: at, headline: headline.trim().to_owned(), summary: field(&n.map.summary), source: field(&n.map.source), url: field(&n.map.url) };
+                out.insert((at, item.headline.clone()), item);
+            }
+            let Some(next) = to.checked_add(1) else { break };
+            from = next;
+        }
+        let mut seen = std::collections::HashSet::new();
+        Ok(out.into_values().filter(|i| seen.insert(i.headline.to_lowercase())).collect())
     }
 
     /// The latest quote for one symbol.

@@ -478,6 +478,25 @@ function showDataFields(kind) {
   if (kind === 'provider') loadHistoryProviders();
 }
 
+// News and AI choices apply to any kind of price data.
+function newsAndAi() {
+  const extra = {};
+  if ($('bt-news').value) extra.news = { provider: $('bt-news').value };
+  if ($('bt-ai').value !== 'off') extra.ai = { mode: $('bt-ai').value };
+  return extra;
+}
+
+async function loadNewsProviders() {
+  const sel = $('bt-news');
+  const keep = sel.value;
+  let providers = [];
+  try { providers = (await api('GET', '/api/data-providers')).providers || []; } catch (e) { return; }
+  sel.textContent = '';
+  sel.append(el('option', { value: '', textContent: 'None' }));
+  for (const p of providers.filter((x) => x.news)) sel.append(el('option', { value: p.name, textContent: p.ready ? p.name : `${p.name} (key missing)` }));
+  if ([...sel.options].some((o) => o.value === keep)) sel.value = keep;
+}
+
 function backtestRequest() {
   const kind = $('data-kind').value;
   const symbol = $('data-symbol').value.trim() || 'TEST';
@@ -490,6 +509,7 @@ function backtestRequest() {
       initial_cash: Number($('cash').value),
       fee_bps: Number($('fee').value),
       slippage_bps: Number($('slippage').value),
+      ...newsAndAi(),
     };
   }
   const data = kind === 'generate'
@@ -514,6 +534,7 @@ function backtestRequest() {
     initial_cash: Number($('cash').value),
     fee_bps: Number($('fee').value),
     slippage_bps: Number($('slippage').value),
+    ...newsAndAi(),
   };
 }
 
@@ -2639,6 +2660,8 @@ function wire() {
   $('btn-tests').addEventListener('click', () => runTests(true));
   $('btn-run-tests').addEventListener('click', () => runTests(true));
   $('btn-golden').addEventListener('click', addGoldenTest);
+  $('bt-news').addEventListener('focus', loadNewsProviders);
+  loadNewsProviders();
   $('btn-test-template').addEventListener('click', () => {
     $('tests-text').value = fmtJson(TEST_TEMPLATE);
     state.testsDirty = true;

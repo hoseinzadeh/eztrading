@@ -553,12 +553,61 @@ struct BacktestReq {
     fee_bps: f64,
     #[serde(default)]
     slippage_bps: f64,
+    /// Where the strategy's `news()` comes from (none: there is no news).
+    #[serde(default)]
+    news: Option<BacktestNews>,
     /// How the simulated account lists and prices options.
     #[serde(default)]
     options: ezt_broker::options::SimulatedOptions,
     /// How the strategy's AI calls are answered (off by default).
     #[serde(default)]
     ai: BacktestAi,
+}
+
+#[derive(Deserialize)]
+struct BacktestNews {
+    provider: String,
+}
+
+/// Loads the news for a backtest's symbols and dates, keeping a copy in the workspace
+/// so that running the same backtest again asks nothing.
+fn backtest_news(st: &AppState, provider: &str, market: &Market, now: i64) -> Result<(sim::News, Value), String> {
+    let spec = st.live.data().spec(provider)?;
+    if spec.news.is_none() {
+        return Err(format!("{provider} has no news"));
+    }
+    let mut news = sim::News::new();
+    let mut counts = serde_json::Map::new();
+    let mut source = None;
+    for (symbol, bars) in &market.series {
+        let close = |b: Option<&market::Bar>| b.and_then(|b| sim::news::bar_close(&b.label, market.bar_secs));
+        let (Some(first), Some(last)) = (close(bars.first()), close(bars.last())) else {
+            return Err("news needs price data with real dates: use history from a data provider or a CSV with dates".into());
+        };
+        // A week before the first bar, so it has something to look back on.
+        let (from, to) = (first - 7 * 86_400, last.min(now));
+        let file: String = format!("{provider}-{symbol}-{from}-{to}").chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
+        let path = st.dir.join(".news").join(format!("{file}.json"));
+        let saved = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<Vec<ezt_data::NewsItem>>(&t).ok());
+        let items = match saved {
+            Some(i) => i,
+            None => {
+                if source.is_none() {
+                    source = Some(st.live.data().open(provider).map_err(|e| e.message)?);
+                }
+                let items = source.as_ref().expect("opened above").news(symbol, from, to).map_err(|e| format!("news for {symbol} from {provider}: {}", e.message))?;
+                // Only a range that is over cannot gain more articles later.
+                if to < now - 86_400 {
+                    let _ = std::fs::create_dir_all(st.dir.join(".news"));
+                    let _ = std::fs::write(&path, serde_json::to_vec(&items).unwrap_or_default());
+                }
+                items
+            }
+        };
+        counts.insert(symbol.clone(), json!(items.len()));
+        news.insert(symbol.clone(), items);
+    }
+    Ok((news, json!({ "provider": provider, "articles": counts })))
 }
 
 #[derive(Deserialize)]
@@ -678,7 +727,18 @@ fn backtest_value(st: &AppState, req: BacktestReq) -> Value {
             detail.insert(symbol.clone(), market::split_into(bars, fine));
         }
     }
-    let cfg = Config { machine: req.machine.clone(), params: req.params.clone(), initial_cash: req.initial_cash, fee_bps: req.fee_bps, slippage_bps: req.slippage_bps, detail: Arc::new(detail), options: req.options.clone(), ..Default::default() };
+    let mut news_info = Value::Null;
+    let mut news = None;
+    if let Some(n) = req.news.as_ref().filter(|n| !n.provider.is_empty()) {
+        match backtest_news(st, &n.provider, &market, unix_now()) {
+            Ok((items, info)) => {
+                news = Some(Arc::new(items));
+                news_info = info;
+            }
+            Err(e) => return fail(e),
+        }
+    }
+    let cfg = Config { machine: req.machine.clone(), params: req.params.clone(), initial_cash: req.initial_cash, fee_bps: req.fee_bps, slippage_bps: req.slippage_bps, detail: Arc::new(detail), news, options: req.options.clone(), ..Default::default() };
     match sim::backtest_with_ai(&strategy, &market, &cfg, ai) {
         Err(e) => json!({ "ok": false, "error": { "line": e.line, "bar": e.bar, "message": e.message } }),
         Ok(mut b) => {
@@ -690,6 +750,9 @@ fn backtest_value(st: &AppState, req: BacktestReq) -> Value {
             let mut out = json!({ "ok": true, "backtest": b, "golden": golden });
             if !data_info.is_null() {
                 out["data"] = data_info;
+            }
+            if !news_info.is_null() {
+                out["news"] = news_info;
             }
             out
         }

@@ -1,0 +1,58 @@
+{
+  "format": "eztrading-config",
+  "version": 1,
+  "configs": [
+    {
+      "kind": "data_provider",
+      "name": "gdelt",
+      "body": {
+        "name": "gdelt",
+        "description": "GDELT: worldwide news headlines, free and without a key. It searches by words, so tickers are mapped to company names; allow one request every 5 seconds.",
+        "docs_url": "https://blog.gdeltproject.org/gdelt-doc-2-0-api-debuts/",
+        "base_url": "https://api.gdeltproject.org",
+        "base_url_env": ["GDELT_API_URL"],
+        "min_request_interval_ms": 6000,
+        "timeout_secs": 30,
+        "news": {
+          "path": "/api/v2/doc/doc",
+          "query": {
+            "query": "\"{symbol}\" (stock OR shares) sourcelang:english",
+            "mode": "artlist",
+            "format": "json",
+            "sort": "hybridrel",
+            "maxrecords": "50",
+            "startdatetime": "{start}",
+            "enddatetime": "{end}"
+          },
+          "time_format": "%Y%m%d%H%M%S",
+          "window_days": 14,
+          "at": "articles",
+          "symbols": {
+            "rename": {
+              "AAPL": "Apple",
+              "AMD": "Advanced Micro Devices",
+              "AMZN": "Amazon",
+              "GOOG": "Google",
+              "GOOGL": "Google",
+              "IBM": "IBM",
+              "INTC": "Intel",
+              "META": "Meta Platforms",
+              "MSFT": "Microsoft",
+              "NFLX": "Netflix",
+              "NVDA": "Nvidia",
+              "ORCL": "Oracle",
+              "TSLA": "Tesla"
+            }
+          },
+          "map": {
+            "time": "seendate",
+            "time_format": "%Y%m%dT%H%M%SZ",
+            "headline": "title",
+            "source": "domain",
+            "url": "url"
+          }
+        }
+      }
+    }
+  ]
+}

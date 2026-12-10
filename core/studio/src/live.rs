@@ -641,7 +641,7 @@ impl Manager {
             let sink = call_sink(&dir).map_err(LiveError::Internal)?;
             trading = Some(self.brokers.trading(broker, effective, sink, vec![], bk::ReplayGate::opened()).map_err(LiveError::Invalid)?);
         }
-        let cfg = Config { slippage_bps: 0.0, detail: Default::default(), machine: req.machine.clone(), params: req.params.clone(), initial_cash, fee_bps, risk: risk.clone(), options: req.options.clone(), client_prefix: Some(id.clone()) };
+        let cfg = Config { slippage_bps: 0.0, detail: Default::default(), news: None, machine: req.machine.clone(), params: req.params.clone(), initial_cash, fee_bps, risk: risk.clone(), options: req.options.clone(), client_prefix: Some(id.clone()) };
         let strategy = Arc::new(strategy);
         let engine = match trading {
             Some(b) => Engine::with_broker(strategy, &req.feed.symbols(), bar_seconds, &cfg, b),
@@ -738,7 +738,7 @@ impl Manager {
         let text = std::fs::read_to_string(dir.join("deployment.json")).map_err(|e| e.to_string())?;
         let mut stored: Stored = serde_json::from_str(&text).map_err(|e| format!("deployment.json: {e}"))?;
         let strategy = model::parse(&stored.source).map_err(|d| format!("stored strategy: {}", d.message))?;
-        let cfg = Config { slippage_bps: 0.0, detail: Default::default(),
+        let cfg = Config { slippage_bps: 0.0, detail: Default::default(), news: None,
             machine: stored.machine.clone(),
             params: stored.params.clone(),
             initial_cash: stored.initial_cash,

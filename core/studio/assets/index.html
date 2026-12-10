@@ -118,6 +118,8 @@
           <label>Starting cash <input id="cash" type="number" min="1" step="any" value="100000"></label>
           <label>Fee (bps per fill) <input id="fee" type="number" min="0" max="1000" step="any" value="0"></label>
           <label title="How much worse than the price market and stop orders fill">Slippage (bps) <input id="slippage" type="number" min="0" max="1000" step="any" value="0"></label>
+          <label title="Where news() and sentiment() get headlines. Needs price data with real dates.">News <select id="bt-news"><option value="">None</option></select></label>
+          <label title="Whether the strategy's AI calls are really made. Answers are remembered, so a rerun asks nothing again.">AI calls <select id="bt-ai"><option value="off">Off (use fallbacks)</option><option value="cache">On (remember answers)</option></select></label>
         </div>
       </details>
       <details open class="card">
