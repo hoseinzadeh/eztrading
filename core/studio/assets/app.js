@@ -443,6 +443,7 @@ function providerHistoryRequest(symbol) {
     bar_size: $('hist-size').value.trim() || '1day',
     refresh: $('hist-refresh').checked,
   };
+  if ($('hist-detail').value) data.detail_bar_size = $('hist-detail').value;
   if ($('hist-mode').value === 'recent') {
     data.bars = Number($('hist-bars').value);
   } else {
@@ -488,6 +489,7 @@ function backtestRequest() {
       data: providerHistoryRequest($('data-symbol').value.trim()),
       initial_cash: Number($('cash').value),
       fee_bps: Number($('fee').value),
+      slippage_bps: Number($('slippage').value),
     };
   }
   const data = kind === 'generate'
@@ -511,6 +513,7 @@ function backtestRequest() {
     bar_seconds: Number($('bar-seconds').value),
     initial_cash: Number($('cash').value),
     fee_bps: Number($('fee').value),
+    slippage_bps: Number($('slippage').value),
   };
 }
 

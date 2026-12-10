@@ -415,6 +415,9 @@ struct ProviderHistory {
     /// Ask the provider again instead of using saved history.
     #[serde(default)]
     refresh: bool,
+    /// Also load these smaller bars and match limit and stop orders against them.
+    #[serde(default)]
+    detail_bar_size: Option<ezt_data::BarSize>,
 }
 
 fn unix_now() -> i64 {
@@ -548,6 +551,8 @@ struct BacktestReq {
     initial_cash: f64,
     #[serde(default)]
     fee_bps: f64,
+    #[serde(default)]
+    slippage_bps: f64,
     /// How the simulated account lists and prices options.
     #[serde(default)]
     options: ezt_broker::options::SimulatedOptions,
@@ -597,6 +602,7 @@ fn backtest_value(st: &AppState, req: BacktestReq) -> Value {
         return fail(format!("at most {} symbols are supported", market::MAX_SYMBOLS));
     }
     let mut series = vec![];
+    let mut detail_bars: Vec<(String, Vec<market::Bar>)> = vec![];
     match &req.data {
         DataSpec::Generate { generator, .. } => {
             for (i, symbol) in wanted.iter().enumerate() {
@@ -632,6 +638,19 @@ fn backtest_value(st: &AppState, req: BacktestReq) -> Value {
                     Err(e) => return fail(e),
                 }
             }
+            if let Some(fine) = h.detail_bar_size {
+                if fine.secs() >= h.bar_size.secs() {
+                    return fail(format!("the finer bar size ({fine}) must be smaller than the bar size ({})", h.bar_size));
+                }
+                for (symbol, bars) in &series {
+                    let (Some(first), Some(last)) = (bars.first(), bars.last()) else { continue };
+                    let wanted = ProviderHistory { symbol: symbol.clone(), bar_size: fine, start: Some(first.label.clone()), end: Some(last.label.clone()), bars: None, detail_bar_size: None, ..h.clone() };
+                    match provider_history(st.live.data(), &wanted, unix_now()) {
+                        Ok((b, _)) => detail_bars.push((symbol.clone(), b)),
+                        Err(e) => return fail(e),
+                    }
+                }
+            }
             data_info = infos.first().cloned().unwrap_or(Value::Null);
             if infos.len() > 1 {
                 data_info["symbols"] = Value::Array(infos);
@@ -653,7 +672,13 @@ fn backtest_value(st: &AppState, req: BacktestReq) -> Value {
             Err(e) => return fail(e),
         }
     };
-    let cfg = Config { machine: req.machine.clone(), params: req.params.clone(), initial_cash: req.initial_cash, fee_bps: req.fee_bps, options: req.options.clone(), ..Default::default() };
+    let mut detail = sim::Detail::new();
+    for (symbol, fine) in &detail_bars {
+        if let Some(bars) = market.series.get(symbol) {
+            detail.insert(symbol.clone(), market::split_into(bars, fine));
+        }
+    }
+    let cfg = Config { machine: req.machine.clone(), params: req.params.clone(), initial_cash: req.initial_cash, fee_bps: req.fee_bps, slippage_bps: req.slippage_bps, detail: Arc::new(detail), options: req.options.clone(), ..Default::default() };
     match sim::backtest_with_ai(&strategy, &market, &cfg, ai) {
         Err(e) => json!({ "ok": false, "error": { "line": e.line, "bar": e.bar, "message": e.message } }),
         Ok(mut b) => {

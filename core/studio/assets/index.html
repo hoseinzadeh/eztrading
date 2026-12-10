@@ -99,6 +99,9 @@
             <label class="hist-range">From <input id="hist-start" type="date"></label>
             <label class="hist-range">To <input id="hist-end" type="date"></label>
             <label class="hist-recent" hidden>Bars <input id="hist-bars" type="number" min="1" max="20000" value="500"></label>
+            <label title="Match limit and stop orders against smaller bars, so the order of moves inside a bar is known">Match orders on
+              <select id="hist-detail"><option value="">The same bars</option><option value="1h">1-hour bars</option><option value="15min">15-minute bars</option><option value="5min">5-minute bars</option></select>
+            </label>
             <label class="inline"><input id="hist-refresh" type="checkbox"> Fetch again</label>
           </div>
           <p class="hint" id="hist-hint">Bars come from a provider you set up under Live &gt; Market data, with its own keys. Dates are whole days in UTC; leave To empty for up to now. Loaded history is saved in the database, so running the backtest again doesn't ask the provider again; tick Fetch again to replace it.</p>
@@ -114,6 +117,7 @@
         <div class="grid">
           <label>Starting cash <input id="cash" type="number" min="1" step="any" value="100000"></label>
           <label>Fee (bps per fill) <input id="fee" type="number" min="0" max="1000" step="any" value="0"></label>
+          <label title="How much worse than the price market and stop orders fill">Slippage (bps) <input id="slippage" type="number" min="0" max="1000" step="any" value="0"></label>
         </div>
       </details>
       <details open class="card">

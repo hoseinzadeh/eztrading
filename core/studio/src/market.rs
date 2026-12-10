@@ -94,6 +94,22 @@ impl Market {
     }
 }
 
+/// Sorts finer bars into the bar of `bars` they fall in. A finer bar belongs to the
+/// last bar that starts at or before it; times are compared as labels (ISO dates and
+/// times sort in time order). Finer bars after the last bar's day are left out.
+pub fn split_into(bars: &[Bar], fine: &[Bar]) -> Vec<Vec<ezt_broker::Candle>> {
+    let mut out = vec![vec![]; bars.len()];
+    for f in fine {
+        let after = bars.partition_point(|b| b.label.as_str() <= f.label.as_str());
+        let Some(i) = after.checked_sub(1) else { continue };
+        if i + 1 == bars.len() && !f.label.starts_with(bars[i].label.get(..10).unwrap_or(&bars[i].label)) {
+            continue;
+        }
+        out[i].push(ezt_broker::Candle { open: f.open, high: f.high, low: f.low, close: f.close });
+    }
+    out
+}
+
 /// Builds bars from close prices only (used by tests and the generators' labels).
 pub fn bars_from_closes(closes: &[f64], bar_secs: f64) -> Vec<Bar> {
     let mut prev = closes.first().copied().unwrap_or(0.0);

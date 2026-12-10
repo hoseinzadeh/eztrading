@@ -147,6 +147,12 @@ pub struct Config {
     pub initial_cash: f64,
     /// Trading cost per fill, in basis points of the traded value.
     pub fee_bps: f64,
+    /// How much worse than the quoted price market and stop orders fill, in basis points.
+    pub slippage_bps: f64,
+    /// Finer prices inside each bar, used only to match resting orders in the order
+    /// the moves happened.
+    #[serde(skip)]
+    pub detail: Arc<Detail>,
     pub risk: Risk,
     /// How options are listed, priced and settled on the simulated account, and the
     /// contract size and expiry time the engine books them with. All have defaults.
@@ -155,6 +161,9 @@ pub struct Config {
     #[serde(skip)]
     pub client_prefix: Option<String>,
 }
+
+/// For each symbol, the finer candles inside bar 0, bar 1, ... (empty where there are none).
+pub type Detail = BTreeMap<String, Vec<Vec<bk::Candle>>>;
 
 /// Guards enforced by the engine itself.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
@@ -166,7 +175,7 @@ pub struct Risk {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { machine: None, params: BTreeMap::new(), initial_cash: 100_000.0, fee_bps: 0.0, risk: Risk::default(), options: options::SimulatedOptions::default(), client_prefix: None }
+        Self { machine: None, params: BTreeMap::new(), initial_cash: 100_000.0, fee_bps: 0.0, slippage_bps: 0.0, detail: Default::default(), risk: Risk::default(), options: options::SimulatedOptions::default(), client_prefix: None }
     }
 }
 
@@ -859,14 +868,17 @@ impl<'a> Interp<'a> {
         Ok(self.account_now()?.equity)
     }
 
-    fn begin_bar(&mut self, candles: &BTreeMap<String, bk::Candle>, now: f64) -> R<()> {
+    /// `path` is the bar as the broker sees it: one set of candles, or several finer ones in time order.
+    fn begin_bar(&mut self, path: &[BTreeMap<String, bk::Candle>], now: f64) -> R<()> {
         self.st.now = now;
         if let Some(b) = self.st.broker.as_mut() {
             b.on_clock(now);
         }
         self.settle_expired();
         if let Some(b) = self.st.broker.as_mut() {
-            b.on_bar(candles);
+            for candles in path {
+                b.on_bar(candles);
+            }
         }
         self.sync_orders()?;
         self.refresh_marks();
@@ -1751,6 +1763,7 @@ pub struct Engine {
     instances: Vec<Instance>,
     rec: Recording,
     primary: String,
+    detail: Arc<Detail>,
     initial_cash: f64,
     clock: Clock,
 }
@@ -1864,7 +1877,7 @@ impl Engine {
         }
         let rec = Recording { series: vec![vec![]; instances.len()], peak: f64::MIN, ..Default::default() };
         let primary = market.symbols()[0].clone();
-        Ok(Engine { strategy, machine_idx, market, st, instances, rec, primary, initial_cash: cfg.initial_cash, clock: Clock::Bars })
+        Ok(Engine { strategy, machine_idx, market, st, instances, rec, primary, detail: cfg.detail.clone(), initial_cash: cfg.initial_cash, clock: Clock::Bars })
     }
 
     fn machine(&self) -> &Machine {
@@ -1995,7 +2008,8 @@ impl Engine {
         let candles: BTreeMap<String, bk::Candle> =
             bars.iter().map(|(s, b)| (s.clone(), bk::Candle { open: b.open, high: b.high, low: b.low, close: b.close })).collect();
         let now = options::time_of(&bars[&self.primary].label).unwrap_or(SYNTHETIC_START_DAY + idx as f64 * self.market.bar_secs / 86_400.0);
-        if let Err(f) = it.begin_bar(&candles, now) {
+        let path = bar_path(&self.detail, idx, &candles);
+        if let Err(f) = it.begin_bar(&path, now) {
             failure = Some(fail_to_err(f, idx));
         }
         for (k, inst) in self.instances.iter_mut().enumerate() {
@@ -2307,6 +2321,22 @@ impl Engine {
     }
 }
 
+/// The candles the broker works orders through for bar `idx`: the finer ones where
+/// there are any, ending at the bar's close; otherwise the bar itself.
+fn bar_path(detail: &Detail, idx: usize, candles: &BTreeMap<String, bk::Candle>) -> Vec<BTreeMap<String, bk::Candle>> {
+    let fine = |s: &str| detail.get(s).and_then(|v| v.get(idx)).filter(|v| !v.is_empty());
+    let steps = candles.keys().filter_map(|s| fine(s)).map(Vec::len).max().unwrap_or(0);
+    if steps == 0 {
+        return vec![candles.clone()];
+    }
+    let mut path: Vec<BTreeMap<String, bk::Candle>> = (0..steps)
+        .map(|k| candles.keys().filter_map(|s| Some((s.clone(), *fine(s)?.get(k)?))).collect())
+        .collect();
+    let close = |c: &bk::Candle| bk::Candle { open: c.close, high: c.close, low: c.close, close: c.close };
+    path.push(candles.iter().map(|(s, c)| (s.clone(), if fine(s).is_some() { close(c) } else { *c })).collect());
+    path
+}
+
 /// Runs the strategy over the market and returns the full backtest record.
 pub fn backtest(strat: &Strategy, market: &Market, cfg: &Config) -> Result<Backtest, SimError> {
     backtest_with_ai(strat, market, cfg, None)
@@ -2315,7 +2345,7 @@ pub fn backtest(strat: &Strategy, market: &Market, cfg: &Config) -> Result<Backt
 /// A backtest whose AI calls are answered by `ai` (see `AiMode`).
 pub fn backtest_with_ai(strat: &Strategy, market: &Market, cfg: &Config, ai: Option<Box<dyn ezt_inference::Inference>>) -> Result<Backtest, SimError> {
     market.validate().map_err(plain)?;
-    let broker = bk::PaperBroker::new(cfg.initial_cash, cfg.fee_bps).with_options(cfg.options.clone());
+    let broker = bk::PaperBroker::new(cfg.initial_cash, cfg.fee_bps).with_slippage(cfg.slippage_bps).with_options(cfg.options.clone());
     let mut engine = Engine::with_broker_and_ai(Arc::new(strat.clone()), &market.symbols(), market.bar_secs, cfg, Box::new(broker), ai)?;
     engine.note_intervals();
     for i in 0..market.len() {

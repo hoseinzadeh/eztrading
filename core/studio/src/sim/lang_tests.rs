@@ -257,3 +257,33 @@ fn sell_never_opens_a_short_and_short_needs_a_flat_position() {
     assert_eq!(b.position, [0.0, 5.0]);
     assert_eq!(b.trades.len(), 1);
 }
+
+#[test]
+fn finer_bars_decide_which_order_filled_first() {
+    // Buy, then protect with a stop at 95 and take profit at 105. Bar 1 touches both.
+    let src = every_bar("let i = bar_index(); if i == 0 { account.buy(sym, 10); account.sell_stop(sym, 10, 95); account.sell_limit(sym, 10, 105); }")
+        .replace("param sym: Symbol;", "param sym: Symbol; param account: Account = SandBox;");
+    let bar = |l: &str, o: f64, h: f64, l_: f64, c: f64| Bar { label: l.into(), open: o, high: h, low: l_, close: c, volume: 0.0 };
+    let market = Market::single("TEST", vec![bar("2024-01-01", 100.0, 100.0, 100.0, 100.0), bar("2024-01-02", 100.0, 106.0, 94.0, 100.0)], 86_400.0);
+    let flat = |p: f64| ezt_broker::Candle { open: p, high: p, low: p, close: p };
+    let sold_at = |fine: Vec<f64>| {
+        let detail = Detail::from([("TEST".to_string(), vec![vec![], fine.into_iter().map(flat).collect()])]);
+        let cfg = Config { detail: std::sync::Arc::new(detail), ..Config::default() };
+        let b = backtest(&parse(&src).unwrap(), &market, &cfg).unwrap();
+        b.trades.iter().filter(|t| t.side == "sell").map(|t| t.price).collect::<Vec<_>>()
+    };
+    // Up first: the profit target fills (at the finer bar's price, which gapped past it).
+    assert_eq!(sold_at(vec![100.0, 106.0, 94.0]), [106.0]);
+    // Down first: the stop fills.
+    assert_eq!(sold_at(vec![100.0, 94.0, 106.0]), [94.0]);
+}
+
+#[test]
+fn slippage_makes_market_orders_fill_worse() {
+    let src = every_bar("let i = bar_index(); if i == 0 { account.buy(sym, 10); } if i == 1 { account.sell(sym, 10); }")
+        .replace("param sym: Symbol;", "param sym: Symbol; param account: Account = SandBox;");
+    let cfg = Config { slippage_bps: 100.0, ..Config::default() };
+    let b = backtest(&parse(&src).unwrap(), &market_from_closes("TEST", &[100.0, 100.0], 86_400.0), &cfg).unwrap();
+    let prices: Vec<f64> = b.trades.iter().map(|t| t.price).collect();
+    assert_eq!(prices, [101.0, 99.0]);
+}

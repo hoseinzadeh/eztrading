@@ -26,6 +26,8 @@ pub struct PaperBroker {
     name: String,
     cash: f64,
     fee: f64,
+    /// Market and stop orders fill this much worse than the price (a rate).
+    slippage: f64,
     last: BTreeMap<String, f64>,
     positions: BTreeMap<String, (f64, f64)>, // qty (negative when short), average cost
     orders: Vec<Order>,
@@ -48,6 +50,7 @@ impl PaperBroker {
             name: "paper".into(),
             cash: initial_cash,
             fee: fee_bps / 10_000.0,
+            slippage: 0.0,
             last: BTreeMap::new(),
             positions: BTreeMap::new(),
             orders: Vec::new(),
@@ -65,6 +68,21 @@ impl PaperBroker {
         self.name = name.to_owned();
         self.environment = environment;
         self
+    }
+
+    /// Makes market and stop orders for shares and single options fill `bps`
+    /// basis points worse than the price. Limit orders keep their price.
+    pub fn with_slippage(mut self, bps: f64) -> Self {
+        self.slippage = (bps / 10_000.0).clamp(0.0, 0.5);
+        self
+    }
+
+    fn slipped(&self, kind: Kind, side: Side, price: f64) -> f64 {
+        match kind {
+            Kind::Limit { .. } => price,
+            _ if side == Side::Buy => price * (1.0 + self.slippage),
+            _ => price * (1.0 - self.slippage),
+        }
     }
 
     /// How options are listed, priced and settled (see [`SimulatedOptions`]).
@@ -167,9 +185,9 @@ impl PaperBroker {
 
     /// Execute up to `want` shares of order `idx` at `price`.
     fn execute(&mut self, idx: usize, price: f64) {
-        let (symbol, side, want) = {
+        let (symbol, side, want, price) = {
             let o = &self.orders[idx];
-            (o.symbol.clone(), o.side, o.qty - o.filled_qty)
+            (o.symbol.clone(), o.side, o.qty - o.filled_qty, self.slipped(o.kind, o.side, price))
         };
         let mult = self.mult(&symbol);
         let held = self.positions.get(&symbol).map_or(0.0, |p| p.0);
@@ -431,6 +449,7 @@ impl Broker for PaperBroker {
             o.message = "the short positions already equal the account's equity".into();
             return Ok(o.clone());
         }
+        let price = self.slipped(Kind::Market, Side::Sell, price);
         let fee = self.book(&req.symbol, -qty, price);
         let o = &mut self.orders[idx];
         o.avg_price = price;
@@ -595,7 +614,10 @@ impl Broker for PaperBroker {
             self.last.insert(s.clone(), c.close);
             if !options::is_option(s) && now.is_finite() {
                 let h = self.history.entry(s.clone()).or_default();
-                if h.back().map_or(true, |b| b.0 < now) {
+                if let Some(b) = h.back_mut().filter(|b| b.0 == now) {
+                    // A later price inside the same bar replaces the earlier one.
+                    b.1 = c.close;
+                } else if h.back().map_or(true, |b| b.0 < now) {
                     h.push_back((now, c.close));
                     if h.len() > self.opts.volatility_window + 1 {
                         h.pop_front();
