@@ -202,7 +202,7 @@ fn calls(s: &Strategy, m: &Machine, out: &mut Vec<Diagnostic>) {
                             out.push(Diagnostic::new(line, 1, Severity::Error, format!("`{name}` takes {n} argument(s), but {} are passed", args.len())))
                         }
                         Some(_) => {}
-                        None if !crate::sim::stdlib::FUNCTIONS.contains(&name.as_str()) => out.push(Diagnostic::new(
+                        None if !crate::sim::is_builtin(name) => out.push(Diagnostic::new(
                             line,
                             1,
                             Severity::Warning,

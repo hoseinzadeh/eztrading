@@ -160,3 +160,56 @@ fn for_loops_walk_lists_and_maps_index_by_key() {
     );
     assert_eq!(last_log(&run(&src, &[1.0]).unwrap()), "7 2 e 7");
 }
+
+#[test]
+fn statistics_of_lists() {
+    let src = every_bar(
+        "let x = {1, 2, 3, 4, 5}; let y = {2, 4, 6, 8, 10};\n\
+         printf(\"%.2f %.4f %.1f %.1f %.4f\", variance(x), stdev(x), median(x), percentile(x, 25), zscore(x));\n\
+         ",
+    );
+    assert_eq!(last_log(&run(&src, &[1.0]).unwrap()), "2.50 1.5811 3.0 2.0 1.2649");
+    let src = every_bar(
+        "let x = {1, 2, 3, 4, 5}; let y = {3, 5, 7, 9, 11}; let f = linreg(x, y);\n\
+         printf(\"%.1f %.1f %.1f %.1f %.1f %.1f\", f[\"slope\"], f[\"intercept\"], f[\"r2\"], correlation(x, y), covariance(x, y), dot(x, y));",
+    );
+    assert_eq!(last_log(&run(&src, &[1.0]).unwrap()), "2.0 1.0 1.0 1.0 5.0 125.0");
+}
+
+#[test]
+fn regression_solving_and_weights() {
+    // y = 1 + 2a - 3b exactly.
+    let src = every_bar(
+        "let a = {1, 2, 3, 4, 5}; let b = {2, 1, 4, 3, 7}; let y = {-3, 2, -5, 0, -10};\n\
+         let c = regress({a, b}, y); let s = solve({{2, 1}, {1, 3}}, {5, 10});\n\
+         printf(\"%.1f %.1f %.1f %.1f %.1f\", c[0], c[1], c[2], s[0], s[1]);",
+    );
+    assert_eq!(last_log(&run(&src, &[1.0]).unwrap()), "1.0 2.0 -3.0 1.0 3.0");
+    // Uncorrelated assets: weights go as 1/variance.
+    let src = every_bar("let w = min_variance_weights({{1, 0}, {0, 4}}); printf(\"%.2f %.2f\", w[0], w[1]);");
+    assert_eq!(last_log(&run(&src, &[1.0]).unwrap()), "0.80 0.20");
+    // An asset that would be held short is left out.
+    let src = every_bar("let w = min_variance_weights({{1, 1.8}, {1.8, 4}}); printf(\"%.2f %.2f\", w[0], w[1]);");
+    assert_eq!(last_log(&run(&src, &[1.0]).unwrap()), "1.00 0.00");
+}
+
+#[test]
+fn closes_and_returns_come_from_past_bars() {
+    let src = every_bar("let c = Tickers[sym].closes(3); let r = returns(c); printf(\"%d %d %d %.2f\", c[0], c[1], c[2], r[1]);");
+    let b = run(&src, &[10.0, 20.0, 30.0, 60.0]).unwrap();
+    assert_eq!(last_log(&b), "20 30 60 1.00");
+    assert_eq!(b.logs.len(), 2, "nothing runs until three bars exist: {:?}", b.logs);
+}
+
+#[test]
+fn statistics_explain_bad_input() {
+    for (body, want) in [
+        ("stdev({1});", "at least 2"),
+        ("correlation({1, 2}, {1, 2, 3});", "same length"),
+        ("solve({{1, 1}, {1, 1}}, {1, 2});", "no inverse"),
+        ("regress({{1, 1, 1}}, {1, 2, 3});", "no single answer"),
+    ] {
+        let e = run(&every_bar(body), &[1.0]).unwrap_err();
+        assert!(e.message.contains(want), "{body}: {e}");
+    }
+}

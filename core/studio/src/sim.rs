@@ -27,6 +27,12 @@ use std::collections::{BTreeMap, HashMap};
 
 pub(crate) mod ai;
 pub(crate) mod indicators;
+mod stats;
+
+/// Whether `name` is a function every strategy can call.
+pub(crate) fn is_builtin(name: &str) -> bool {
+    stdlib::FUNCTIONS.contains(&name) || stats::FUNCTIONS.contains(&name)
+}
 pub(crate) mod stdlib;
 #[cfg(test)]
 mod lang_tests;

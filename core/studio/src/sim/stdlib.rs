@@ -323,6 +323,7 @@ impl<'a> Interp<'a> {
                 let (a_then, b_then) = (self.num(&Self::one_bar_back(a))?, self.num(&Self::one_bar_back(b))?);
                 Ok(Value::Bool(if name == "crosses_above" { a_then <= b_then && a_now > b_now } else { a_then >= b_then && a_now < b_now }))
             }
+            _ if super::stats::FUNCTIONS.contains(&name) => self.stats_builtin(name, &args),
             _ => self.err(format!("unknown function `{name}` (not a `fn` or event of this strategy, or a standard-library function)")),
         }
     }
@@ -331,6 +332,10 @@ impl<'a> Interp<'a> {
     pub(super) fn method_more(&mut self, target: Value, method: &str, args: Vec<Value>) -> R<Value> {
         match &target {
             Value::Tick { .. } if super::indicators::IndKind::from_method(method).is_some() => self.indicator(target, method, args),
+            Value::Tick { sym, off } if method == "closes" => {
+                let (sym, off) = (sym.clone(), *off);
+                self.closes(&sym, off, &args)
+            }
             Value::Ai(conn) => {
                 let conn = conn.clone();
                 self.ai_method(&conn, method, args)
