@@ -27,3 +27,4 @@ features = [
 studio = { path = "../studio" }
 ezt_inference = { package = "inference", path = "../inference" }
 dlopen = { workspace = true }
+serde_json = { workspace = true }

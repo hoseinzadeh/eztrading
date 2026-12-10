@@ -36,7 +36,14 @@ fn cxx() -> String {
 }
 
 /// The strategies in tests/parity. They are all built together, before the first test runs.
-const STRATEGIES: [&str; 4] = ["language", "indicators", "ai", "errors"];
+const STRATEGIES: [&str; 5] = ["language", "indicators", "ai", "errors", "trend_rider"];
+
+/// Where a strategy's source lives: tests/parity, or examples/ for a shipped example.
+fn source(name: &str) -> PathBuf {
+    let root = root();
+    let test = root.join(format!("tests/parity/{name}.sm"));
+    if test.exists() { test } else { root.join(format!("examples/{name}.sm")) }
+}
 
 /// The runtime sources each plugin is linked with.
 const RUNTIME: [&str; 7] = [
@@ -122,7 +129,7 @@ fn plugins() -> Option<&'static std::collections::BTreeMap<String, PathBuf>> {
             for name in STRATEGIES {
                 let work = gen.join(name);
                 std::fs::create_dir_all(&work).unwrap();
-                std::fs::copy(root.join(format!("tests/parity/{name}.sm")), work.join(format!("{name}.sm"))).unwrap();
+                std::fs::copy(source(name), work.join(format!("{name}.sm"))).unwrap();
                 run(Command::new(env!("CARGO_BIN_EXE_compile")).current_dir(&work).arg("-I").arg(&libs).arg(format!("{name}.sm")), &format!("the SML compiler rejected {name}.sm"));
                 assert!(work.join(format!("{name}.cpp")).exists(), "the SML compiler wrote no C++ for {name}.sm");
             }
@@ -209,7 +216,7 @@ fn plugins() -> Option<&'static std::collections::BTreeMap<String, PathBuf>> {
         .as_ref()
 }
 
-/// The plugin built from `tests/parity/<name>.sm`. None when no C++ compiler is found.
+/// The plugin built from `tests/parity/<name>.sm` (or `examples/<name>.sm`). None when no C++ compiler is found.
 fn plugin(name: &str) -> Option<PathBuf> {
     Some(plugins()?.get(name).unwrap_or_else(|| panic!("{name} is not in STRATEGIES")).clone())
 }
@@ -249,6 +256,11 @@ struct Engine {
 
 /// Run a plugin on the closes, one bar at a time.
 fn run_engine(so: &Path, machine: &str, closes: &[f64], ai: Ai, stopped: bool) -> Engine {
+    run_engine_with(so, machine, closes, ai, stopped, None)
+}
+
+/// `run_engine`, with the machine's parameters as JSON (None: every default).
+fn run_engine_with(so: &Path, machine: &str, closes: &[f64], ai: Ai, stopped: bool, params: Option<&str>) -> Engine {
     // Each run gets its own copy of the plugin, so the runtime's globals (prices, bars,
     // hooks) start empty. The library is never closed: its process threads stay parked.
     static RUN: AtomicU64 = AtomicU64::new(1);
@@ -287,7 +299,9 @@ fn run_engine(so: &Path, machine: &str, closes: &[f64], ai: Ai, stopped: bool) -
             set_ticker(sym.as_ptr(), ts, b.open as f32, b.high as f32, b.low as f32, b.close as f32, b.volume as c_int);
             if i == 0 {
                 let name = CString::new(machine).unwrap();
-                machine_ptr = launch(run as u32, sch, name.as_ptr(), std::ptr::null_mut());
+                let params = params.map(|p| CString::new(p).unwrap());
+                let params_ptr = params.as_ref().map_or(std::ptr::null_mut(), |p| p.as_ptr() as *mut c_char);
+                machine_ptr = launch(run as u32, sch, name.as_ptr(), params_ptr);
                 assert!(!machine_ptr.is_null(), "the plugin has no machine {machine}");
             }
             step_bar(sch);
@@ -301,7 +315,7 @@ fn run_engine(so: &Path, machine: &str, closes: &[f64], ai: Ai, stopped: bool) -
 }
 
 fn studio_run(name: &str, closes: &[f64], ai: Option<Box<dyn Inference>>) -> Result<studio::sim::Backtest, studio::sim::SimError> {
-    let src = std::fs::read_to_string(root().join(format!("tests/parity/{name}.sm"))).unwrap();
+    let src = std::fs::read_to_string(source(name)).unwrap();
     let strat = studio::model::parse(&src).unwrap_or_else(|e| panic!("Studio rejects {name}.sm: {e:?}"));
     backtest_with_ai(&strat, &market_from_closes("TEST", closes, BAR_SECS), &Config::default(), ai)
 }
@@ -452,4 +466,39 @@ fn a_healthy_run_has_no_failure() {
     let Some(so) = plugin("language") else { return };
     let engine = run_engine(&so, "language::Language", &[100.0, 101.0], Ai::None, false);
     assert_eq!(engine.failure, None);
+}
+
+/// A rise, a sideways stretch and a fall, on prices a float holds exactly (quarters), long
+/// enough for a 50-bar average: the shipped trend-rider example enters and exits on it.
+fn trend_then_fall() -> Vec<f64> {
+    let mut closes = vec![];
+    let mut p = 100.0;
+    for i in 0..160 {
+        let step = match i {
+            0..=79 => [0.75, -0.25, 1.0, -0.5, 0.5][i % 5],
+            80..=99 => [0.5, -0.75, 0.25, -0.25, 0.25][i % 5],
+            _ => [-1.0, 0.25, -1.25, 0.5, -0.75][i % 5],
+        };
+        p += step;
+        closes.push(p);
+    }
+    closes
+}
+
+#[test]
+fn trend_rider_trades_the_same() {
+    let Some(so) = plugin("trend_rider") else { return };
+    let closes = trend_then_fall();
+    // Studio trades every symbol when Equities is empty; the engine needs them named. The
+    // engine takes a symbol list as comma-separated text in a hex-encoded value.
+    let src = std::fs::read_to_string(source("trend_rider")).unwrap();
+    let strat = studio::model::parse(&src).unwrap();
+    let cfg = Config { params: [("equities".to_owned(), serde_json::json!(["TEST"]))].into(), ..Config::default() };
+    let studio = backtest_with_ai(&strat, &market_from_closes("TEST", &closes, BAR_SECS), &cfg, None).unwrap();
+    let hex: String = "TEST".bytes().map(|b| format!("{b:02x}")).collect();
+    let params = format!(r#"{{"name": "TrendRider", "params": [{{"id": "equities", "name": "Equities", "value": {{"size": 4, "data": "{hex}"}}}}]}}"#);
+    let engine = run_engine_with(&so, "trend_rider::TrendRider", &closes, Ai::None, false, Some(&params));
+    assert!(engine.errors.is_empty() && engine.failure.is_none(), "{:?} {:?}", engine.errors, engine.failure);
+    assert!(studio.logs.iter().any(|l| l.contains(" buy ")) && studio.logs.iter().any(|l| l.contains(" sell ")), "no round trip: {:?}", studio.logs);
+    assert_same("trend rider", &studio.logs, &engine.logs);
 }
