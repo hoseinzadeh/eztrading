@@ -398,7 +398,7 @@ enum DataSpec {
 
 /// Which history to load from a provider: a date range (`start`, optional `end`) or the most
 /// recent `bars` finished bars.
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 struct ProviderHistory {
     provider: String,
     symbol: String,
@@ -513,6 +513,17 @@ fn default_symbol() -> String {
     "TEST".into()
 }
 
+/// `"ORCL, AAPL msft"` as separate symbols, without repeats.
+fn symbol_list(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    for s in text.split([',', ' ', ';']).filter(|s| !s.is_empty()) {
+        if !out.iter().any(|o| o == s) {
+            out.push(s.to_owned());
+        }
+    }
+    out
+}
+
 fn default_bar_seconds() -> f64 {
     86_400.0
 }
@@ -577,31 +588,80 @@ fn backtest_value(st: &AppState, req: BacktestReq) -> Value {
     };
     let mut bar_seconds = req.bar_seconds.unwrap_or_else(default_bar_seconds);
     let mut data_info = Value::Null;
-    let (symbol, bars) = match &req.data {
-        DataSpec::Generate { symbol, generator } => match market::generate(generator, bar_seconds) {
-            Ok(b) => (symbol.clone(), b),
-            Err(e) => return fail(e),
-        },
-        DataSpec::Csv { symbol, csv } => match market::parse_csv(csv, bar_seconds) {
-            Ok(b) => (symbol.clone(), b),
-            Err(e) => return fail(e),
-        },
-        DataSpec::Provider(h) => match provider_history(st.live.data(), h, unix_now()) {
-            Ok((b, info)) => {
-                bar_seconds = h.bar_size.secs() as f64;
-                data_info = info;
-                (h.symbol.trim().to_owned(), b)
-            }
-            Err(e) => return fail(e),
-        },
+    // The symbol box may name several: "ORCL, AAPL, MSFT".
+    let wanted = match &req.data {
+        DataSpec::Generate { symbol, .. } | DataSpec::Csv { symbol, .. } => symbol_list(symbol),
+        DataSpec::Provider(h) => symbol_list(&h.symbol),
     };
-    let prices: Vec<f64> = bars.iter().map(|b| b.close).collect();
-    let market = Market::single(&symbol, bars, bar_seconds);
+    if wanted.len() > market::MAX_SYMBOLS {
+        return fail(format!("at most {} symbols are supported", market::MAX_SYMBOLS));
+    }
+    let mut series = vec![];
+    match &req.data {
+        DataSpec::Generate { generator, .. } => {
+            for (i, symbol) in wanted.iter().enumerate() {
+                // Each symbol gets its own price path.
+                let g = Generator { seed: generator.seed.wrapping_add(i as u64), ..generator.clone() };
+                match market::generate(&g, bar_seconds) {
+                    Ok(b) => series.push((symbol.clone(), b)),
+                    Err(e) => return fail(e),
+                }
+            }
+        }
+        DataSpec::Csv { csv, .. } => {
+            if wanted.len() > 1 {
+                return fail("CSV data holds one symbol; use a data provider or generated data for several");
+            }
+            match market::parse_csv(csv, bar_seconds) {
+                Ok(b) => series.push((wanted.first().cloned().unwrap_or_else(default_symbol), b)),
+                Err(e) => return fail(e),
+            }
+        }
+        DataSpec::Provider(h) => {
+            if wanted.is_empty() {
+                return fail("choose a symbol");
+            }
+            bar_seconds = h.bar_size.secs() as f64;
+            let mut infos = vec![];
+            for symbol in &wanted {
+                match provider_history(st.live.data(), &ProviderHistory { symbol: symbol.clone(), ..h.clone() }, unix_now()) {
+                    Ok((b, info)) => {
+                        series.push((symbol.clone(), b));
+                        infos.push(info);
+                    }
+                    Err(e) => return fail(e),
+                }
+            }
+            data_info = infos.first().cloned().unwrap_or(Value::Null);
+            if infos.len() > 1 {
+                data_info["symbols"] = Value::Array(infos);
+            }
+        }
+    }
+    if series.is_empty() {
+        return fail("choose a symbol");
+    }
+    let single = series.len() == 1;
+    let symbol = series[0].0.clone();
+    let prices: Vec<f64> = series[0].1.iter().map(|b| b.close).collect();
+    let (market, dropped) = if single {
+        let bars = series.pop().map(|s| s.1).unwrap_or_default();
+        (Market::single(&symbol, bars, bar_seconds), 0)
+    } else {
+        match Market::aligned(series, bar_seconds) {
+            Ok(m) => m,
+            Err(e) => return fail(e),
+        }
+    };
     let cfg = Config { machine: req.machine.clone(), params: req.params.clone(), initial_cash: req.initial_cash, fee_bps: req.fee_bps, options: req.options.clone(), ..Default::default() };
     match sim::backtest_with_ai(&strategy, &market, &cfg, ai) {
         Err(e) => json!({ "ok": false, "error": { "line": e.line, "bar": e.bar, "message": e.message } }),
-        Ok(b) => {
-            let golden = testing::golden("captured from backtest", &symbol, prices, req.params.clone(), req.machine.clone(), &b);
+        Ok(mut b) => {
+            if dropped > 0 {
+                b.warnings.push(format!("{dropped} bar(s) were left out because not every symbol has a price at that time"));
+            }
+            // A saved test holds one price series, so there is none to capture from several.
+            let golden = single.then(|| testing::golden("captured from backtest", &symbol, prices, req.params.clone(), req.machine.clone(), &b));
             let mut out = json!({ "ok": true, "backtest": b, "golden": golden });
             if !data_info.is_null() {
                 out["data"] = data_info;
@@ -2054,6 +2114,26 @@ mod tests {
         let bad = "machine M {\n init { launch (p, A); }\n process p {\n  state A: goto Z;\n }\n}";
         let r: Value = atest::call_and_read_body_json(&app, post("/api/analyze", json!({"source": bad})).to_request()).await;
         assert_eq!(r["diagnostics"][0]["line"], 4);
+    }
+
+    #[actix_web::test]
+    async fn backtest_over_several_symbols() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path());
+        let app = app!(st);
+        let src = include_str!("../../../examples/trend_rider.sm");
+        let data = json!({"kind": "generate", "symbol": "AAA, BBB,AAA CCC", "generator": {"kind": "random_walk", "bars": 150}});
+        let r: Value = atest::call_and_read_body_json(&app, post("/api/backtest", json!({"source": src, "data": data})).to_request()).await;
+        assert_eq!(r["ok"], true, "{r}");
+        let b = &r["backtest"];
+        assert_eq!(b["symbols"], json!(["AAA", "BBB", "CCC"]));
+        assert_eq!(b["final_states"].as_object().unwrap().len(), 3, "one process per symbol: {}", b["final_states"]);
+        assert!(r["golden"].is_null());
+        // Buy and hold is an equal mix, so it starts at the initial cash.
+        assert!((b["buy_hold"][0].as_f64().unwrap() - 100_000.0).abs() < 1e-6);
+        let csv = json!({"kind": "csv", "symbol": "A,B", "csv": "1\n2"});
+        let r: Value = atest::call_and_read_body_json(&app, post("/api/backtest", json!({"source": src, "data": csv})).to_request()).await;
+        assert!(r["error"]["message"].as_str().unwrap().contains("one symbol"), "{r}");
     }
 
     #[actix_web::test]

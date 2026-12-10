@@ -28,6 +28,31 @@ impl Market {
         Self { bar_secs, series: BTreeMap::from([(symbol.to_owned(), bars)]) }
     }
 
+    /// Several symbols on one timeline: only the bars whose time every symbol has
+    /// are kept. Also returns how many bars were left out.
+    pub fn aligned(series: Vec<(String, Vec<Bar>)>, bar_secs: f64) -> Result<(Self, usize), String> {
+        if series.len() > MAX_SYMBOLS {
+            return Err(format!("at most {MAX_SYMBOLS} symbols are supported"));
+        }
+        let mut common: Option<std::collections::HashSet<String>> = None;
+        for (_, bars) in &series {
+            let own: std::collections::HashSet<String> = bars.iter().map(|b| b.label.clone()).collect();
+            common = Some(match common {
+                Some(c) => c.intersection(&own).cloned().collect(),
+                None => own,
+            });
+        }
+        let common = common.unwrap_or_default();
+        let longest = series.iter().map(|(_, b)| b.len()).max().unwrap_or(0);
+        let series: BTreeMap<String, Vec<Bar>> = series.into_iter().map(|(s, bars)| (s, bars.into_iter().filter(|b| common.contains(&b.label)).collect())).collect();
+        let market = Self { bar_secs, series };
+        if market.is_empty() {
+            return Err("these symbols have no bar times in common".into());
+        }
+        let dropped = longest - market.len();
+        Ok((market, dropped))
+    }
+
     pub fn len(&self) -> usize {
         self.series.values().next().map_or(0, Vec::len)
     }
@@ -304,6 +329,17 @@ pub fn iso_timestamp_ms(unix_ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aligned_keeps_only_shared_times() {
+        let bar = |l: &str, c: f64| Bar { label: l.into(), open: c, high: c, low: c, close: c, volume: 0.0 };
+        let a = vec![bar("d1", 1.0), bar("d2", 2.0), bar("d3", 3.0)];
+        let b = vec![bar("d2", 20.0), bar("d3", 30.0), bar("d4", 40.0)];
+        let (m, dropped) = Market::aligned(vec![("A".into(), a), ("B".into(), b)], 86_400.0).unwrap();
+        assert_eq!((m.len(), dropped), (2, 1));
+        assert_eq!(m.series["A"][0].close, 2.0);
+        assert!(Market::aligned(vec![("A".into(), vec![bar("d1", 1.0)]), ("B".into(), vec![bar("d9", 1.0)])], 86_400.0).is_err());
+    }
 
     #[test]
     fn labels_are_calendar_dates() {

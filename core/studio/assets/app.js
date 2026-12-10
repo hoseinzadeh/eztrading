@@ -577,7 +577,7 @@ function renderBacktest(b) {
   stats.textContent = '';
   stats.append(
     statCard('Strategy return', fmtNum(s.total_return_pct) + '%', sign(s.total_return_pct)),
-    statCard('Buy & hold', fmtNum(s.buy_hold_return_pct) + '%', sign(s.buy_hold_return_pct), b.symbol),
+    statCard('Buy & hold', fmtNum(s.buy_hold_return_pct) + '%', sign(s.buy_hold_return_pct), b.symbols && b.symbols.length > 1 ? 'equal mix of ' + b.symbols.join(', ') : b.symbol),
     statCard('Final equity', fmtNum(s.final_equity), '', 'from ' + fmtNum(s.initial_cash, 0)),
     statCard('Max drawdown', fmtNum(s.max_drawdown_pct) + '%', s.max_drawdown_pct > 0 ? 'bad' : ''),
     statCard('Fills', String(s.fills), '', s.closed_trades + ' closed'),
@@ -598,7 +598,7 @@ function renderBacktest(b) {
   for (const t of b.trades.slice(0, 500)) {
     const tr = el('tr');
     const cells = [
-      [String(t.bar)], [t.label], [t.side, t.side], [fmtNum(t.shares, 4)], [fmtNum(t.price, 4)], [t.process], [t.state],
+      [String(t.bar)], [t.label], [b.symbols && b.symbols.length > 1 ? t.side + ' ' + t.symbol : t.side, t.side], [fmtNum(t.shares, 4)], [fmtNum(t.price, 4)], [t.process], [t.state],
       [t.pnl === null ? '' : fmtNum(t.pnl), t.pnl > 0 ? 'buy' : t.pnl < 0 ? 'sell' : ''],
     ];
     for (const [text, cls] of cells) tr.append(el('td', { textContent: text, className: cls || '' }));
@@ -739,7 +739,7 @@ function showCharts(prefix, ids, data) {
 function backtestChartData(b) {
   return {
     symbol: b.symbol, offset: 0, labels: b.bars.map((x) => x.label), close: b.bars.map((x) => x.close),
-    equity: b.equity, buyHold: b.buy_hold, drawdown: b.drawdown_pct, trades: b.trades,
+    equity: b.equity, buyHold: b.buy_hold, drawdown: b.drawdown_pct, trades: b.trades.filter((t) => t.symbol === b.symbol),
   };
 }
 

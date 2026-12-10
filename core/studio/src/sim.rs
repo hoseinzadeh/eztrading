@@ -211,8 +211,11 @@ pub struct Stats {
 pub struct Backtest {
     pub machine: String,
     pub symbol: String,
+    /// Every symbol in the run; `bars` and `position` are those of `symbol`.
+    pub symbols: Vec<String>,
     pub bars: Vec<Bar>,
     pub equity: Vec<f64>,
+    /// The same cash split equally between the symbols on the first bar and held.
     pub buy_hold: Vec<f64>,
     pub drawdown_pct: Vec<f64>,
     /// Shares held of the primary symbol after each bar.
@@ -2117,14 +2120,23 @@ impl Engine {
         }
     }
 
+    /// What the cash would be worth split equally between the symbols and held.
+    fn buy_hold(&self) -> Vec<f64> {
+        let each = self.initial_cash / self.market.series.len().max(1) as f64;
+        let mut total = vec![0.0; self.market.len()];
+        for bars in self.market.series.values() {
+            let first = bars.first().map_or(1.0, |b| b.close);
+            for (t, b) in total.iter_mut().zip(bars) {
+                *t += each / first * b.close;
+            }
+        }
+        total
+    }
+
     pub fn stats(&self) -> Stats {
         let n = self.market.len().max(1);
-        let primary = &self.market.series[&self.primary];
         let equity = self.rec.equity.last().copied().unwrap_or(self.initial_cash);
-        let buy_hold_final = match (primary.first(), primary.last()) {
-            (Some(first), Some(last)) => self.initial_cash / first.close * last.close,
-            _ => self.initial_cash,
-        };
+        let buy_hold_final = self.buy_hold().last().copied().unwrap_or(self.initial_cash);
         Stats {
             bars: self.market.len(),
             initial_cash: self.initial_cash,
@@ -2273,11 +2285,11 @@ impl Engine {
     pub fn into_backtest(self) -> Backtest {
         let stats = self.stats();
         let primary_bars = self.market.series[&self.primary].clone();
-        let first_close = primary_bars.first().map_or(1.0, |b| b.close);
-        let buy_hold = primary_bars.iter().map(|b| self.initial_cash / first_close * b.close).collect();
+        let buy_hold = self.buy_hold();
         Backtest {
             machine: self.machine().name.clone(),
             symbol: self.primary.clone(),
+            symbols: self.market.symbols(),
             bars: primary_bars,
             equity: self.rec.equity.clone(),
             buy_hold,
