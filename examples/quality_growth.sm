@@ -1,0 +1,58 @@
+// Own a group of strong companies and let the winners run.
+//
+//   * BUY each stock gradually: an equal share of the money, in `parts` pieces
+//     spaced about a month apart.
+//   * HOLD while the company's latest annual report still shows growing sales
+//     and a healthy profit. A falling price alone is not a reason to sell.
+//   * SELL a stock completely when its company no longer passes that check.
+//   * TRIM a winner that grows past `max_weight` of everything you have.
+//
+// Company figures come from SEC filings and are used only after they were filed.
+// In paper or live trading they are not loaded yet, so the bot keeps every stock.
+
+use std::*;
+
+machine QualityGrowth {
+    param equities: Vec<Symbol> as "Equities";
+    param account: Account = SandBox as "Brokerage Account";
+    param min_growth: float = 0.0 as "Keep while sales growth is at least (0.0 = not shrinking)";
+    param min_margin: float = 0.08 as "Keep while profit margin is at least (0.08 = 8%)";
+    param max_weight: float = 0.15 as "Trim a stock above this share of the account";
+    param parts: int = 3 as "Buy in this many pieces";
+
+    init { launch (own(sym), OWN) for sym in equities; }
+
+    process own(sym: Symbol) {
+        let bought = 0;
+        let next_buy = 0;
+
+        state OWN {
+            let price = Tickers[sym].close;
+            let slot = account.equity() / equities.len();
+            let held = account.position(sym).shares;
+            let strong = financials(sym, "revenue_growth", min_growth) >= min_growth
+                && financials(sym, "profit_margin", min_margin) >= min_margin;
+
+            if !strong && held > 0 {
+                account.sell(sym, held);
+                bought = 0;
+                printf("%s sold: the company no longer passes", sym);
+            }
+            if strong && bought < parts && bar_index() >= next_buy {
+                let shares = floor(min(slot / parts, account.cash() * 0.99) / price);
+                if shares > 0 {
+                    account.buy(sym, shares);
+                }
+                bought = bought + 1;
+                next_buy = bar_index() + 21;
+            }
+            if held * price > max_weight * account.equity() {
+                let extra = floor((held * price - max_weight * account.equity()) / price);
+                if extra > 0 {
+                    account.sell(sym, extra);
+                    printf("%s trimmed at %.2f", sym, price);
+                }
+            }
+        }
+    }
+}

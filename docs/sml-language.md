@@ -352,3 +352,15 @@ not configuration**. `ezt-agent` refuses to produce it unless you pass
 The `examples/` strategies come with `.test.json` files and can be opened in
 [Strategy Studio](studio.md), which draws the state machine, simulates the
 strategy on price data and runs the tests.
+
+## Company financials
+
+`financials(sym, "profit_margin", fallback)` gives a figure from the company's latest
+annual report (SEC filings, large US companies, no API key). The figures are
+`revenue`, `net_income`, `revenue_growth`, `profit_margin` and `debt_to_equity`;
+`0.10` means 10%.
+
+A backtest sees a report only after the day it was filed. The fallback is returned
+when there is no figure: a fund, an unknown symbol, or a report older than 18 months.
+Paper and live deployments do not load financials yet, so they always get the fallback.
+See `examples/quality_growth.sm` for an example.

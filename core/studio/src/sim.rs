@@ -30,10 +30,12 @@ pub(crate) mod indicators;
 mod stats;
 pub mod news;
 pub use news::News;
+pub mod financials;
+pub use financials::Financials;
 
 /// Whether `name` is a function every strategy can call.
 pub(crate) fn is_builtin(name: &str) -> bool {
-    name == "news" || stdlib::FUNCTIONS.contains(&name) || stats::FUNCTIONS.contains(&name)
+    name == "news" || name == "financials" || stdlib::FUNCTIONS.contains(&name) || stats::FUNCTIONS.contains(&name)
 }
 pub(crate) mod stdlib;
 #[cfg(test)]
@@ -158,6 +160,9 @@ pub struct Config {
     /// News the strategy can read (none: `news()` is empty).
     #[serde(skip)]
     pub news: Option<Arc<News>>,
+    /// Company figures the strategy can read (none: `financials()` gives its fallback).
+    #[serde(skip)]
+    pub financials: Option<Arc<Financials>>,
     pub risk: Risk,
     /// How options are listed, priced and settled on the simulated account, and the
     /// contract size and expiry time the engine books them with. All have defaults.
@@ -180,7 +185,7 @@ pub struct Risk {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { machine: None, params: BTreeMap::new(), initial_cash: 100_000.0, fee_bps: 0.0, slippage_bps: 0.0, detail: Default::default(), news: None, risk: Risk::default(), options: options::SimulatedOptions::default(), client_prefix: None }
+        Self { machine: None, params: BTreeMap::new(), initial_cash: 100_000.0, fee_bps: 0.0, slippage_bps: 0.0, detail: Default::default(), news: None, financials: None, risk: Risk::default(), options: options::SimulatedOptions::default(), client_prefix: None }
     }
 }
 
@@ -331,6 +336,7 @@ struct State {
     ai_calls: u64,
     ai_fallbacks: u64,
     news: Option<Arc<News>>,
+    financials: Option<Arc<Financials>>,
 }
 
 struct Interp<'a> {
@@ -690,6 +696,7 @@ impl<'a> Interp<'a> {
             }
             "sleep" => Ok(Value::Unit),
             "news" => self.news_builtin(&args),
+            "financials" => self.financials_builtin(&args),
             _ => self.builtin(name, args),
         }
     }
@@ -1876,7 +1883,7 @@ impl Engine {
             let events: HashMap<&str, &EventDef> = strategy.events.iter().chain(&machine.events).chain(&strategy.functions).chain(&machine.functions).map(|e| (e.name.as_str(), e)).collect();
             let simulated = broker.environment() == bk::Environment::Simulated;
             let prefix = cfg.client_prefix.clone().unwrap_or_else(|| "sim".into());
-            let st = State { fee: if simulated { (cfg.fee_bps + cfg.slippage_bps) / 10_000.0 } else { 0.0 }, news: cfg.news.clone(), risk: cfg.risk.clone(), opts: cfg.options.clone(), broker: Some(broker), prefix, ai, ..Default::default() };
+            let st = State { fee: if simulated { (cfg.fee_bps + cfg.slippage_bps) / 10_000.0 } else { 0.0 }, news: cfg.news.clone(), financials: cfg.financials.clone(), risk: cfg.risk.clone(), opts: cfg.options.clone(), broker: Some(broker), prefix, ai, ..Default::default() };
             let mut it = Interp { machine, market: &market, events, st };
             it.init_machine(&cfg.params).map_err(|f| fail_to_err(f, 0))?;
             let instances = it.launch_all().map_err(|f| fail_to_err(f, 0))?;

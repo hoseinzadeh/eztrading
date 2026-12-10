@@ -143,6 +143,7 @@ pub fn configure(cfg: &mut web::ServiceConfig, state: web::Data<AppState>) {
                 .route("/api/analyze", web::post().to(analyze_source))
                 .route("/api/compile", web::post().to(compile_source))
                 .route("/api/backtest", web::post().to(run_backtest))
+                .route("/api/financials", web::post().to(financials))
                 .route("/api/test", web::post().to(run_tests))
                 .route("/api/cluster", web::get().to(cluster_status))
                 .route("/api/cluster/deploy", web::post().to(cluster_deploy))
@@ -569,6 +570,56 @@ struct BacktestNews {
     provider: String,
 }
 
+/// A company's yearly reports, from the copy in the workspace if it is under a week old.
+fn company_reports(st: &AppState, symbol: &str) -> Result<Vec<ezt_data::financials::Report>, String> {
+    let file: String = symbol.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let path = st.dir.join(".financials").join(format!("{file}.json"));
+    let fresh = std::fs::metadata(&path).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|e| e.as_secs() < 7 * 86_400));
+    let saved = || std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok());
+    if fresh {
+        if let Some(r) = saved() {
+            return Ok(r);
+        }
+    }
+    match ezt_data::financials::fetch(symbol) {
+        Ok(r) => {
+            let _ = std::fs::create_dir_all(st.dir.join(".financials"));
+            let _ = std::fs::write(&path, serde_json::to_vec(&r).unwrap_or_default());
+            Ok(r)
+        }
+        // An old copy is better than nothing when the SEC cannot be reached.
+        Err(e) => saved().ok_or(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct FinancialsRequest {
+    symbols: Vec<String>,
+}
+
+/// The yearly reports of some companies (for picking stocks).
+async fn financials(st: web::Data<AppState>, req: web::Json<FinancialsRequest>) -> HttpResponse {
+    let symbols = req.into_inner().symbols;
+    if symbols.len() > 100 {
+        return HttpResponse::BadRequest().json(json!({ "ok": false, "error": "at most 100 symbols" }));
+    }
+    let out = web::block(move || {
+        let (mut found, mut missing) = (serde_json::Map::new(), serde_json::Map::new());
+        for s in &symbols {
+            match company_reports(&st, s) {
+                Ok(r) => found.insert(s.clone(), json!(r)),
+                Err(e) => missing.insert(s.clone(), json!(e)),
+            };
+        }
+        json!({ "ok": true, "companies": found, "missing": missing })
+    })
+    .await;
+    match out {
+        Ok(v) => HttpResponse::Ok().json(v),
+        Err(e) => HttpResponse::InternalServerError().json(json!({ "ok": false, "error": e.to_string() })),
+    }
+}
+
 /// Loads the news for a backtest's symbols and dates, keeping a copy in the workspace
 /// so that running the same backtest again asks nothing.
 fn backtest_news(st: &AppState, provider: &str, market: &Market, now: i64) -> Result<(sim::News, Value), String> {
@@ -738,10 +789,26 @@ fn backtest_value(st: &AppState, req: BacktestReq) -> Value {
             Err(e) => return fail(e),
         }
     }
-    let cfg = Config { machine: req.machine.clone(), params: req.params.clone(), initial_cash: req.initial_cash, fee_bps: req.fee_bps, slippage_bps: req.slippage_bps, detail: Arc::new(detail), news, options: req.options.clone(), ..Default::default() };
+    // Company figures are only fetched for a strategy that asks for them.
+    let mut financials = None;
+    let mut financials_missing = vec![];
+    if req.source.contains("financials(") {
+        let mut all = sim::Financials::new();
+        for symbol in market.series.keys() {
+            match company_reports(st, symbol) {
+                Ok(r) => {
+                    all.insert(symbol.clone(), r);
+                }
+                Err(e) => financials_missing.push(format!("no financials for {symbol}: {e}")),
+            }
+        }
+        financials = Some(Arc::new(all));
+    }
+    let cfg = Config { machine: req.machine.clone(), params: req.params.clone(), initial_cash: req.initial_cash, fee_bps: req.fee_bps, slippage_bps: req.slippage_bps, detail: Arc::new(detail), news, financials, options: req.options.clone(), ..Default::default() };
     match sim::backtest_with_ai(&strategy, &market, &cfg, ai) {
         Err(e) => json!({ "ok": false, "error": { "line": e.line, "bar": e.bar, "message": e.message } }),
         Ok(mut b) => {
+            b.warnings.append(&mut financials_missing);
             if dropped > 0 {
                 b.warnings.push(format!("{dropped} bar(s) were left out because not every symbol has a price at that time"));
             }

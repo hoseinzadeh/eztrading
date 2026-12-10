@@ -43,7 +43,7 @@ impl<'a> Interp<'a> {
         Ok(secs)
     }
 
-    fn warn_once(&mut self, text: &str) {
+    pub(super) fn warn_once(&mut self, text: &str) {
         if !self.st.warnings.iter().any(|w| w == text) {
             self.st.warnings.push(text.to_owned());
         }

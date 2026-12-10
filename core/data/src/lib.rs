@@ -10,6 +10,7 @@
 pub mod barsize;
 pub mod cache;
 pub mod config;
+pub mod financials;
 pub mod json;
 pub mod keys;
 pub mod registry;
