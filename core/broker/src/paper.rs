@@ -8,7 +8,11 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 ///   being processed fills at that bar's close);
 /// * limit and stop orders rest until a later bar trades through them, and fill
 ///   at the limit/stop price or at the open when the bar gapped past it;
-/// * fees are a rate of the traded value; there is no shorting and no margin;
+/// * fees are a rate of the traded value;
+/// * shares can be sold short (market orders through [`Broker::place_short`]) while the
+///   total short value stays within the account's equity; the sale's proceeds and the
+///   same again as collateral are not available to buy with. There is no borrowing fee
+///   and no margin call;
 /// * "day" orders are treated like good-till-cancelled (bars have no session).
 ///
 /// Options (OCC symbols) are priced, not quoted: a Black–Scholes model on the
@@ -126,6 +130,20 @@ impl PaperBroker {
         }
     }
 
+    /// Market value of the shares held short (a positive number).
+    fn short_value(&self) -> f64 {
+        self.positions
+            .iter()
+            .filter(|(s, p)| p.0 < 0.0 && !options::is_option(s))
+            .map(|(s, p)| -p.0 * self.price_of(s).unwrap_or(p.1))
+            .sum()
+    }
+
+    /// Cash free to buy with: a short sale's proceeds, and as much again, are held back.
+    fn buying_power(&self) -> f64 {
+        (self.cash - 2.0 * self.short_value()).max(0.0)
+    }
+
     /// Books `qty` (positive buys, negative sells) of `symbol` at `price` per share.
     fn book(&mut self, symbol: &str, qty: f64, price: f64) -> f64 {
         let mult = self.mult(symbol);
@@ -157,8 +175,10 @@ impl PaperBroker {
         let held = self.positions.get(&symbol).map_or(0.0, |p| p.0);
         let (qty, note) = match side {
             Side::Buy => {
-                let q = want.min(self.cash / (price * mult * (1.0 + self.fee)));
-                (q.max(0.0), "not enough cash")
+                // Buying back a short is always allowed; anything beyond it needs buying power.
+                let cover = if mult > 1.0 { 0.0 } else { want.min((-held).max(0.0)) };
+                let more = (want - cover).min(self.buying_power() / (price * mult * (1.0 + self.fee)));
+                ((cover + more.max(0.0)).max(0.0), "not enough cash")
             }
             Side::Sell => (want.min(held.max(0.0)), "no position to sell"),
         };
@@ -320,7 +340,7 @@ impl Broker for PaperBroker {
 
     fn account(&mut self) -> Result<Account> {
         let held: f64 = self.positions.iter().map(|(s, p)| p.0 * self.price_of(s).unwrap_or(p.1) * self.mult(s)).sum();
-        Ok(Account { cash: self.cash, equity: self.cash + held, buying_power: self.cash, currency: "USD".into() })
+        Ok(Account { cash: self.cash, equity: self.cash + held, buying_power: self.buying_power(), currency: "USD".into() })
     }
 
     fn positions(&mut self) -> Result<Vec<Position>> {
@@ -383,6 +403,46 @@ impl Broker for PaperBroker {
             self.execute(idx, last);
         }
         Ok(self.orders[idx].clone())
+    }
+
+    fn place_short(&mut self, req: &OrderRequest) -> Result<Order> {
+        if let Some(&i) = self.by_client.get(&req.client_id) {
+            return Ok(self.orders[i].clone());
+        }
+        if !(req.qty.is_finite() && req.qty > 0.0) {
+            return Err(BrokerError::rejected(format!("invalid quantity {}", req.qty)));
+        }
+        if req.side != Side::Sell || req.kind != Kind::Market || options::is_option(&req.symbol) {
+            return Err(BrokerError::rejected("a short sale is a market sell of shares"));
+        }
+        if self.positions.get(&req.symbol).is_some_and(|p| p.0 > EPS) {
+            return Err(BrokerError::rejected(format!("sell the {} you hold before selling it short", req.symbol)));
+        }
+        let Some(price) = self.price_of(&req.symbol) else {
+            return Err(self.no_price(&req.symbol));
+        };
+        let equity = self.account()?.equity;
+        let room = ((equity - self.short_value()) / (price * (1.0 + 2.0 * self.fee))).max(0.0);
+        let qty = req.qty.min(room);
+        let idx = self.new_order(&req.client_id, &req.symbol, req.side, req.qty, req.kind, req.tif, Vec::new());
+        if qty <= EPS {
+            let o = &mut self.orders[idx];
+            o.state = OrderState::Rejected;
+            o.message = "the short positions already equal the account's equity".into();
+            return Ok(o.clone());
+        }
+        let fee = self.book(&req.symbol, -qty, price);
+        let o = &mut self.orders[idx];
+        o.avg_price = price;
+        o.filled_qty = qty;
+        o.fees = fee;
+        if qty >= req.qty - EPS {
+            o.state = OrderState::Filled;
+        } else {
+            o.state = OrderState::Canceled;
+            o.message = format!("reduced to {qty} shares: short positions may not exceed the account's equity");
+        }
+        Ok(o.clone())
     }
 
     fn place_multileg(&mut self, req: &MultiLegRequest) -> Result<Order> {
@@ -671,6 +731,22 @@ mod tests {
         b.set_price("ACME", 100.0);
         b.on_clock(days_from_civil(2024, 1, 2) as f64);
         b
+    }
+
+    #[test]
+    fn short_sale_proceeds_and_collateral_cannot_be_spent() {
+        let mut b = PaperBroker::new(10_000.0, 0.0);
+        b.set_price("X", 100.0);
+        b.set_price("Y", 10.0);
+        let o = b.place_short(&req(Side::Sell, 40.0, Kind::Market, "s")).unwrap();
+        assert_eq!(o.state, OrderState::Filled);
+        let a = b.account().unwrap();
+        assert_eq!((a.cash, a.equity, a.buying_power), (14_000.0, 10_000.0, 6_000.0));
+        let o = b.place_order(&OrderRequest { symbol: "Y".into(), ..req(Side::Buy, 1_000.0, Kind::Market, "y") }).unwrap();
+        assert_eq!(o.filled_qty, 600.0);
+        // An ordinary sell still never goes short.
+        let o = b.place_order(&req(Side::Sell, 5.0, Kind::Market, "z")).unwrap();
+        assert_eq!(o.state, OrderState::Rejected);
     }
 
     fn opt(side: Side, sym: &str, qty: f64, kind: Kind, id: &str) -> OrderRequest {

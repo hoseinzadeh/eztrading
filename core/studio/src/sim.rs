@@ -691,6 +691,17 @@ impl<'a> Interp<'a> {
                 let qty = self.num(qty)?;
                 self.fill(method == "buy", sym, qty)
             }
+            (Value::Account, "short" | "cover") => {
+                let [Value::Str(sym), qty] = &args[..] else {
+                    return self.err(format!("`account.{method}` takes (symbol, shares)"));
+                };
+                let qty = self.num(qty)?;
+                if method == "short" {
+                    self.short(sym, qty)
+                } else {
+                    self.cover(sym, qty)
+                }
+            }
             (Value::Account, "buy_limit" | "sell_limit" | "buy_stop" | "sell_stop") => {
                 let [Value::Str(sym), qty, level] = &args[..] else {
                     return self.err(format!("`account.{method}` takes (symbol, shares, price)"));
@@ -1165,6 +1176,10 @@ impl<'a> Interp<'a> {
     /// error of the strategy: it becomes a rejected order the strategy can
     /// inspect, plus a note. Outages and bad credentials stop the run.
     fn place(&mut self, sym: &str, side: bk::Side, qty: f64, kind: bk::Kind) -> R<bk::Order> {
+        self.send(sym, side, qty, kind, false)
+    }
+
+    fn send(&mut self, sym: &str, side: bk::Side, qty: f64, kind: bk::Kind, short: bool) -> R<bk::Order> {
         self.st.seq += 1;
         let req = bk::OrderRequest {
             symbol: sym.to_owned(),
@@ -1175,6 +1190,7 @@ impl<'a> Interp<'a> {
             client_id: format!("{}-{}", self.st.prefix, self.st.seq),
         };
         let r = match self.st.broker.as_mut() {
+            Some(b) if short => b.place_short(&req),
             Some(b) => b.place_order(&req),
             None => return self.err("no broker is attached to this run"),
         };
@@ -1184,8 +1200,8 @@ impl<'a> Interp<'a> {
                 self.st.placed.push(format!("{} {qty} {sym} ({}) → {} [{}]", side.as_str().to_uppercase(), kind.describe(), o.state.as_str(), o.id));
                 Ok(o)
             }
-            Err(e) if matches!(e.kind, bk::ErrorKind::Rejected | bk::ErrorKind::Blocked) => {
-                if e.kind == bk::ErrorKind::Rejected {
+            Err(e) if matches!(e.kind, bk::ErrorKind::Rejected | bk::ErrorKind::Blocked) || (short && e.kind == bk::ErrorKind::Unsupported) => {
+                if e.kind != bk::ErrorKind::Blocked {
                     self.st.notes.push(format!("order refused: {} {qty} {sym} ({}): {}", side.as_str(), kind.describe(), e.message));
                 }
                 let o = bk::Order {
@@ -1235,9 +1251,11 @@ impl<'a> Interp<'a> {
             self.st.notes.push(format!("options trade in whole contracts: the buy of {shares} {sym} was rounded down to {}", shares.floor()));
         }
         let shares = if option { shares.floor() } else { shares };
+        // Buying back shares sold short needs no buying power and no room under the cap.
+        let cover = if option { 0.0 } else { shares.min((-held).max(0.0)) };
         let cash = self.account_now()?.buying_power;
         let unit = price * mult * (1.0 + self.st.fee);
-        let mut q = shares.min(cash / unit);
+        let mut q = cover + (shares - cover).min(cash / unit);
         if q < shares - 1e-9 && !self.st.warned_cash {
             self.st.warned_cash = true;
             self.st.warnings.push(format!("not enough cash: the buy of {shares:.4} {sym} on bar {} was reduced to {q:.4}", self.st.bar));
@@ -1245,7 +1263,7 @@ impl<'a> Interp<'a> {
         // Buying back a short option only reduces risk, so the position cap does not apply to it.
         let closes_short = option && held < 0.0 && q <= -held + 1e-9;
         if let (Some(cap), false) = (self.st.risk.max_position_value, closes_short) {
-            let room = ((cap - held * price * mult) / (price * mult)).max(0.0);
+            let room = ((cap - held * price * mult) / (price * mult)).max(0.0).max(cover);
             let room = if option { room.floor() } else { room };
             if q > room + 1e-12 {
                 self.st.notes.push(format!("risk limit: the buy of {q:.4} {sym} was reduced to {room:.4} (max position value {cap})"));
@@ -1280,6 +1298,36 @@ impl<'a> Interp<'a> {
         }
         let total = self.st.holdings.get(sym).map_or(0.0, |h| h.shares);
         Ok(Value::Pos { sym: sym.to_owned(), shares: total })
+    }
+
+    /// `account.short`: sells shares that are not held. A long position is left alone
+    /// (the broker refuses), so closing it stays an explicit `sell`.
+    fn short(&mut self, sym: &str, shares: f64) -> R<Value> {
+        if options::is_option(sym) {
+            return self.err("`account.short` is for shares; for options use puts or spreads");
+        }
+        let price = self.check_order_args(sym, shares)?;
+        let held = self.st.holdings.get(sym).map_or(0.0, |h| h.shares);
+        let mut q = shares;
+        if let Some(cap) = self.st.risk.max_position_value {
+            let room = ((cap + held.min(0.0) * price) / price).max(0.0);
+            if q > room + 1e-12 {
+                self.st.notes.push(format!("risk limit: the short of {q:.4} {sym} was reduced to {room:.4} (max position value {cap})"));
+                q = room;
+            }
+        }
+        if q > 1e-12 {
+            self.send(sym, bk::Side::Sell, q, bk::Kind::Market, true)?;
+        }
+        let total = self.st.holdings.get(sym).map_or(0.0, |h| h.shares);
+        Ok(Value::Pos { sym: sym.to_owned(), shares: total })
+    }
+
+    /// `account.cover`: buys back up to `shares` of a short position (never more).
+    fn cover(&mut self, sym: &str, shares: f64) -> R<Value> {
+        self.check_order_args(sym, shares)?;
+        let held = self.st.holdings.get(sym).map_or(0.0, |h| h.shares);
+        self.fill(true, sym, shares.min((-held).max(0.0)))
     }
 
     /// Limit or stop order (rests at the broker until it triggers or is cancelled).

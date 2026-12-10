@@ -213,3 +213,47 @@ fn statistics_explain_bad_input() {
         assert!(e.message.contains(want), "{body}: {e}");
     }
 }
+
+/// Runs `body` once per bar with `i` = the bar number.
+fn script(body: &str, closes: &[f64]) -> Backtest {
+    let src = every_bar(&format!("let i = bar_index(); {body}")).replace("param sym: Symbol;", "param sym: Symbol; param account: Account = SandBox;");
+    let cfg = Config { initial_cash: 10_000.0, ..Config::default() };
+    backtest(&parse(&src).unwrap(), &market_from_closes("TEST", closes, 86_400.0), &cfg).unwrap()
+}
+
+#[test]
+fn a_short_profits_when_the_price_falls() {
+    let b = script(
+        "if i == 0 { account.short(sym, 10); } if i == 2 { account.cover(sym, 1000); }",
+        &[100.0, 90.0, 80.0],
+    );
+    let t: Vec<_> = b.trades.iter().map(|t| (t.side, t.shares, t.price)).collect();
+    assert_eq!(t, [("sell", 10.0, 100.0), ("buy", 10.0, 80.0)], "cover buys back only what is short");
+    assert_eq!(b.trades[1].pnl, Some(200.0));
+    assert_eq!(b.position, [-10.0, -10.0, 0.0]);
+    assert!((b.equity[1] - (b.stats.initial_cash + 100.0)).abs() < 1e-6, "{:?}", b.equity);
+    assert!((b.stats.final_equity - (b.stats.initial_cash + 200.0)).abs() < 1e-6);
+}
+
+#[test]
+fn a_short_loses_when_the_price_rises_and_can_always_be_covered() {
+    // Short the whole account, then the price triples: covering still closes it.
+    let b = script("if i == 0 { account.short(sym, 100); } if i == 1 { account.cover(sym, 100); }", &[100.0, 300.0]);
+    assert_eq!(b.position, [-100.0, 0.0]);
+    assert_eq!(b.trades[1].pnl, Some(-20_000.0));
+}
+
+#[test]
+fn shorts_are_limited_to_the_account_value() {
+    // 10,000 of cash: at most 100 shares short, and no more after that.
+    let b = script("if i == 0 { account.short(sym, 500); account.short(sym, 1); }", &[100.0, 100.0]);
+    assert_eq!(b.trades.len(), 1, "{:?}", b.trades);
+    assert_eq!(b.trades[0].shares, 100.0);
+}
+
+#[test]
+fn sell_never_opens_a_short_and_short_needs_a_flat_position() {
+    let b = script("if i == 0 { account.sell(sym, 5); } if i == 1 { account.buy(sym, 5); account.short(sym, 5); }", &[10.0, 10.0]);
+    assert_eq!(b.position, [0.0, 5.0]);
+    assert_eq!(b.trades.len(), 1);
+}

@@ -44,6 +44,13 @@ pub trait Broker: Send {
     fn order(&mut self, id: &str) -> Result<Order>;
     fn open_orders(&mut self) -> Result<Vec<Order>>;
 
+    /// Sells shares that are not held (opens or adds to a short position). Buying
+    /// them back is an ordinary buy. Only the simulated account supports it; a
+    /// brokerage refuses, so an ordinary sell can never open a short by accident.
+    fn place_short(&mut self, req: &OrderRequest) -> Result<Order> {
+        Err(BrokerError::unsupported(format!("short selling is only available in the simulated account, not {} (client id {})", self.name(), req.client_id)))
+    }
+
     /// A multi-leg option order (a spread), filled all together or not at all.
     /// Brokers without option support refuse it.
     fn place_multileg(&mut self, req: &MultiLegRequest) -> Result<Order> {
@@ -110,6 +117,9 @@ impl Broker for Box<dyn Broker> {
     }
     fn open_orders(&mut self) -> Result<Vec<Order>> {
         (**self).open_orders()
+    }
+    fn place_short(&mut self, req: &OrderRequest) -> Result<Order> {
+        (**self).place_short(req)
     }
     fn place_multileg(&mut self, req: &MultiLegRequest) -> Result<Order> {
         (**self).place_multileg(req)
