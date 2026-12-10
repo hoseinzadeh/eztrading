@@ -1,0 +1,29 @@
+// Monthly investing (dollar-cost averaging): put the money in gradually, one
+// equal piece about every month, and never sell.
+use std::*;
+
+machine MonthlyInvesting {
+    param equities: Vec<Symbol> as "Equities";
+    param account: Account = SandBox as "Brokerage Account";
+    param months: int = 12 as "Spread the buying over (months)";
+
+    init { launch (own(sym), INVEST) for sym in equities; }
+
+    process own(sym: Symbol) {
+        let done = 0;
+        let piece = 0.0;
+
+        state INVEST {
+            if piece == 0 {
+                piece = account.equity() / equities.len() / months;
+            }
+            if done < months && bar_index() % 21 == 0 {
+                let shares = floor(min(piece, account.cash()) / Tickers[sym].close);
+                if shares > 0 {
+                    account.buy(sym, shares);
+                }
+                done = done + 1;
+            }
+        }
+    }
+}

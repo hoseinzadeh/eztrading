@@ -1151,6 +1151,8 @@ function setView(view) {
   document.querySelector('.file-actions').hidden = view !== 'editor';
   document.querySelector('.run-actions').hidden = view !== 'editor';
   $('live-view').hidden = view !== 'live';
+  $('compare-view').hidden = view !== 'compare';
+  $('view-compare').classList.toggle('active', view === 'compare');
   $('cluster-view').hidden = view !== 'cluster';
   $('view-cluster').classList.toggle('active', view === 'cluster');
   $('settings-view').hidden = view !== 'settings';
@@ -1158,6 +1160,7 @@ function setView(view) {
   clearTimeout(live.timer);
   clearTimeout(cluster.timer);
   if (view === 'live') liveLoop(true);
+  if (view === 'compare') openCompare();
   if (view === 'cluster') clusterLoop(true);
   if (view === 'settings') openSettings();
 }

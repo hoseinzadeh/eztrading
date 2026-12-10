@@ -1,0 +1,51 @@
+// Momentum rotation: every month, hold the few stocks that rose the most over the
+// last half year, as long as they are above their long average. Use several stocks.
+use std::*;
+
+machine MomentumRotation {
+    param equities: Vec<Symbol> as "Equities";
+    param account: Account = SandBox as "Brokerage Account";
+    param lookback: int = 126 as "Momentum measured over (days)";
+    param top_n: int = 3 as "How many to hold";
+    param rebalance: int = 21 as "Rebalance every (days)";
+    param trend_days: int = 200 as "Only hold above this average (days)";
+
+    init { launch (run, A); }
+
+    process run {
+        state A: goto A {
+            if bar_index() >= trend_days && bar_index() >= lookback && bar_index() % rebalance == 0 {
+                let picks = {};
+                for k in 0..top_n {
+                    let best = "";
+                    let score = 0.0;
+                    for s in equities {
+                        let r = Tickers[s].pct_change(lookback);
+                        if !picks.contains(s) && Tickers[s].close > Tickers[s].sma(trend_days) && (best == "" || r > score) {
+                            best = s;
+                            score = r;
+                        }
+                    }
+                    if best != "" {
+                        picks.push(best);
+                    }
+                }
+                for s in equities {
+                    let have = account.position(s).shares;
+                    if have > 0 && !picks.contains(s) {
+                        account.sell(s, have);
+                    }
+                }
+                let slot = account.equity() / min(top_n, equities.len());
+                for s in picks {
+                    if account.position(s).shares == 0 {
+                        let shares = floor(min(slot, account.cash()) * 0.99 / Tickers[s].close);
+                        if shares > 0 {
+                            account.buy(s, shares);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

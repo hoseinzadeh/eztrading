@@ -1,0 +1,38 @@
+// Trailing stop: buy, sell when the price falls `trail` from its highest point,
+// and buy again once it has bounced `bounce` from its lowest point.
+use std::*;
+
+machine TrailingStop {
+    param equities: Vec<Symbol> as "Equities";
+    param account: Account = SandBox as "Brokerage Account";
+    param trail: float = 0.20 as "Sell after a fall of (0.20 = 20%) from the high";
+    param bounce: float = 0.10 as "Buy again after a rise of (0.10 = 10%) from the low";
+
+    init { launch (trade(sym), BUY) for sym in equities; }
+
+    process trade(sym: Symbol) {
+        let high = 0.0;
+        let low = 0.0;
+
+        state BUY: goto HOLD {
+            high = Tickers[sym].close;
+            let slot = account.equity() / equities.len();
+            account.buy(sym, floor(min(slot, account.cash()) * 0.99 / high));
+        }
+
+        state HOLD:
+            goto SELL on Tickers[sym].close <= high * (1 - trail) {
+            high = max(high, Tickers[sym].close);
+        }
+
+        state SELL: goto WAIT {
+            account.sell(sym, account.position(sym).shares);
+            low = Tickers[sym].close;
+        }
+
+        state WAIT:
+            goto BUY on Tickers[sym].close >= low * (1 + bounce) {
+            low = min(low, Tickers[sym].close);
+        }
+    }
+}

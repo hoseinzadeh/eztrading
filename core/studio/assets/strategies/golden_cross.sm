@@ -1,0 +1,28 @@
+// Moving-average crossover ("golden cross"): hold while the short average is
+// above the long one.
+use std::*;
+
+machine GoldenCross {
+    param equities: Vec<Symbol> as "Equities";
+    param account: Account = SandBox as "Brokerage Account";
+    param short_days: int = 50 as "Short average (days)";
+    param long_days: int = 200 as "Long average (days)";
+
+    init { launch (trade(sym), OUT) for sym in equities; }
+
+    process trade(sym: Symbol) {
+        state OUT: goto BUY on bar_index() >= long_days
+            && Tickers[sym].sma(short_days) > Tickers[sym].sma(long_days);
+
+        state BUY: goto IN {
+            let slot = account.equity() / equities.len();
+            account.buy(sym, floor(min(slot, account.cash()) * 0.99 / Tickers[sym].close));
+        }
+
+        state IN: goto SELL on Tickers[sym].sma(short_days) < Tickers[sym].sma(long_days);
+
+        state SELL: goto OUT {
+            account.sell(sym, account.position(sym).shares);
+        }
+    }
+}

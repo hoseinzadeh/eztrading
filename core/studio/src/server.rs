@@ -33,6 +33,7 @@ pub const INDEX_HTML: &str = include_str!("../assets/index.html");
 pub const APP_JS: &str = include_str!("../assets/app.js");
 pub const APP_CSS: &str = include_str!("../assets/app.css");
 pub const SML_JS: &str = include_str!("../assets/sml-language.js");
+pub const COMPARE_JS: &str = include_str!("../assets/compare.js");
 
 
 pub type SharedLlm = Arc<dyn Llm>;
@@ -134,6 +135,7 @@ pub fn configure(cfg: &mut web::ServiceConfig, state: web::Data<AppState>) {
                 .route("/", web::get().to(|| async { page("text/html; charset=utf-8", INDEX_HTML) }))
                 .route("/app.js", web::get().to(|| async { page("text/javascript; charset=utf-8", APP_JS) }))
                 .route("/app.css", web::get().to(|| async { page("text/css; charset=utf-8", APP_CSS) }))
+                .route("/compare.js", web::get().to(|| async { page("text/javascript; charset=utf-8", COMPARE_JS) }))
                 .route("/sml-language.js", web::get().to(|| async { page("text/javascript; charset=utf-8", SML_JS) }))
                 .route("/favicon.ico", web::get().to(|| async { HttpResponse::NoContent().finish() }))
                 .route("/api/health", web::get().to(health))
@@ -144,6 +146,7 @@ pub fn configure(cfg: &mut web::ServiceConfig, state: web::Data<AppState>) {
                 .route("/api/compile", web::post().to(compile_source))
                 .route("/api/backtest", web::post().to(run_backtest))
                 .route("/api/financials", web::post().to(financials))
+                .route("/api/builtin-strategies", web::get().to(|| async { HttpResponse::Ok().json(json!({ "strategies": crate::builtins::BUILTINS })) }))
                 .route("/api/test", web::post().to(run_tests))
                 .route("/api/cluster", web::get().to(cluster_status))
                 .route("/api/cluster/deploy", web::post().to(cluster_deploy))

@@ -1,0 +1,26 @@
+// 200-day average: hold a stock while its price is above its long average,
+// stay in cash while it is below. Needs that many days of history before it starts.
+use std::*;
+
+machine LongAverage {
+    param equities: Vec<Symbol> as "Equities";
+    param account: Account = SandBox as "Brokerage Account";
+    param days: int = 200 as "Average over (days)";
+
+    init { launch (trade(sym), OUT) for sym in equities; }
+
+    process trade(sym: Symbol) {
+        state OUT: goto BUY on bar_index() >= days && Tickers[sym].close > Tickers[sym].sma(days);
+
+        state BUY: goto IN {
+            let slot = account.equity() / equities.len();
+            account.buy(sym, floor(min(slot, account.cash()) * 0.99 / Tickers[sym].close));
+        }
+
+        state IN: goto SELL on Tickers[sym].close < Tickers[sym].sma(days);
+
+        state SELL: goto OUT {
+            account.sell(sym, account.position(sym).shares);
+        }
+    }
+}

@@ -11,6 +11,7 @@
   <div class="brand"><span class="brand-ez">ez</span><span class="brand-tr">Trading</span><span class="brand-sub">Studio</span></div>
   <nav class="views" role="tablist" aria-label="Views">
     <button id="view-editor" class="view active" role="tab">Editor</button>
+    <button id="view-compare" class="view" role="tab" title="Backtest several strategies side by side">Compare</button>
     <button id="view-live" class="view" role="tab">Live <span id="live-pill" class="pill" hidden></span></button>
     <button id="view-cluster" class="view" role="tab" hidden>Cluster <span id="cluster-pill" class="pill" hidden></span></button>
     <button id="view-settings" class="view" role="tab" title="Connections, servers, limits and the AI assistant">Settings <span id="settings-pill" class="pill" hidden></span></button>
@@ -255,6 +256,33 @@
   </section>
 </main>
 
+<main id="compare-view" class="compare" hidden>
+  <aside class="cmp-side">
+    <div id="cmp-list"></div>
+  </aside>
+  <section class="cmp-main">
+    <div class="card">
+      <div class="grid">
+        <label class="cmp-wide" title="Up to 20, separated by commas">Symbols <input id="cmp-symbols" value="AAPL, MSFT, ORCL" spellcheck="false"></label>
+        <label>Prices from <select id="cmp-provider"></select></label>
+        <label class="cmp-real">From <input id="cmp-start" type="date"></label>
+        <label class="cmp-real">To <input id="cmp-end" type="date"></label>
+        <label>Starting cash <input id="cmp-cash" type="number" min="1" step="any" value="100000"></label>
+        <label title="How much worse than the price orders fill; 100 bps is 1%">Slippage (bps) <input id="cmp-slippage" type="number" min="0" max="1000" step="any" value="5"></label>
+      </div>
+      <div class="row"><button id="cmp-run" class="btn primary">▶ Compare</button><span id="cmp-msg" class="muted" role="status"></span></div>
+    </div>
+    <p id="cmp-empty" class="muted">Tick strategies on the left, then press Compare. Each one gets the same money, stocks and dates.</p>
+    <div id="cmp-results" hidden>
+      <div class="chart-box cmp-tall"><canvas id="cmp-value"></canvas></div>
+      <div class="chart-box short"><canvas id="cmp-drop"></canvas></div>
+      <div class="table-wrap cmp-table-wrap"><table id="cmp-table"><thead><tr><th>Strategy</th><th>Ended with</th><th>Total return</th><th>Per year</th><th>Worst drop</th><th>Trades</th></tr></thead><tbody></tbody></table></div>
+      <div id="cmp-notes" class="warn-box" hidden></div>
+      <p class="hint">Past results don't predict future ones. Trying many strategies and keeping the best makes it look better than it is.</p>
+    </div>
+  </section>
+</main>
+
 <main id="cluster-view" class="cluster" hidden>
   <div id="cluster-offline" class="warn-box" hidden></div>
   <section class="cluster-grid">
@@ -462,5 +490,6 @@
 <script src="https://cdn.jsdelivr.net/npm/monaco-editor@0.50.0/min/vs/loader.js" integrity="sha384-6dL6PzuB2Ah5xpeMPnVze1iuvqyP3DOLQwLqglKlj9vHFfC2k3hOLIU01CbLAtH+" crossorigin="anonymous"></script>
 <script src="/sml-language.js"></script>
 <script src="/app.js"></script>
+<script src="/compare.js"></script>
 </body>
 </html>

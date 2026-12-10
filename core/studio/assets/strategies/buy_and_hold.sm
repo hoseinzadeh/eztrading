@@ -1,0 +1,17 @@
+// Buy and hold: split the money equally, buy on the first day, never sell.
+use std::*;
+
+machine BuyAndHold {
+    param equities: Vec<Symbol> as "Equities";
+    param account: Account = SandBox as "Brokerage Account";
+
+    init { launch (own(sym), BUY) for sym in equities; }
+
+    process own(sym: Symbol) {
+        state BUY: goto HOLD {
+            let slot = account.equity() / equities.len();
+            account.buy(sym, floor(min(slot, account.cash()) * 0.99 / Tickers[sym].close));
+        }
+        state HOLD;
+    }
+}

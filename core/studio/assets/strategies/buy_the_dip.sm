@@ -1,0 +1,26 @@
+// Buy the dip: buy after a sharp fall (low RSI), sell once it has recovered.
+use std::*;
+
+machine BuyTheDip {
+    param equities: Vec<Symbol> as "Equities";
+    param account: Account = SandBox as "Brokerage Account";
+    param oversold: float = 30.0 as "Buy when RSI is below";
+    param recovered: float = 55.0 as "Sell when RSI is above";
+
+    init { launch (trade(sym), WATCH) for sym in equities; }
+
+    process trade(sym: Symbol) {
+        state WATCH: goto BUY on bar_index() > 14 && Tickers[sym].rsi(14) < oversold;
+
+        state BUY: goto HOLD {
+            let slot = account.equity() / equities.len();
+            account.buy(sym, floor(min(slot, account.cash()) * 0.99 / Tickers[sym].close));
+        }
+
+        state HOLD: goto SELL on Tickers[sym].rsi(14) > recovered;
+
+        state SELL: goto WATCH {
+            account.sell(sym, account.position(sym).shares);
+        }
+    }
+}

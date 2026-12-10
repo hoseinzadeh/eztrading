@@ -1,0 +1,33 @@
+// Equal weight, rebalanced: hold every stock in equal amounts, and every few
+// months trim what grew and top up what fell.
+use std::*;
+
+machine Rebalance {
+    param equities: Vec<Symbol> as "Equities";
+    param account: Account = SandBox as "Brokerage Account";
+    param every_bars: int = 63 as "Rebalance every (days; 63 is about 3 months)";
+
+    init { launch (run, A); }
+
+    process run {
+        state A: goto A {
+            if bar_index() % every_bars == 0 {
+                let slot = account.equity() * 0.99 / equities.len();
+                // Sell first, so there is cash for the buys.
+                for s in equities {
+                    let extra = account.position(s).shares - floor(slot / Tickers[s].close);
+                    if extra > 0 {
+                        account.sell(s, extra);
+                    }
+                }
+                for s in equities {
+                    let short_of = floor(slot / Tickers[s].close) - account.position(s).shares;
+                    let shares = min(short_of, floor(account.cash() / Tickers[s].close));
+                    if shares > 0 {
+                        account.buy(s, shares);
+                    }
+                }
+            }
+        }
+    }
+}
