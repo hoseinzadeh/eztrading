@@ -7,6 +7,7 @@ pub mod data_store;
 pub mod db_settings;
 pub mod inference_db;
 pub mod cluster;
+pub mod cluster_access;
 pub mod config_store;
 pub mod ast;
 pub mod auth;

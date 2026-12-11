@@ -288,14 +288,18 @@
   <div id="cluster-offline" class="warn-box" hidden></div>
   <section class="cluster-grid">
     <div>
-      <h3 class="side-h">Servers <span id="cluster-addr" class="muted"></span></h3>
+      <h3 class="side-h" id="cluster-servers-h">Servers <span id="cluster-addr" class="muted"></span></h3>
       <ul id="cluster-servers" class="broker-list"></ul>
       <h3 class="side-h">Deployments from this browser</h3>
       <ul id="cluster-tasks" class="broker-list"></ul>
     </div>
     <div>
-      <h3 class="side-h">Running bots</h3>
+      <h3 class="side-h" id="cluster-bots-h">Running bots</h3>
       <div class="table-wrap"><table id="cluster-bots"><thead><tr><th>Bot</th><th>Plugin</th><th>Machine</th><th>User</th><th>Server</th><th>Bars</th><th>AI</th><th></th></tr></thead><tbody></tbody></table></div>
+      <div id="cluster-log-wrap" hidden>
+        <div class="row"><h3 class="side-h" id="cluster-log-title"></h3><button type="button" id="cluster-log-close" class="btn">Close log</button></div>
+        <pre id="cluster-log" class="cluster-log" aria-live="polite"></pre>
+      </div>
       <h3 class="side-h">Plugins on the cluster</h3>
       <div class="table-wrap"><table id="cluster-plugins"><thead><tr><th>Id</th><th>Name</th><th>Owner</th><th>Machines</th><th>Version</th></tr></thead><tbody></tbody></table></div>
       <p class="hint">A plugin is a strategy compiled to a native library by a code server. A bot is a launched machine: it runs on a job server and receives prices from the data server. Bots are stored in the database and start again after a restart.</p>

@@ -25,11 +25,16 @@ SOURCES += $(SMLFILES:%.sm=%.cpp)
 LIBRARY=$(SMLFILE:%.sm=%.dylib)
 SCH_LIB=$(SCHEDULER:%.cpp=%.dylib)
 UNAME_S := $(shell uname -s)
+# A job server loads many plugins into one process. Each must use its own copy of the
+# runtime: without this, macOS merges their inline and template C++ functions, so one
+# plugin's code can run another's (possibly older) runtime. The C entry points stay visible.
+PLUGINFLAGS=-Wl,-unexported_symbol,'__Z*'
 
 ifeq ($(UNAME_S),Linux)
 	CFLAGS+=-fPIC
 	CLANGFLAGS=-shared -ldl -fPIC -std=c++20 -lstdc++ -pthread
 	LIBS=-ldl
+	PLUGINFLAGS=-Wl,-Bsymbolic
 	LIBRARY=$(SMLFILE:%.sm=%.so)
 	SCH_LIB=$(SCHEDULER:%.cpp=%.so)
 endif
@@ -42,7 +47,7 @@ OBJECTS := $(addprefix $(BUILDDIR)/,$(SOURCES:%.cpp=%.o))
 all: $(LIBRARY)
 
 $(LIBRARY): sml $(OBJECTS)
-	$(CLANG) $(CLANGFLAGS) $(OBJECTS) -o $(LIBRARY)
+	$(CLANG) $(CLANGFLAGS) $(PLUGINFLAGS) $(OBJECTS) -o $(LIBRARY)
 
 $(BUILDDIR)/%.o: %.cpp
 	$(CC) $(CFLAGS) -I$(HEADERDIR) -I. -c $< -o $@

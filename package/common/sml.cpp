@@ -47,10 +47,13 @@ struct Pending {
     double bar_secs = 0.0;
 };
 thread_local Pending pending;
+thread_local unsigned pending_run = 0;
 thread_local machine *bound = nullptr;
 } // namespace
 
 machine::machine() {
+    run_id_.store(pending_run);
+    pending_run = 0;
     if (pending.set) {
         ask_ = pending.ask;
         ask_ctx_ = pending.ctx;
@@ -63,7 +66,9 @@ machine::machine() {
 machine *machine::current() { return bound; }
 void machine::bind(machine *m) { bound = m; }
 
-void log(int level, const std::string &line) {
+void log(int level, const std::string &text) {
+    machine *m = machine::current();
+    const std::string line = m && m->run_id() ? "[bot " + std::to_string(m->run_id()) + "] " + text : text;
     auto &h = hooks();
     void (*fn)(void *, int, const char *);
     void *ctx;
@@ -1103,6 +1108,8 @@ CallDepth::CallDepth() {
 CallDepth::~CallDepth() { depth--; }
 
 } // namespace sml
+
+extern "C" void ezt_next_run_id(unsigned id) { sml::pending_run = id; }
 
 extern "C" void ezt_set_log(void (*fn)(void *ctx, int level, const char *line), void *ctx) {
     auto &h = sml::hooks();

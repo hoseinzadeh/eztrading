@@ -74,6 +74,8 @@ pub struct Step {
 pub struct Task {
     pub id: u64,
     pub name: String,
+    /// The cluster user it deploys as.
+    pub user: u32,
     pub steps: Vec<Step>,
     pub done: bool,
     pub error: Option<String>,
@@ -167,7 +169,8 @@ impl Cluster {
             SrvManReq::List(SrvManListReq::Bots) => |r| matches!(r, SrvManRep::Bots(_)),
             SrvManReq::List(SrvManListReq::Plugins) => |r| matches!(r, SrvManRep::JobSrv(_, JobSrvRep::AllPlugins(_))),
             SrvManReq::Upload(_) | SrvManReq::Build(..) | SrvManReq::LoadPlugin(..) | SrvManReq::Launch(..) | SrvManReq::LaunchWith(..) => |r| matches!(r, SrvManRep::Submitted(_)),
-            SrvManReq::Stop(_) | SrvManReq::SetAiStopped(..) => |r| matches!(r, SrvManRep::JobSrv(..)),
+            SrvManReq::Stop(_) | SrvManReq::SetAiStopped(..) | SrvManReq::BotLog(_) => |r| matches!(r, SrvManRep::JobSrv(..)),
+            SrvManReq::EnsureUser(..) => |r| matches!(r, SrvManRep::UserId(_)),
             SrvManReq::Subscribe(..) | SrvManReq::Unsubscribe(..) => |r| matches!(r, SrvManRep::Successful),
             _ => |_| true,
         };
@@ -301,6 +304,44 @@ impl Cluster {
         }
     }
 
+    fn bots(&self) -> Result<Vec<BotInfo>, String> {
+        match self.request(SrvManReq::List(SrvManListReq::Bots))? {
+            SrvManRep::Bots(b) => Ok(b),
+            other => Err(format!("unexpected answer from srvman: {other:?}")),
+        }
+    }
+
+    /// The cluster user a bot belongs to (`None`: there is no such bot).
+    pub fn bot_owner(&self, id: u32) -> Result<Option<u32>, String> {
+        Ok(self.bots()?.into_iter().find(|b| b.id == id).map(|b| b.user_id))
+    }
+
+    /// What a bot printed lately, oldest first.
+    pub fn bot_log(&self, id: u32) -> Result<Vec<String>, String> {
+        match self.request(SrvManReq::BotLog(id))? {
+            SrvManRep::JobSrv(_, JobSrvRep::BotLog(lines)) => Ok(lines),
+            SrvManRep::JobSrv(_, JobSrvRep::Error(e)) => Err(e.to_string()),
+            other => Err(format!("unexpected answer from srvman: {other:?}")),
+        }
+    }
+
+    /// The cluster user of a Studio account, created the first time.
+    pub fn account_user(&self, account: &str) -> Result<u32, String> {
+        match self.request(SrvManReq::EnsureUser(account.to_owned(), crate::cluster_access::email_of(account)))? {
+            SrvManRep::UserId(id) => Ok(id),
+            other => Err(format!("unexpected answer from srvman: {other:?}")),
+        }
+    }
+
+    /// Stops every bot of a Studio account (when the account is removed).
+    pub fn stop_account_bots(&self, account: &str) -> Result<(), String> {
+        let user = self.account_user(account)?;
+        for b in self.bots()?.into_iter().filter(|b| b.user_id == user) {
+            self.stop_bot(b.id)?;
+        }
+        Ok(())
+    }
+
     // ---- deploying -------------------------------------------------------------------
 
     pub fn tasks(&self) -> Vec<Task> {
@@ -329,7 +370,7 @@ impl Cluster {
         }
         com::net::BotOptions { bar_seconds: req.bar_seconds, ai_stopped: req.ai_stopped }.check()?;
         let id = self.next_task.fetch_add(1, Ordering::SeqCst);
-        let task = Arc::new(Mutex::new(Task { id, name: name.clone(), steps: vec![], done: false, error: None, bot: None }));
+        let task = Arc::new(Mutex::new(Task { id, name: name.clone(), user: req.user, steps: vec![], done: false, error: None, bot: None }));
         {
             let mut tasks = lock(&self.tasks);
             tasks.insert(id, task.clone());

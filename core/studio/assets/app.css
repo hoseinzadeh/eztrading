@@ -383,3 +383,6 @@ body.login-page { align-items: center; justify-content: center; }
 .ac-list li { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 6px 0; border-bottom: 1px solid var(--line); }
 .ac-list li span { display: flex; flex-direction: column; }
 .ac-list small { color: var(--muted); font-size: 11.5px; }
+
+.cluster-log { max-height: 320px; overflow: auto; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 8px 10px; font-size: 12px; white-space: pre-wrap; }
+#cluster-log-wrap .row { justify-content: space-between; align-items: center; }

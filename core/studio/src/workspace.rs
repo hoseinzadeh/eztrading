@@ -18,6 +18,8 @@ pub struct Shared {
     pub settings_writable: bool,
     pub settings_token: Option<String>,
     pub no_ai: bool,
+    /// The server cluster, as the owner set it up; what each account sees of it is limited.
+    pub cluster: Arc<crate::cluster::Cluster>,
 }
 
 /// Opens (creating if needed) the workspace in `dir`. It sees none of the server's
@@ -42,15 +44,16 @@ pub fn open(dir: &Path, shared: &Shared) -> Result<AppState, String> {
     let data = Arc::new(ezt_data::Registry::new(database, keys));
 
     let live = crate::live::Manager::open_full(dir, brokers, inference, config::live_limits(&settings), data)?;
-    let cluster = crate::cluster::Cluster::with_options(config::cluster_options(&settings));
-    config::wire(&settings, live.clone(), cluster.clone());
+    // The account's own cluster settings are not used: they are wired to a cluster that goes nowhere.
+    config::wire(&settings, live.clone(), crate::cluster::Cluster::new(None));
     Ok(AppState {
         dir: dir.to_owned(),
         checker: shared.checker.clone(),
         stdlib: shared.stdlib.clone(),
         allowed_hosts: shared.allowed_hosts.clone(),
         live,
-        cluster,
+        cluster: shared.cluster.clone(),
         settings,
+        ai_db: None,
     })
 }

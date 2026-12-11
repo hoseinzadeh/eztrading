@@ -715,6 +715,15 @@ impl SrvMan {
         Ok(SrvManRep::Successful)
     }
 
+    fn ensure_user(&mut self, name: &str, email: &str) -> Result<SrvManRep, SrvManError> {
+        let users = com::db::User::download_all(self.store()?).map_err(SrvManError::Err)?;
+        if let Some(u) = users.values().find(|u| u.email() == email) {
+            return Ok(SrvManRep::UserId(u.id()));
+        }
+        let user = com::db::User::new(name.to_owned(), None, email.to_owned(), String::new(), None).upload(self.store()?).map_err(SrvManError::Err)?;
+        Ok(SrvManRep::UserId(user.id()))
+    }
+
     fn unsubscribe(
         &mut self,
         user_id: UserId,
@@ -869,6 +878,11 @@ impl Server for SrvMan {
                 Self::jobsrv_request(conn, 0, JobSrvReq::SetAiStopped(*run_id, *stopped))
             }
             SrvManReq::List(list) => self.list(list),
+            SrvManReq::BotLog(run_id) => {
+                let conn = self.bot_server(*run_id)?;
+                Self::jobsrv_request(conn, 0, JobSrvReq::BotLog(*run_id))
+            }
+            SrvManReq::EnsureUser(name, email) => self.ensure_user(name, email),
             SrvManReq::Stop(run_id) => {
                 let conn = self.bot_server(*run_id)?;
                 Self::jobsrv_request(conn, 0, JobSrvReq::Stop(*run_id))

@@ -247,6 +247,7 @@ async fn main() -> std::io::Result<()> {
             settings_writable: is_loopback(&host),
             settings_token: token,
             no_ai: args.no_ai,
+            cluster: state.cluster.clone(),
         };
         let auth = studio::auth::Auth::new(accounts, &args.dir, state.clone(), Box::new(move |dir: &std::path::Path| studio::workspace::open(dir, &shared)));
         let a = auth.clone();

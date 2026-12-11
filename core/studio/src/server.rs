@@ -6,6 +6,8 @@
 //! preflight, which is never granted), and only touches `*.sm` and
 //! `*.test.json` files directly inside its workspace directory.
 
+use crate::cluster_access::{Refused, Viewer};
+use actix_web::{HttpMessage as _, HttpRequest};
 use crate::analyze::{analyze, simulation_blockers};
 use crate::ast::show;
 use crate::diagram::diagram;
@@ -156,6 +158,7 @@ pub fn configure(cfg: &mut web::ServiceConfig, state: web::Data<AppState>) {
                 .route("/api/cluster/tasks/{id}", web::get().to(cluster_task))
                 .route("/api/cluster/bots/{id}/stop", web::post().to(cluster_stop))
                 .route("/api/cluster/bots/{id}/ai", web::post().to(cluster_bot_ai))
+                .route("/api/cluster/bots/{id}/log", web::get().to(cluster_bot_log))
                 .route("/api/brokers", web::get().to(brokers_list))
                 .route("/api/brokers/kill", web::post().to(brokers_kill))
                 .route("/api/brokers/schema", web::get().to(brokers_schema))
@@ -1346,34 +1349,78 @@ async fn live_list(state: web::Data<AppState>) -> ApiResult {
 
 // ---- the server cluster (srvman) -------------------------------------------
 
-async fn cluster_status(state: web::Data<AppState>) -> ApiResult {
+/// Who is asking. With sign-in on, anyone but the owner is limited to their own bots;
+/// if their cluster user can't be found they get nothing, never everything.
+async fn cluster_viewer(state: &web::Data<AppState>, req: &HttpRequest) -> Result<Viewer, ApiError> {
+    let who = req.extensions().get::<crate::accounts::Who>().cloned();
+    let Some(who) = who.filter(|w| !w.owner) else { return Ok(Viewer::Admin) };
     let c = state.cluster.clone();
-    let v = web::block(move || c.status()).await.map_err(|e| ApiError::internal(e.to_string()))?;
-    Ok(HttpResponse::Ok().json(v))
+    if !c.configured() {
+        return Err(ApiError::bad("no server cluster is set up"));
+    }
+    web::block(move || c.account_user(&who.name))
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .map(Viewer::User)
+        .map_err(|_| ApiError::conflict("the cluster can't be reached; ask the admin"))
 }
 
-async fn cluster_deploy(state: web::Data<AppState>, body: web::Json<crate::cluster::DeployRequest>) -> ApiResult {
+/// Runs `f` on the cluster if the bot is the asker's.
+async fn on_own_bot<T: Send + 'static>(state: &web::Data<AppState>, req: &HttpRequest, bot: u32, f: impl FnOnce(&crate::cluster::Cluster) -> Result<T, String> + Send + 'static) -> Result<T, ApiError> {
+    let viewer = cluster_viewer(state, req).await?;
     let c = state.cluster.clone();
-    let req = body.into_inner();
-    let id = web::block(move || c.deploy(req)).await.map_err(|e| ApiError::internal(e.to_string()))?.map_err(ApiError::bad)?;
+    web::block(move || {
+        viewer.check_bot(&c, bot)?;
+        f(&c).map_err(Refused::Cluster)
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?
+    .map_err(|e| match e {
+        Refused::NoSuchBot => ApiError::not_found(format!("no bot {bot}")),
+        Refused::Cluster(m) => ApiError::conflict(m),
+    })
+}
+
+async fn cluster_status(state: web::Data<AppState>, req: HttpRequest) -> ApiResult {
+    if !state.cluster.configured() {
+        return Ok(HttpResponse::Ok().json(json!({ "configured": false })));
+    }
+    let viewer = match cluster_viewer(&state, &req).await {
+        Ok(v) => v,
+        Err(e) => return Ok(HttpResponse::Ok().json(json!({ "configured": true, "connected": false, "admin": false, "error": e.message }))),
+    };
+    let c = state.cluster.clone();
+    let v = web::block(move || c.status()).await.map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(HttpResponse::Ok().json(viewer.status(v)))
+}
+
+async fn cluster_deploy(state: web::Data<AppState>, req: HttpRequest, body: web::Json<crate::cluster::DeployRequest>) -> ApiResult {
+    let request = cluster_viewer(&state, &req).await?.restrict(body.into_inner());
+    let c = state.cluster.clone();
+    let id = web::block(move || c.deploy(request)).await.map_err(|e| ApiError::internal(e.to_string()))?.map_err(ApiError::bad)?;
     Ok(HttpResponse::Ok().json(json!({ "task": id })))
 }
 
-async fn cluster_tasks(state: web::Data<AppState>) -> ApiResult {
-    Ok(HttpResponse::Ok().json(json!({ "tasks": state.cluster.tasks() })))
+async fn cluster_tasks(state: web::Data<AppState>, req: HttpRequest) -> ApiResult {
+    if !state.cluster.configured() {
+        return Ok(HttpResponse::Ok().json(json!({ "tasks": [] })));
+    }
+    let viewer = cluster_viewer(&state, &req).await?;
+    let tasks: Vec<_> = state.cluster.tasks().into_iter().filter(|t| viewer.may_see_task(t)).collect();
+    Ok(HttpResponse::Ok().json(json!({ "tasks": tasks })))
 }
 
-async fn cluster_task(state: web::Data<AppState>, id: web::Path<u64>) -> ApiResult {
-    match state.cluster.task(*id) {
+async fn cluster_task(state: web::Data<AppState>, req: HttpRequest, id: web::Path<u64>) -> ApiResult {
+    let viewer = cluster_viewer(&state, &req).await?;
+    match state.cluster.task(*id).filter(|t| viewer.may_see_task(t)) {
         Some(t) => Ok(HttpResponse::Ok().json(t)),
         None => Err(ApiError::not_found("no such task")),
     }
 }
 
-async fn cluster_stop(state: web::Data<AppState>, id: web::Path<u32>) -> ApiResult {
-    let c = state.cluster.clone();
+async fn cluster_stop(state: web::Data<AppState>, req: HttpRequest, id: web::Path<u32>) -> ApiResult {
     let id = id.into_inner();
-    web::block(move || c.stop_bot(id)).await.map_err(|e| ApiError::internal(e.to_string()))?.map_err(ApiError::conflict)?;
+    on_own_bot(&state, &req, id, move |c| c.stop_bot(id)).await?;
     Ok(HttpResponse::Ok().json(json!({ "ok": true })))
 }
 
@@ -1384,11 +1431,20 @@ struct BotAiReq {
 }
 
 /// A bot's AI kill switch.
-async fn cluster_bot_ai(state: web::Data<AppState>, id: web::Path<u32>, body: web::Json<BotAiReq>) -> ApiResult {
-    let c = state.cluster.clone();
+async fn cluster_bot_ai(state: web::Data<AppState>, req: HttpRequest, id: web::Path<u32>, body: web::Json<BotAiReq>) -> ApiResult {
     let (id, stopped) = (id.into_inner(), body.stopped);
-    web::block(move || c.set_bot_ai(id, stopped)).await.map_err(|e| ApiError::internal(e.to_string()))?.map_err(ApiError::conflict)?;
+    if !stopped && !cluster_viewer(&state, &req).await?.is_admin() {
+        return Err(ApiError::forbidden("only the admin can allow AI calls: they use the admin's AI account"));
+    }
+    on_own_bot(&state, &req, id, move |c| c.set_bot_ai(id, stopped)).await?;
     Ok(HttpResponse::Ok().json(json!({ "ok": true, "ai_stopped": stopped })))
+}
+
+/// What a bot printed lately.
+async fn cluster_bot_log(state: web::Data<AppState>, req: HttpRequest, id: web::Path<u32>) -> ApiResult {
+    let id = id.into_inner();
+    let lines = on_own_bot(&state, &req, id, move |c| c.bot_log(id)).await?;
+    Ok(HttpResponse::Ok().json(json!({ "lines": lines })))
 }
 
 // ---- brokerage connections -----------------------------------------------

@@ -1650,7 +1650,7 @@ async function removeConnection(s, c) {
 }
 
 // ---- server cluster (srvman) ------------------------------------------------------------
-const cluster = { configured: false, data: null, timer: 0, task: null };
+const cluster = { configured: false, data: null, timer: 0, task: null, logBot: null };
 
 function clusterLoop(immediate) {
   clearTimeout(cluster.timer);
@@ -1676,8 +1676,13 @@ async function refreshCluster() {
   cluster.data = d;
   const off = $('cluster-offline');
   off.hidden = d.connected !== false && !(d.problems && d.problems.length);
-  off.textContent = d.connected === false ? `Cannot reach srvman at ${d.addr}: ${d.error}` : (d.problems || []).join('\n');
+  off.textContent = d.connected === false ? clusterDown(d) : (d.problems || []).join('\n');
   $('cluster-addr').textContent = d.addr || '';
+  // The servers are the admin's business; everyone else sees their own bots.
+  const admin = d.admin !== false;
+  $('cluster-servers-h').hidden = !admin;
+  $('cluster-servers').hidden = !admin;
+  $('cluster-bots-h').textContent = admin ? 'Running bots (everyone)' : 'Your bots';
   const servers = $('cluster-servers');
   servers.textContent = '';
   for (const s of d.servers || []) {
@@ -1711,7 +1716,11 @@ async function refreshCluster() {
       } catch (e) { say(e.message, 'err'); }
       refreshCluster().catch(() => {});
     });
-    const act = el('td'); act.append(ai, ' ', stop);
+    const log = el('button', { className: 'btn', textContent: 'Log', title: 'What this bot printed lately' });
+    log.addEventListener('click', () => { cluster.logBot = b.id; $('cluster-log').textContent = 'Loading…'; refreshBotLog().catch(() => {}); });
+    // Only the admin can allow AI calls: they use the admin's AI account.
+    ai.hidden = !admin && b.ai_stopped;
+    const act = el('td'); act.append(log, ' ', ai, ' ', stop);
     tr.append(el('td', { textContent: String(b.id) }), el('td', { textContent: b.plugin_name }), el('td', { textContent: b.machine.replace(/^.*::/, '') }), el('td', { textContent: users.get(b.user_id) || String(b.user_id) }), el('td', { textContent: b.server == null ? '–' : String(b.server) }), el('td', { textContent: barLabel(b.bar_seconds) }), el('td', { className: b.ai_stopped ? 'muted' : '', textContent: b.ai_stopped ? 'stopped' : 'on' }), act);
     bots.append(tr);
   }
@@ -1734,10 +1743,36 @@ async function refreshCluster() {
     tl.append(li);
   }
   if (!tasks.tasks.length) tl.append(el('li', { className: 'muted', textContent: 'Nothing deployed from here yet.' }));
+  if (cluster.logBot !== null) {
+    if (d.connected !== false && !(d.bots || []).some((b) => b.id === cluster.logBot)) cluster.logBot = null;
+    await refreshBotLog();
+  }
   const n = (d.bots || []).length;
   $('cluster-pill').hidden = !n;
   $('cluster-pill').textContent = String(n);
   $('cluster-pill').className = 'pill run';
+}
+
+function clusterDown(d) {
+  return d.addr ? `Cannot reach srvman at ${d.addr}: ${d.error}` : d.error || 'The cluster cannot be reached.';
+}
+
+/** Shows the chosen bot's recent output, following new lines while scrolled to the end. */
+async function refreshBotLog() {
+  const id = cluster.logBot;
+  $('cluster-log-wrap').hidden = id === null;
+  if (id === null) return;
+  $('cluster-log-title').textContent = `Log of bot ${id}`;
+  const box = $('cluster-log');
+  const atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 30;
+  let text;
+  try {
+    const { lines } = await api('GET', `/api/cluster/bots/${id}/log`);
+    text = lines.length ? lines.join('\n') : 'Nothing yet. A bot logs what it prints with printf. (A bot built before logs existed needs to be deployed again.)';
+  } catch (e) { text = e.message; }
+  if (cluster.logBot !== id) return;
+  box.textContent = text;
+  if (atEnd) box.scrollTop = box.scrollHeight;
 }
 
 /** A bar size in seconds, in words (`null`: the engine's default). */
@@ -1756,7 +1791,7 @@ async function openClusterDeploy() {
   if (errors.length) { say(`Fix ${errors.length} error(s) before deploying: ${errors[0].message}`, 'err'); return; }
   let d;
   try { d = await api('GET', '/api/cluster'); } catch (e) { say(e.message, 'err'); return; }
-  if (d.connected === false) { say(`Cannot reach srvman at ${d.addr}: ${d.error}`, 'err'); return; }
+  if (d.connected === false) { say(clusterDown(d), 'err'); return; }
   cluster.data = d;
   const base = (state.file ? baseName(state.file) : 'strategy').replace(/[^A-Za-z0-9_-]/g, '_');
   $('cl-name').value = base;
@@ -1770,7 +1805,10 @@ async function openClusterDeploy() {
   for (const u of d.users || []) us.append(el('option', { value: u.id, textContent: `${u.name} ${u.lastname || ''} (#${u.id})` }));
   renderParams(a.params || [], 'cl-params');
   $('cl-barsecs').value = '';
-  $('cl-ai-stopped').checked = false;
+  const admin = d.admin !== false;
+  us.closest('label').hidden = !admin;
+  $('cl-ai-stopped').checked = !admin;
+  $('cl-ai-stopped').disabled = !admin;
   $('cl-steps').textContent = '';
   $('cl-error').hidden = true;
   $('cl-submit').disabled = false;
@@ -2727,6 +2765,7 @@ function wire() {
   $('cn-test').addEventListener('click', testConnection);
   $('cn-cancel').addEventListener('click', () => { $('conn-modal').hidden = true; });
   $('cluster-form').addEventListener('submit', submitClusterDeploy);
+  $('cluster-log-close').addEventListener('click', () => { cluster.logBot = null; refreshBotLog().catch(() => {}); });
   $('cl-cancel').addEventListener('click', () => { $('cluster-modal').hidden = true; if (live.view === 'cluster') refreshCluster().catch(() => {}); });
   $('live-new').addEventListener('click', () => { setView('editor'); openDeploy(); });
   $('dp-feed').addEventListener('change', updateDeployFields);

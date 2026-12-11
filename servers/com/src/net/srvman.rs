@@ -83,6 +83,12 @@ pub enum SrvManReq {
 
     /// Stop (`true`) or allow again (`false`) a running bot's AI calls (by the id `list bots` shows)
     SetAiStopped(RunId, bool),
+
+    /// What a running bot printed lately (by the id `list bots` shows)
+    BotLog(RunId),
+
+    /// The id of the user with this email, adding one with this name if there is none
+    EnsureUser(String, String),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -122,6 +128,9 @@ pub enum SrvManRep {
 
     /// Operation was successful
     Successful,
+
+    /// A user's id
+    UserId(UserId),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

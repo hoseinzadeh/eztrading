@@ -92,12 +92,16 @@ impl AiHost {
 
 type NextFn = unsafe extern "C" fn(ask: Option<AskFn>, ctx: *mut c_void, ai_stopped: c_int, bar_seconds: f64);
 type SetStoppedFn = unsafe extern "C" fn(machine: *mut c_void, stopped: c_int);
+type RunIdFn = unsafe extern "C" fn(id: u32);
+type LogFn = unsafe extern "C" fn(ctx: *mut c_void, level: c_int, line: *const std::ffi::c_char);
+type SetLogFn = unsafe extern "C" fn(f: Option<LogFn>, ctx: *mut c_void);
 
 /// The per-run hooks of one loaded plugin's runtime.
 #[derive(Clone, Copy, Default)]
 pub struct EngineHooks {
     next: Option<NextFn>,
     set_stopped: Option<SetStoppedFn>,
+    run_id: Option<RunIdFn>,
 }
 
 impl EngineHooks {
@@ -113,7 +117,12 @@ impl EngineHooks {
             let p = libc::dlsym(dl, name.as_ptr() as *const libc::c_char);
             (!p.is_null()).then_some(p)
         };
+        // Collect what bots print, so it can be read per bot.
+        if let Some(p) = sym(b"ezt_set_log\0") {
+            std::mem::transmute::<*mut c_void, SetLogFn>(p)(Some(super::logs::collect), std::ptr::null_mut());
+        }
         EngineHooks {
+            run_id: sym(b"ezt_next_run_id\0").map(|p| std::mem::transmute::<*mut c_void, RunIdFn>(p)),
             next: sym(b"ezt_next_machine\0").map(|p| std::mem::transmute::<*mut c_void, NextFn>(p)),
             set_stopped: sym(b"ezt_machine_ai_set_stopped\0").map(|p| std::mem::transmute::<*mut c_void, SetStoppedFn>(p)),
         }
@@ -131,6 +140,14 @@ impl EngineHooks {
         let ask: AskFn = EngineBridge::ask;
         unsafe { next(Some(ask), ai.bridge.ctx(), options.ai_stopped as c_int, options.bar_seconds.unwrap_or(0.0)) };
         true
+    }
+
+    /// Tells the runtime the number of the next machine built on this thread, which it
+    /// puts on that bot's log lines.
+    pub fn number(&self, run_id: RunId) {
+        if let Some(f) = self.run_id {
+            unsafe { f(run_id) };
+        }
     }
 
     /// Turns a running machine's kill switch on or off in its runtime, so a stopped bot doesn't

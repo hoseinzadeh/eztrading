@@ -156,6 +156,23 @@ inline C++ are refused. Studio endpoints: `GET /api/cluster`, `POST /api/cluster
 `tools/cluster_e2e.py` runs the whole path against a running cluster and Studio (deploy, wait for a real
 price in the job server's log, redeploy, stop).
 
+### Who sees what
+
+With [sign-in](studio.md#accounts-and-sign-in) on, the owner is the cluster's
+admin: they see the servers and every bot. Everyone else sees only their own
+bots, plugins and deployments, and can read the log of, stop, or stop the AI of
+only those. Each account gets a cluster user of its own the first time it is
+needed. Their bots start with AI calls stopped, and only the admin can allow
+them, because the job servers' AI connections are the admin's. Removing an
+account stops its bots.
+
+This is enforced by Studio. The cluster itself has no authentication: anyone who
+can reach srvman's port (with the CLI, say) can do anything, so keep it private.
+
+**Logs:** the *Log* button on a bot shows what it printed (`printf`), warnings
+and errors, up to the last 500 lines. They are kept in the job server's memory,
+so a restart clears them.
+
 ## What a bot is, and what happens on a restart
 
 A bot is a launched machine. Launching stores a row in `bots` (with the job server's id) and starts the

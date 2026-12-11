@@ -32,6 +32,7 @@ namespace sml {
         void *ask_ctx_ = nullptr;
         std::atomic_bool ai_stopped_{false};
         std::atomic<double> bar_secs_{0.0};
+        std::atomic<unsigned> run_id_{0};
     public:
         /// Takes the settings the host prepared for the next run on this thread (`ezt_next_machine`).
         machine();
@@ -71,6 +72,8 @@ namespace sml {
         /// This run's bar size in seconds (0: not set).
         void set_bar_seconds(double seconds) { bar_secs_.store(seconds > 0 ? seconds : 0.0); }
         double bar_seconds() const { return bar_secs_.load(); }
+        /// The host's number for this run (0: none); its log lines start with `[bot N] `.
+        unsigned run_id() const { return run_id_.load(); }
 
         /// The run whose process is running on this thread (null outside a process).
         static machine *current();

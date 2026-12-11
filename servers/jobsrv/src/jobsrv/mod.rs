@@ -15,6 +15,7 @@ use sch::Scheduler;
 use std::{collections::{HashMap, HashSet}, fs::OpenOptions, io::Write, net::SocketAddr, path::Path};
 
 pub mod ai;
+mod logs;
 pub mod sch;
 
 pub struct Plugin {
@@ -328,6 +329,7 @@ impl JobSrv {
                     // plugin builds next on this thread.
                     let ai = self.ai.for_run(run_id, options);
                     plugin.hooks.prepare(&ai, options);
+                    plugin.hooks.number(run_id);
                     let handle = unsafe {
                         self.api.launch_machine(
                             plugin.api.handle,
@@ -450,6 +452,7 @@ impl JobSrv {
             }
         }
         self.ai.retire(run.ai);
+        logs::forget(run_id);
         Ok(())
     }
 
@@ -592,6 +595,13 @@ impl Server for JobSrv {
                 Ok(_) => Ok(JobSrvRep::Successful),
                 Err(e) => Err(JobSrvError::Err(e)),
             },
+            JobSrvReq::BotLog(run_id) => {
+                if self.runs.contains_key(run_id) {
+                    Ok(JobSrvRep::BotLog(logs::of(*run_id)))
+                } else {
+                    Err(JobSrvError::Err(failed!(format!("No bot {run_id} is running on this server"))))
+                }
+            }
             JobSrvReq::Stop(run_id) => match self.stop(*run_id) {
                 Ok(_) => Ok(JobSrvRep::Successful),
                 Err(e) => Err(JobSrvError::Err(e)),

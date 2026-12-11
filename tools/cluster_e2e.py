@@ -44,6 +44,7 @@ def prices_logged():
     n = 0
     for f in glob.glob(os.path.join(args.logs, "jobsrv-*.out")):
         for line in open(f, errors="replace"):
+            line = line.split("] ", 1)[1] if line.startswith("[bot ") else line
             if line.startswith("price ") and float(line.split()[1]) > 0:
                 n += 1
     return n

@@ -361,6 +361,11 @@ async fn remove_user(auth: web::Data<Arc<Auth>>, req: HttpRequest, name: web::Pa
     let result = blocking(move || {
         auth.accounts.remove(&name)?;
         auth.close_workspace(&name);
+        if auth.owner.cluster.configured() {
+            if let Err(e) = auth.owner.cluster.stop_account_bots(&name) {
+                eprintln!("warning: could not stop the cluster bots of {name}: {e}");
+            }
+        }
         Ok(())
     })
     .await;
@@ -408,6 +413,7 @@ mod tests {
             settings_writable: true,
             settings_token: None,
             no_ai: true,
+            cluster: crate::cluster::Cluster::new(None),
         };
         let root = dir.path().to_owned();
         let (r, s) = (root.clone(), shared.clone());

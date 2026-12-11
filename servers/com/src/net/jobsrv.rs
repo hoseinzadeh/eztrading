@@ -78,6 +78,9 @@ pub enum JobSrvReq {
     /// Stop (`true`) or allow again (`false`) a running bot's AI calls; while stopped, every call
     /// uses its fallback. Kept with the bot, so it holds after a restart.
     SetAiStopped(RunId, bool),
+
+    /// What a running bot printed lately
+    BotLog(RunId),
 }
 
 /// Per-bot settings a job server applies when it starts a bot, and again after a restart.
@@ -160,6 +163,9 @@ pub enum JobSrvRep {
 
     /// Operation was successful
     Successful,
+
+    /// A bot's recent log lines, oldest first
+    BotLog(Vec<String>),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
