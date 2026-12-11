@@ -1,0 +1,57 @@
+// Buy near the lowest low, sell near the highest high.
+//
+// The exact low or high is only known afterwards, so:
+//   * BUY when the price has made a new low for the last `days` days and then
+//     turned up by `turn_pct`.
+//   * SELL when it has made a new high for the last `days` days and then turned
+//     down by `turn_pct`, and only if that is a profit. Otherwise keep holding.
+// Highs and lows are each day's highest and lowest price; orders fill at the close.
+
+use std::*;
+
+machine LowHigh {
+    param equities: Vec<Symbol> as "Equities";
+    param account: Account = SandBox as "Brokerage Account";
+    param days: int = 60 as "A low or high means the lowest or highest in this many days";
+    param turn_pct: float = 10.0 as "Act once the price has turned back this %";
+
+    init { launch (trade(sym), WAIT) for sym in equities; }
+
+    process trade(sym: Symbol) {
+        let low = 0.0;      // the latest new low while waiting to buy
+        let high = 0.0;     // the latest new high while holding
+        let cost = 0.0;
+        let held = 0.0;
+
+        state WAIT:
+            goto HOLD on held > 0 {
+                let price = Tickers[sym].close;
+                if bar_index() >= days && Tickers[sym].low <= Tickers[sym].lowest(days) {
+                    low = Tickers[sym].low;
+                } else if low > 0 && price >= low * (1 + turn_pct / 100) {
+                    let budget = min(account.equity() / equities.len(), account.cash());
+                    let shares = floor(budget * 0.99 / price);
+                    if shares > 0 {
+                        account.buy(sym, shares);
+                        held = shares;
+                        cost = price;
+                        high = 0;
+                        printf("%s buy at %.2f (the low was %.2f)", sym, price, low);
+                    }
+                }
+            }
+
+        state HOLD:
+            goto WAIT on held == 0 {
+                let price = Tickers[sym].close;
+                if Tickers[sym].high >= Tickers[sym].highest(days) {
+                    high = Tickers[sym].high;
+                } else if high > 0 && price <= high * (1 - turn_pct / 100) && price > cost {
+                    account.sell(sym, held);
+                    printf("%s sell at %.2f (the high was %.2f)", sym, price, high);
+                    held = 0;
+                    low = 0;
+                }
+            }
+    }
+}
