@@ -47,6 +47,8 @@ pub struct AppState {
     pub cluster: Arc<crate::cluster::Cluster>,
     /// Everything adjustable in the Settings page (see `crate::settings`).
     pub settings: Arc<Settings>,
+    /// The database AI connections and saved answers are kept in (`None`: workspace files).
+    pub ai_db: Option<Arc<ezt_inference::db::DbInference>>,
 }
 
 impl AppState {
@@ -153,6 +155,7 @@ pub fn configure(cfg: &mut web::ServiceConfig, state: web::Data<AppState>) {
                 .route("/api/cluster/tasks", web::get().to(cluster_tasks))
                 .route("/api/cluster/tasks/{id}", web::get().to(cluster_task))
                 .route("/api/cluster/bots/{id}/stop", web::post().to(cluster_stop))
+                .route("/api/cluster/bots/{id}/ai", web::post().to(cluster_bot_ai))
                 .route("/api/brokers", web::get().to(brokers_list))
                 .route("/api/brokers/kill", web::post().to(brokers_kill))
                 .route("/api/brokers/schema", web::get().to(brokers_schema))
@@ -689,7 +692,7 @@ fn fail(message: impl Into<String>) -> Value {
 /// Runs a backtest request (blocking). Errors the caller should see come back as `{"ok": false, ...}`.
 fn backtest_value(st: &AppState, req: BacktestReq) -> Value {
     let kill = st.live.brokers().kill_switch();
-    let ai = sim::for_backtest(req.ai.mode, req.ai.max_calls, st.live.inference(), &st.dir, Arc::new(move || kill.is_tripped()));
+    let ai = sim::for_backtest(req.ai.mode, req.ai.max_calls, st.live.inference(), &st.dir, st.ai_db.as_deref(), Arc::new(move || kill.is_tripped()));
     let strategy = match model::parse(&req.source) {
         Ok(s) => s,
         Err(d) => return json!({ "ok": false, "error": { "line": d.line, "message": d.message } }),
@@ -1374,6 +1377,20 @@ async fn cluster_stop(state: web::Data<AppState>, id: web::Path<u32>) -> ApiResu
     Ok(HttpResponse::Ok().json(json!({ "ok": true })))
 }
 
+#[derive(Deserialize)]
+struct BotAiReq {
+    /// `true`: stop the bot's AI calls (every call uses its fallback); `false`: allow them again.
+    stopped: bool,
+}
+
+/// A bot's AI kill switch.
+async fn cluster_bot_ai(state: web::Data<AppState>, id: web::Path<u32>, body: web::Json<BotAiReq>) -> ApiResult {
+    let c = state.cluster.clone();
+    let (id, stopped) = (id.into_inner(), body.stopped);
+    web::block(move || c.set_bot_ai(id, stopped)).await.map_err(|e| ApiError::internal(e.to_string()))?.map_err(ApiError::conflict)?;
+    Ok(HttpResponse::Ok().json(json!({ "ok": true, "ai_stopped": stopped })))
+}
+
 // ---- brokerage connections -----------------------------------------------
 
 async fn brokers_list(state: web::Data<AppState>) -> ApiResult {
@@ -1917,6 +1934,7 @@ mod tests {
             live: test_manager(dir, brokers),
             cluster: crate::cluster::Cluster::new(None),
             settings,
+            ai_db: None,
         });
         config::wire(&st.settings, st.live.clone(), st.cluster.clone());
         st
@@ -2707,6 +2725,7 @@ mod tests {
             live: live::Manager::open_with(dir.path(), Arc::new(brokers)).unwrap(),
             cluster: crate::cluster::Cluster::new(None),
             settings: test_settings(),
+            ai_db: None,
         });
         let app = app!(st);
         let l: Value = atest::call_and_read_body_json(&app, get("/api/brokers").to_request()).await;

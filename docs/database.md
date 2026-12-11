@@ -125,6 +125,11 @@ is brought up to date without a dump and reload. Turn that off with `migrate = f
 where only a database administrator may change tables) and run `ezt-db migrate` instead. Two servers
 starting at once is safe: a migration runs in a transaction, and the second one sees it applied.
 
+| Migration | Adds |
+| --- | --- |
+| 1 | `configs` and `secrets`: configuration records and encrypted secrets |
+| 2 | `ai_answers`: every AI answer (or failure) a bot or backtest got, by connection and a hash of the question, so a backtest or a rerun can replay it (see [AI connections](inference.md#bots-on-the-cluster)) |
+
 ## Configuration in the database
 
 Every connection the platform uses (a market data provider, a broker account, a server, Studio's

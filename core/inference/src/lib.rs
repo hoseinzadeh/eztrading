@@ -15,6 +15,8 @@
 
 pub mod chat;
 pub mod client;
+#[cfg(feature = "db")]
+pub mod db;
 pub mod engine;
 pub mod gate;
 pub mod registry;

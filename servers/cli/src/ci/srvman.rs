@@ -275,7 +275,9 @@ impl CommandInterface for SrvManCI {
             Args::new()
                 .add(Arg::new_str("", None))
                 .add(Arg::new_int("--user", None))
-                .add(Arg::new_str("--set", None)),
+                .add(Arg::new_str("--set", None))
+                .add(Arg::new_int("--bar", None))
+                .add(Arg::new("--no-ai")),
             |args, term, _| {
                 if let Some((Value::Str(Some(m)), _)) = args.get("") {
                     if let Some((Value::Int(Some(u)), _)) = args.get("--user") {
@@ -293,8 +295,22 @@ impl CommandInterface for SrvManCI {
                                     }
                                 }
                             }
+                            // --bar 60: this bot's bar size in seconds; --no-ai: start with its AI calls stopped
+                            let options = com::net::BotOptions {
+                                bar_seconds: match args.get("--bar") {
+                                    Some((Value::Int(Some(b)), _)) => Some(*b as f64),
+                                    _ => None,
+                                },
+                                ai_stopped: args.get("--no-ai").is_some(),
+                            };
+                            options.check().map_err(|e| failed!(e))?;
+                            let req = if options == com::net::BotOptions::default() {
+                                SrvManReq::Launch(*u as u32, m)
+                            } else {
+                                SrvManReq::LaunchWith(*u as u32, m, options)
+                            };
                             if let Err(Status::Failed(e)) = term
-                                .request(SrvManReq::Launch(*u as u32, m))
+                                .request(req)
                                 .map(|rep: SrvManRep| {
                                     if let SrvManRep::Submitted(jobs) = rep {
                                         resprintln!(
@@ -340,6 +356,22 @@ impl CommandInterface for SrvManCI {
                     Err(failed!("No bot id supplied"))
                 }
             },
+        ));
+
+        list.push(Executable::new(
+            "ai-stop",
+            None,
+            "Stop a running bot's AI calls: every call uses its fallback (see `list bots`)",
+            Args::new().add(Arg::new_int("", None)),
+            |args, term, _| set_ai_stopped(args, term, true),
+        ));
+
+        list.push(Executable::new(
+            "ai-start",
+            None,
+            "Allow a bot's AI calls again after `ai-stop`",
+            Args::new().add(Arg::new_int("", None)),
+            |args, term, _| set_ai_stopped(args, term, false),
         ));
 
         list.push(Executable::new(
@@ -452,4 +484,15 @@ impl CommandInterface for SrvManCI {
             _ => resprintln!("\n{rep:#?}"),
         }
     }
+}
+
+/// `ai-stop` and `ai-start`: a bot's AI kill switch.
+fn set_ai_stopped(args: &Args, term: &crate::Terminal, stopped: bool) -> Result<i32, Status> {
+    let Some((id, _)) = args.get("") else {
+        return Err(failed!("No bot id supplied"));
+    };
+    term.request(SrvManReq::SetAiStopped(convert!(id.try_into())?, stopped)).map(|rep: SrvManRep| {
+        resprintln!("{rep:?}");
+        0
+    })
 }

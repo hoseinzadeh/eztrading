@@ -71,6 +71,62 @@ pub enum JobSrvReq {
 
     /// Shutdown the server
     Shutdown,
+
+    /// Launch a machine for a user with per-bot settings (bar size, AI kill switch)
+    LaunchWith(UserId, Machine, BotOptions),
+
+    /// Stop (`true`) or allow again (`false`) a running bot's AI calls; while stopped, every call
+    /// uses its fallback. Kept with the bot, so it holds after a restart.
+    SetAiStopped(RunId, bool),
+}
+
+/// Per-bot settings a job server applies when it starts a bot, and again after a restart.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BotOptions {
+    /// The bar size of this bot's price history, in seconds (`None`: the engine's default).
+    #[serde(default)]
+    pub bar_seconds: Option<f64>,
+    /// This bot's AI kill switch: while on, every AI call uses its fallback.
+    #[serde(default)]
+    pub ai_stopped: bool,
+}
+
+impl BotOptions {
+    /// The kind of configuration record bot settings are kept as (named by the bot's id).
+    pub const KIND: &'static str = "bot_options";
+    /// The longest bar a bot may use (one week).
+    pub const MAX_BAR_SECONDS: f64 = 7.0 * 86_400.0;
+
+    pub fn check(&self) -> Result<(), String> {
+        match self.bar_seconds {
+            Some(s) if !s.is_finite() || s < 1.0 || s > Self::MAX_BAR_SECONDS => {
+                Err(format!("the bar size must be between 1 second and {} seconds", Self::MAX_BAR_SECONDS))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The settings stored for a bot (the defaults if none are).
+    pub fn load(db: &mut dyn crate::db::Store, id: RunId) -> Result<Self, Status> {
+        match db.config_get(Self::KIND, &id.to_string())? {
+            Some(rec) => serde_json::from_value(rec.body)
+                .map_err(|e| failed!(format!("the settings of bot {id} are not valid: {e}"), crate::status::ErrorCode::Database)),
+            None => Ok(Self::default()),
+        }
+    }
+
+    /// Store a bot's settings (default settings are not kept).
+    pub fn save(&self, db: &mut dyn crate::db::Store, id: RunId) -> Result<(), Status> {
+        if *self == Self::default() {
+            return Self::remove(db, id);
+        }
+        let body = serde_json::to_value(self).map_err(|e| failed!(e.to_string()))?;
+        db.config_put(Self::KIND, &id.to_string(), &body, None).map(|_| ())
+    }
+
+    pub fn remove(db: &mut dyn crate::db::Store, id: RunId) -> Result<(), Status> {
+        db.config_delete(Self::KIND, &id.to_string()).map(|_| ())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -152,4 +208,23 @@ pub struct PluginDBEntry {
     pub date: Option<NaiveDate>,
     pub published: bool,
     pub machines: Option<Vec<Machine>>,
+}
+#[cfg(all(test, feature = "sqlite"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bot_options_are_kept_with_the_bot() {
+        let mut db = crate::db::open(&crate::db::DbConfig::from_url("sqlite::memory:").unwrap()).unwrap();
+        assert_eq!(BotOptions::load(&mut *db, 4).unwrap(), BotOptions::default());
+        let o = BotOptions { bar_seconds: Some(60.0), ai_stopped: true };
+        o.save(&mut *db, 4).unwrap();
+        assert_eq!(BotOptions::load(&mut *db, 4).unwrap(), o);
+        assert_eq!(BotOptions::load(&mut *db, 5).unwrap(), BotOptions::default());
+        BotOptions::default().save(&mut *db, 4).unwrap();
+        assert!(db.config_get(BotOptions::KIND, "4").unwrap().is_none(), "default settings are not stored");
+        assert!(BotOptions { bar_seconds: Some(0.5), ..o.clone() }.check().is_err());
+        assert!(BotOptions { bar_seconds: Some(f64::NAN), ..o.clone() }.check().is_err());
+        assert!(o.check().is_ok());
+    }
 }

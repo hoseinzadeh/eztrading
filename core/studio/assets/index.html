@@ -294,7 +294,7 @@
     </div>
     <div>
       <h3 class="side-h">Running bots</h3>
-      <div class="table-wrap"><table id="cluster-bots"><thead><tr><th>Bot</th><th>Plugin</th><th>Machine</th><th>User</th><th>Server</th><th></th></tr></thead><tbody></tbody></table></div>
+      <div class="table-wrap"><table id="cluster-bots"><thead><tr><th>Bot</th><th>Plugin</th><th>Machine</th><th>User</th><th>Server</th><th>Bars</th><th>AI</th><th></th></tr></thead><tbody></tbody></table></div>
       <h3 class="side-h">Plugins on the cluster</h3>
       <div class="table-wrap"><table id="cluster-plugins"><thead><tr><th>Id</th><th>Name</th><th>Owner</th><th>Machines</th><th>Version</th></tr></thead><tbody></tbody></table></div>
       <p class="hint">A plugin is a strategy compiled to a native library by a code server. A bot is a launched machine: it runs on a job server and receives prices from the data server. Bots are stored in the database and start again after a restart.</p>
@@ -342,6 +342,8 @@
       <label>Plugin name <input id="cl-name" maxlength="60" required></label>
       <label>Machine <select id="cl-machine"></select></label>
       <label>Run as user <select id="cl-user"></select></label>
+      <label>Bar size <select id="cl-barsecs"><option value="" selected>Engine default</option><option value="60">1 minute</option><option value="300">5 minutes</option><option value="3600">1 hour</option><option value="86400">1 day</option><option value="604800">1 week</option></select></label>
+      <label class="inline"><input type="checkbox" id="cl-ai-stopped"> Start with AI calls stopped</label>
     </div>
     <h3>Parameters</h3>
     <div id="cl-params" class="grid"></div>

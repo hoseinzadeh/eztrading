@@ -33,7 +33,7 @@ pub const DEFAULT_PASSWORD_ENV: &str = "EZTRADING_DB_PASSWORD";
 /// The tables EZTrading uses, by their key in statement files (`{users}`). Each can be renamed with
 /// `tables.<key>` in the config, e.g. to share a database with other software.
 pub const DEFAULT_TABLES: &[&str] =
-    &["users", "permissions", "plugins", "subscriptions", "bots", "configs", "secrets", "schema_migrations"];
+    &["users", "permissions", "plugins", "subscriptions", "bots", "configs", "secrets", "ai_answers", "schema_migrations"];
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]

@@ -8,7 +8,8 @@
 //!   deployment can write it to its log.
 //! - [`Replay`] answers from that log first, so a restarted deployment gets the
 //!   same answers without asking again, then passes through.
-//! - [`Cache`] keeps answers in a file (repeatable backtests that use AI).
+//! - [`Cache`] keeps answers in an [`AnswerStore`] (a file or the database), so
+//!   backtests and reruns that use AI are repeatable.
 //! - [`Budget`] caps the number of calls (a backtest's `max_calls`).
 
 use crate::registry::Registry;
@@ -134,16 +135,25 @@ impl<I: Inference> Inference for Replay<I> {
     }
 }
 
-/// Keeps answers in a JSON-lines file, by connection and question.
-pub struct Cache<I: Inference> {
-    pub inner: I,
-    path: PathBuf,
-    map: HashMap<(String, String), String>,
-    pub hits: usize,
+/// Where [`Cache`] keeps answers: a file ([`FileAnswers`]), the platform database (the `db`
+/// feature's `DbAnswers`), or anything else that can look an answer up and save one.
+pub trait AnswerStore: Send {
+    /// A saved answer to this question for this connection.
+    fn find(&mut self, conn: &str, key: &str) -> Option<String>;
+    /// Saves one call (its answer, or why it failed).
+    fn save(&mut self, call: &AiCall);
+    /// Where the answers are kept, in words.
+    fn describe(&self) -> String;
 }
 
-impl<I: Inference> Cache<I> {
-    pub fn open(path: PathBuf, inner: I) -> Self {
+/// Answers in a JSON-lines file, one [`AiCall`] per line.
+pub struct FileAnswers {
+    path: PathBuf,
+    map: HashMap<(String, String), String>,
+}
+
+impl FileAnswers {
+    pub fn open(path: PathBuf) -> Self {
         let mut map = HashMap::new();
         if let Ok(text) = std::fs::read_to_string(&path) {
             for line in text.lines() {
@@ -154,26 +164,63 @@ impl<I: Inference> Cache<I> {
                 }
             }
         }
-        Cache { inner, path, map, hits: 0 }
+        FileAnswers { path, map }
+    }
+}
+
+impl AnswerStore for FileAnswers {
+    fn find(&mut self, conn: &str, key: &str) -> Option<String> {
+        self.map.get(&(conn.to_owned(), key.to_owned())).cloned()
+    }
+
+    fn save(&mut self, call: &AiCall) {
+        let Some(answer) = &call.answer else { return };
+        if let Some(dir) = self.path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&self.path) {
+            let _ = writeln!(f, "{}", serde_json::to_string(call).unwrap_or_default());
+        }
+        self.map.insert((call.conn.clone(), call.key.clone()), answer.clone());
+    }
+
+    fn describe(&self) -> String {
+        format!("the file {}", self.path.display())
+    }
+}
+
+/// Answers from an [`AnswerStore`] first and asks `inner` only what it has not seen, saving the
+/// new answers (repeatable backtests and reruns that use AI).
+pub struct Cache<I: Inference> {
+    pub inner: I,
+    store: Box<dyn AnswerStore>,
+    pub hits: usize,
+}
+
+impl<I: Inference> Cache<I> {
+    /// Answers kept in a JSON-lines file.
+    pub fn open(path: PathBuf, inner: I) -> Self {
+        Self::new(Box::new(FileAnswers::open(path)), inner)
+    }
+
+    pub fn new(store: Box<dyn AnswerStore>, inner: I) -> Self {
+        Cache { inner, store, hits: 0 }
+    }
+
+    pub fn describe(&self) -> String {
+        self.store.describe()
     }
 }
 
 impl<I: Inference> Inference for Cache<I> {
     fn ask(&mut self, conn: &str, p: &Prompt) -> Result<String, AiError> {
         let key = question_key(conn, p);
-        if let Some(a) = self.map.get(&(conn.to_owned(), key.clone())) {
+        if let Some(a) = self.store.find(conn, &key) {
             self.hits += 1;
-            return Ok(a.clone());
+            return Ok(a);
         }
         let a = self.inner.ask(conn, p)?;
-        if let Some(dir) = self.path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&self.path) {
-            let rec = AiCall { conn: conn.to_owned(), key: key.clone(), answer: Some(a.clone()), error: None };
-            let _ = writeln!(f, "{}", serde_json::to_string(&rec).unwrap_or_default());
-        }
-        self.map.insert((conn.to_owned(), key), a.clone());
+        self.store.save(&AiCall { conn: conn.to_owned(), key, answer: Some(a.clone()), error: None });
         Ok(a)
     }
 }

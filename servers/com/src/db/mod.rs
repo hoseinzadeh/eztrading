@@ -31,7 +31,7 @@ pub use configs::{Configs, ImportMode, ImportReport};
 pub use plugin::*;
 pub use registry::{backends, open, register_backend, settings_schema, test_connection, Backend, BackendInfo};
 pub use store::{
-    transaction, transaction_if, txn, ConfigRecord, DbResult, PluginListing, SealedSecret, SecretInfo, Store, StoredBot,
+    transaction, transaction_if, txn, ConfigRecord, DbResult, PluginListing, SealedSecret, SecretInfo, Store, StoredAnswer, StoredBot,
     Subscription, TxnError,
 };
 pub use user::*;

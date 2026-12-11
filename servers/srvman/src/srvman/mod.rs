@@ -531,6 +531,11 @@ impl SrvMan {
                                     job_id,
                                     JobSrvReq::Launch(*user_id, machine.clone()),
                                 ),
+                                SrvManReq::LaunchWith(user_id, machine, options) => Self::jobsrv_request(
+                                    &mut conn,
+                                    job_id,
+                                    JobSrvReq::LaunchWith(*user_id, machine.clone(), options.clone()),
+                                ),
                                 _ => todo!(),
                             };
 
@@ -725,6 +730,22 @@ impl SrvMan {
             None => Err(SrvManError::Err(failed!("No DB Connection"))),
         }
     }
+
+    /// The connection to the job server a stored bot runs on.
+    fn bot_server(&mut self, run_id: com::net::RunId) -> Result<&mut Arc<Mutex<Option<Connection>>>, SrvManError> {
+        let bot = self.store()?.bot(run_id).map_err(SrvManError::Err)?;
+        let Some(server) = bot.map(|b| b.server_id.and_then(|s| u32::try_from(s).ok())) else {
+            return Err(SrvManError::Err(failed!(format!("No bot {run_id} is running"))));
+        };
+        let target = match server {
+            Some(id) => match self.jobsrv_by_index.get(&id).cloned() {
+                Some(name) => self.servers.jobsrv.get_mut(&name).map(|j| &mut j.conn),
+                None => None,
+            },
+            None => None,
+        };
+        target.ok_or_else(|| SrvManError::Err(failed!(format!("The server of bot {run_id} is not known to this srvman"))))
+    }
 }
 
 /// Quote a value for the remote shell that runs a server's command line.
@@ -769,16 +790,24 @@ impl SrvMan {
                 Ok(SrvManRep::Clients(out))
             }
             SrvManListReq::Bots => {
-                let bots = self.store()?.bots().map_err(SrvManError::Err)?;
+                let store = self.store()?;
+                let bots = store.bots().map_err(SrvManError::Err)?;
+                let options: Vec<com::net::BotOptions> = bots
+                    .iter()
+                    .map(|b| com::net::BotOptions::load(&mut *store, b.id).unwrap_or_default())
+                    .collect();
                 Ok(SrvManRep::Bots(
                     bots.into_iter()
-                        .map(|b| BotInfo {
+                        .zip(options)
+                        .map(|(b, o)| BotInfo {
                             id: b.id,
                             user_id: b.user_id,
                             plugin_id: b.plugin_id,
                             plugin_name: b.plugin_name.unwrap_or_default(),
                             machine: serde_json::from_str::<com::data::Machine>(&b.machine).map(|m| m.name).unwrap_or_default(),
                             server: b.server_id.and_then(|s| u32::try_from(s).ok()),
+                            bar_seconds: o.bar_seconds,
+                            ai_stopped: o.ai_stopped,
                         })
                         .collect(),
                 ))
@@ -831,22 +860,17 @@ impl Server for SrvMan {
             SrvManReq::Launch(_, _) => {
                 self.submit(Deployment, req, req_ch.clone(), Self::idle_first)
             }
+            SrvManReq::LaunchWith(_, _, options) => {
+                options.check().map_err(|e| SrvManError::Err(failed!(e)))?;
+                self.submit(Deployment, req, req_ch.clone(), Self::idle_first)
+            }
+            SrvManReq::SetAiStopped(run_id, stopped) => {
+                let conn = self.bot_server(*run_id)?;
+                Self::jobsrv_request(conn, 0, JobSrvReq::SetAiStopped(*run_id, *stopped))
+            }
             SrvManReq::List(list) => self.list(list),
             SrvManReq::Stop(run_id) => {
-                let bot = self.store()?.bot(*run_id).map_err(SrvManError::Err)?;
-                let Some(server) = bot.map(|b| b.server_id.and_then(|s| u32::try_from(s).ok())) else {
-                    return Err(SrvManError::Err(failed!(format!("No bot {run_id} is running"))));
-                };
-                let target = match server {
-                    Some(id) => match self.jobsrv_by_index.get(&id).cloned() {
-                        Some(name) => self.servers.jobsrv.get_mut(&name).map(|j| &mut j.conn),
-                        None => None,
-                    },
-                    None => None,
-                };
-                let Some(conn) = target else {
-                    return Err(SrvManError::Err(failed!(format!("The server of bot {run_id} is not known to this srvman"))));
-                };
+                let conn = self.bot_server(*run_id)?;
                 Self::jobsrv_request(conn, 0, JobSrvReq::Stop(*run_id))
             }
             SrvManReq::Shutdown => Err(SrvManError::Shutdown),

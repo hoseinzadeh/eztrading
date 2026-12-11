@@ -15,7 +15,7 @@ use chrono::{NaiveDate, NaiveDateTime, Timelike};
 
 use super::{
     config::{DbConfig, DEFAULT_TABLES},
-    store::{ConfigRecord, DbResult, PluginListing, SealedSecret, SecretInfo, StoredBot, Subscription},
+    store::{ConfigRecord, DbResult, PluginListing, SealedSecret, SecretInfo, StoredAnswer, StoredBot, Subscription},
     value::{Params, Row, Value},
     Plan, Plugin, Store, User,
 };
@@ -67,6 +67,9 @@ pub const REQUIRED_STATEMENTS: &[(&str, &str)] = &[
     ("secrets.update", "params :name :key_id :nonce :ciphertext :now; version + 1"),
     ("secrets.version", "version; params :name"),
     ("secrets.delete", "params :name"),
+    ("ai_answers.insert", "params :source :conn :question_key :answer :error :now; returns the new id"),
+    ("ai_answers.find", "answer; params :conn :question_key; the newest row with an answer, at most one"),
+    ("ai_answers.by_source", "id, source, conn, question_key, answer, error, created_at; params :source; oldest first"),
 ];
 
 /// A schema change: statements run once, in order of `id`.
@@ -755,6 +758,42 @@ impl Store for SqlStore {
 
     fn secret_delete(&mut self, name: &str) -> DbResult<bool> {
         Ok(self.exec("secrets.delete", db_params! { "name" => name })? > 0)
+    }
+
+    fn ai_answer_add(&mut self, a: &StoredAnswer) -> DbResult<i64> {
+        let params = db_params! {
+            "source" => &a.source,
+            "conn" => &a.conn,
+            "question_key" => &a.question_key,
+            "answer" => &a.answer,
+            "error" => &a.error,
+            "now" => now(),
+        };
+        self.run(|d, s| d.insert(s.get("ai_answers.insert")?, &params))
+    }
+
+    fn ai_answer_find(&mut self, conn: &str, question_key: &str) -> DbResult<Option<String>> {
+        match self.rows("ai_answers.find", db_params! { "conn" => conn, "question_key" => question_key })?.first() {
+            Some(r) => r.opt_string("answer"),
+            None => Ok(None),
+        }
+    }
+
+    fn ai_answers_for(&mut self, source: &str) -> DbResult<Vec<StoredAnswer>> {
+        self.rows("ai_answers.by_source", db_params! { "source" => source })?
+            .iter()
+            .map(|r| {
+                Ok(StoredAnswer {
+                    id: r.i64("id")?,
+                    source: r.string("source")?,
+                    conn: r.string("conn")?,
+                    question_key: r.string("question_key")?,
+                    answer: r.opt_string("answer")?,
+                    error: r.opt_string("error")?,
+                    created_at: r.opt_datetime("created_at")?,
+                })
+            })
+            .collect()
     }
 }
 
