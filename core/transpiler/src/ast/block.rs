@@ -237,8 +237,13 @@ impl Compile for If {
         })?;
         if let Some(block) = tokens.next() {
             i.r#else = Some(ns.scoped(None, |_| {
-                Block::compile(block, ns)
-            })?); 
+                // `else if` is an `else` holding just that `if`.
+                if block.as_rule() == Rule::if_clouse {
+                    Ok(Block::Block(vec![Statement::If(If::compile(block, ns)?)]))
+                } else {
+                    Block::compile(block, ns)
+                }
+            })?);
         }
         Ok(i)
     }

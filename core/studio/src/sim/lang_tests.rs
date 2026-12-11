@@ -24,6 +24,16 @@ fn last_log(b: &Backtest) -> String {
 }
 
 #[test]
+fn else_if_takes_the_first_branch_that_is_true() {
+    let src = every_bar(
+        "let p = Tickers[sym].close; if p < 10 { printf(\"low\"); } else if p < 20 { printf(\"middle\"); } else if p < 30 { printf(\"high\"); } else { printf(\"top\"); }",
+    );
+    let out = run(&src, &[5.0, 15.0, 25.0, 35.0]).unwrap();
+    let said: Vec<&str> = out.logs.iter().map(|l| l.split_once(": ").unwrap().1).collect();
+    assert_eq!(said, ["low", "middle", "high", "top"]);
+}
+
+#[test]
 fn functions_with_recursion_and_machine_level_functions() {
     let src = "fn fib(n: int) -> int { if n < 2 { return n; } return fib(n - 1) + fib(n - 2); }\n\
         machine M { param sym: Symbol; fn twice(x: float) -> float { return 2 * x; } init { launch (p, A); }\n\

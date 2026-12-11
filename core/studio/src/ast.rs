@@ -277,7 +277,8 @@ pub fn statement(p: Pair<Rule>) -> Vec<Stmt> {
             let mut it = p.into_inner();
             let cond = expr(it.next().unwrap());
             let then = block(it.next().unwrap());
-            let other = it.next().map(block).unwrap_or_default();
+            // `else if` is an `else` holding just that `if`.
+            let other = it.next().map(|n| if n.as_rule() == Rule::if_clouse { statement(n) } else { block(n) }).unwrap_or_default();
             one(StmtKind::If(cond, then, other))
         }
         Rule::while_loop => {

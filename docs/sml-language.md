@@ -110,7 +110,7 @@ process watch(sym: Symbol) every 5 min {
   conditional `a ? b : c`, member access `.`, scope `::`, indexing `[ ]`
   (`Tickers[sym]`, `ticker[-1 day]` for history).
 * `let x: float = 1.0;` `let y = 2;` `static n = 0;` `const k = 3;`
-* `if cond { ... } else { ... }`, `while cond { ... }`, `loop { ... }`,
+* `if cond { ... } else if other { ... } else { ... }`, `while cond { ... }`, `loop { ... }`,
   `for i in 0..5 { ... }` (`0..=5` includes the end), `for x in list { ... }`.
 * `break;` leaves the innermost loop, `continue;` starts its next round. Both
   are errors outside a loop.

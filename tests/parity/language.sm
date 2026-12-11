@@ -16,6 +16,18 @@ fn label(x: float) -> string {
     return "low";
 }
 
+fn band(x: int) -> string {
+    if x < 3 {
+        return "small";
+    } else if x < 6 {
+        return "medium";
+    } else if x < 9 {
+        return "large";
+    } else {
+        return "huge";
+    }
+}
+
 machine Language {
     param sym: Symbol = "TEST" as "Symbol";
 
@@ -32,6 +44,7 @@ machine Language {
             let n = 0;
             loop { n += 1; if n >= 3 { break; } }
             printf("%d %d %d %s", total, n, fib(10), label(Tickers[sym].close));
+            printf("%s %s %s %s", band(1), band(4), band(7), band(12));
             let s = format("%.2f|%d", sqrt(2), 7.9);
             printf("%s %s %s %s %s %s", s, round(2.346, 2), min(3, 1, 2), max({1, 5, 2}), clamp(15, 0, 10), "abc".upper());
             printf("%s %s %s %s", "x,y".split(",")[1], len("abcd"), "b" > "a", "a" + 1);
