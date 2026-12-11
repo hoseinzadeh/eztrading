@@ -332,6 +332,16 @@
       </div>
       <div class="row"><button type="submit" class="btn">Change</button></div>
     </form>
+    <h3>Passkeys</h3>
+    <p class="hint">Sign in with Touch ID, Face ID or your device's PIN instead of typing your password.</p>
+    <ul id="ac-passkeys" class="ac-list"></ul>
+    <form id="ac-passkey-form">
+      <div class="grid">
+        <label>Your password <input id="ac-passkey-password" type="password" autocomplete="current-password" required></label>
+      </div>
+      <div class="row"><button type="submit" class="btn">Add a passkey</button></div>
+    </form>
+    <p id="ac-passkey-localhost" class="hint" hidden>Passkeys need the address <a id="ac-passkey-link">localhost</a> instead of a number. Open it and sign in there.</p>
     <h3>Where you're signed in</h3>
     <ul id="ac-sessions" class="ac-list"></ul>
     <div class="row"><button type="button" id="ac-others" class="btn" hidden>Sign out everywhere else</button></div>

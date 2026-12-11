@@ -20,6 +20,55 @@ async function start() {
     $('login-password').autocomplete = 'new-password';
   }
   $('login-name').focus();
+  if (creating || !window.PublicKeyCredential) return;
+  const { hostname, port, protocol } = window.location;
+  if (/^[\d.]+$/.test(hostname) || hostname.startsWith('[')) {
+    const url = `${protocol}//localhost${port ? ':' + port : ''}/`;
+    $('login-localhost-link').href = url;
+    $('login-localhost-link').textContent = url;
+    $('login-localhost').hidden = false;
+  } else {
+    $('login-passkey').hidden = false;
+  }
+}
+
+const toBytes = (text) => Uint8Array.from(atob(text.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+const toText = (buffer) => btoa(String.fromCharCode(...new Uint8Array(buffer))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+
+async function post(path, body) {
+  const r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
+  const reply = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(reply.error || 'Could not sign in.');
+  return reply;
+}
+
+// What this browser remembers belongs to whoever used it last.
+function enter(username) {
+  const last = localStorage.getItem('ezt.user');
+  if (last && last !== username) {
+    localStorage.removeItem('ezt.chat.v1');
+    sessionStorage.clear();
+  }
+  localStorage.setItem('ezt.user', username);
+  window.location.reload();
+}
+
+async function signInWithPasskey() {
+  $('login-error').hidden = true;
+  try {
+    const { challenge, rpId } = await post('/api/auth/passkey/start');
+    const c = await navigator.credentials.get({ publicKey: { challenge: toBytes(challenge), rpId, userVerification: 'required' } });
+    const reply = await post('/api/auth/passkey/finish', {
+      id: toText(c.rawId),
+      clientData: toText(c.response.clientDataJSON),
+      authenticatorData: toText(c.response.authenticatorData),
+      signature: toText(c.response.signature),
+    });
+    enter(reply.user);
+  } catch (e) {
+    // The browser's own message for a closed window or no passkey is long and unclear.
+    fail(e.name === 'NotAllowedError' ? 'No passkey was used. Sign in with your password, or try again.' : e.message);
+  }
 }
 
 $('login-form').addEventListener('submit', async (ev) => {
@@ -33,14 +82,7 @@ $('login-form').addEventListener('submit', async (ev) => {
     const r = await fetch(creating ? '/api/auth/setup' : '/api/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username, password }) });
     const body = await r.json().catch(() => ({}));
     if (!r.ok) return fail(body.error || 'Could not sign in.');
-    // What this browser remembers belongs to whoever used it last.
-    const last = localStorage.getItem('ezt.user');
-    if (last && last !== username) {
-      localStorage.removeItem('ezt.chat.v1');
-      sessionStorage.clear();
-    }
-    localStorage.setItem('ezt.user', username);
-    window.location.reload();
+    enter(username);
   } catch (e) {
     fail('Cannot reach Studio.');
   } finally {
@@ -48,4 +90,5 @@ $('login-form').addEventListener('submit', async (ev) => {
   }
 });
 
+$('login-passkey').addEventListener('click', signInWithPasskey);
 start().catch(() => fail('Cannot reach Studio.'));

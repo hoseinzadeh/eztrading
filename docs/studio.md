@@ -224,6 +224,10 @@ workspaces cannot read the server's environment variables, and cannot trade real
 money even with `--allow-live`. Removing a person stops their deployments and
 sets their folder aside; nothing is deleted.
 
+* **Passkeys**: under the account button, *Add a passkey* to sign in with Touch ID,
+  Face ID, Windows Hello or a security key. Nothing outside Studio is involved.
+  A passkey belongs to a host name, so open Studio as `http://localhost:8787`, not
+  `http://127.0.0.1:8787`. The password keeps working.
 * A session ends after 7 days without use, or 30 days after signing in. The
   account window lists where you are signed in and can sign those out.
   Changing your password signs out your other sessions.

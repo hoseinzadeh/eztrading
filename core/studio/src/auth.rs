@@ -9,7 +9,8 @@
 //! This separates people who trust each other. It is not a sandbox against a hostile user:
 //! some settings can name files on the server.
 
-use crate::accounts::{Accounts, Who};
+use crate::accounts::{Accounts, NewPasskey, PasskeyReply, Who};
+use crate::passkeys::Site;
 use crate::server::{self, AppState};
 use actix_web::body::{BoxBody, EitherBody, MessageBody};
 use actix_web::cookie::{time, Cookie, SameSite};
@@ -118,7 +119,7 @@ fn asset(content_type: &'static str, body: &'static str) -> HttpResponse {
 
 /// What may be fetched without being signed in: the sign-in page and what it needs.
 fn public(path: &str) -> bool {
-    matches!(path, "/app.css" | "/login.js" | "/favicon.ico" | "/api/auth/status" | "/api/auth/login" | "/api/auth/setup")
+    matches!(path, "/app.css" | "/login.js" | "/favicon.ico" | "/api/auth/status" | "/api/auth/login" | "/api/auth/setup" | "/api/auth/passkey/start" | "/api/auth/passkey/finish")
 }
 
 /// Runs before every request: lets only signed-in users through, and hands the
@@ -180,12 +181,89 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Sen
     web::block(f).await.map_err(|e| e.to_string())?
 }
 
-async fn start_session(auth: Arc<Auth>, req: &HttpRequest, c: Credentials) -> HttpResponse {
-    let agent = req.headers().get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
-    match blocking(move || auth.accounts.sign_in(&c.username, &c.password, &agent, now())).await {
-        Ok(token) => HttpResponse::Ok().cookie(session_cookie(req, token, crate::accounts::SESSION_MAX_SECS as i64)).json(json!({ "ok": true })),
+fn agent_of(req: &HttpRequest) -> String {
+    req.headers().get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("").to_owned()
+}
+
+/// Answers a sign-in: the session cookie and who it is for, or why not.
+fn signed_in_reply(auth: &Auth, req: &HttpRequest, result: Result<String, String>) -> HttpResponse {
+    match result {
+        Ok(token) => {
+            let user = auth.accounts.check(&token, now()).map(|w| w.name);
+            HttpResponse::Ok().cookie(session_cookie(req, token, crate::accounts::SESSION_MAX_SECS as i64)).json(json!({ "ok": true, "user": user }))
+        }
         Err(e) => HttpResponse::Unauthorized().json(json!({ "error": e })),
     }
+}
+
+async fn start_session(auth: Arc<Auth>, req: &HttpRequest, c: Credentials) -> HttpResponse {
+    let agent = agent_of(req);
+    let a = auth.clone();
+    let result = blocking(move || a.accounts.sign_in(&c.username, &c.password, &agent, now())).await;
+    signed_in_reply(&auth, req, result)
+}
+
+/// The web site this request came from, which a passkey is tied to.
+fn site_of(req: &HttpRequest) -> Result<Site, String> {
+    Site::from_origin(req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()).ok_or("passkeys need a web page")?)
+}
+
+async fn passkey_start(auth: web::Data<Arc<Auth>>, req: HttpRequest) -> HttpResponse {
+    match site_of(&req).and_then(|s| Ok((s, auth.accounts.challenge(None, now())?))) {
+        Ok((site, challenge)) => HttpResponse::Ok().json(json!({ "challenge": challenge, "rpId": site.id })),
+        Err(e) => bad(e),
+    }
+}
+
+async fn passkey_finish(auth: web::Data<Arc<Auth>>, req: HttpRequest, body: web::Json<PasskeyReply>) -> HttpResponse {
+    let result = site_of(&req).and_then(|site| auth.accounts.sign_in_with_passkey(&body, &site, &agent_of(&req), now()));
+    signed_in_reply(&auth, &req, result)
+}
+
+async fn list_passkeys(auth: web::Data<Arc<Auth>>, req: HttpRequest) -> HttpResponse {
+    let Some(who) = signed_in(&req) else { return HttpResponse::Unauthorized().finish() };
+    let list: Vec<_> = auth.accounts.passkeys(&who.name).into_iter().map(|p| json!({ "id": p.id, "name": p.name, "site": p.site, "created": p.created, "last_used": p.last_used })).collect();
+    HttpResponse::Ok().json(json!({ "passkeys": list }))
+}
+
+async fn new_passkey_start(auth: web::Data<Arc<Auth>>, req: HttpRequest) -> HttpResponse {
+    let Some(who) = signed_in(&req) else { return HttpResponse::Unauthorized().finish() };
+    match site_of(&req).and_then(|s| Ok((s, auth.accounts.challenge(Some(&who.name), now())?))) {
+        Ok((site, challenge)) => HttpResponse::Ok().json(json!({
+            "challenge": challenge,
+            "rpId": site.id,
+            "userId": crate::passkeys::encode(who.name.as_bytes()),
+            "userName": who.name,
+            "existing": auth.accounts.passkeys(&who.name).into_iter().map(|p| p.id).collect::<Vec<_>>(),
+        })),
+        Err(e) => bad(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct AddPasskey {
+    password: String,
+    #[serde(flatten)]
+    passkey: NewPasskey,
+}
+
+async fn add_passkey(auth: web::Data<Arc<Auth>>, req: HttpRequest, body: web::Json<AddPasskey>) -> HttpResponse {
+    let Some(who) = signed_in(&req) else { return HttpResponse::Unauthorized().finish() };
+    let site = match site_of(&req) {
+        Ok(s) => s,
+        Err(e) => return bad(e),
+    };
+    let auth = auth.get_ref().clone();
+    let b = body.into_inner();
+    match blocking(move || auth.accounts.add_passkey(&who, &b.password, &b.passkey, &site, now())).await {
+        Ok(()) => done(),
+        Err(e) => bad(e),
+    }
+}
+
+async fn remove_passkey(auth: web::Data<Arc<Auth>>, req: HttpRequest, id: web::Path<String>) -> HttpResponse {
+    let Some(who) = signed_in(&req) else { return HttpResponse::Unauthorized().finish() };
+    auth.accounts.remove_passkey(&who.name, &id).map_or_else(bad, |()| done())
 }
 
 async fn status(auth: web::Data<Arc<Auth>>, req: HttpRequest) -> HttpResponse {
@@ -298,6 +376,12 @@ pub fn routes(cfg: &mut web::ServiceConfig) {
         .route("/api/auth/login", web::post().to(login))
         .route("/api/auth/logout", web::post().to(logout))
         .route("/api/auth/password", web::post().to(change_password))
+        .route("/api/auth/passkey/start", web::post().to(passkey_start))
+        .route("/api/auth/passkey/finish", web::post().to(passkey_finish))
+        .route("/api/auth/passkeys", web::get().to(list_passkeys))
+        .route("/api/auth/passkeys", web::post().to(add_passkey))
+        .route("/api/auth/passkeys/start", web::post().to(new_passkey_start))
+        .route("/api/auth/passkeys/{id}", web::delete().to(remove_passkey))
         .route("/api/auth/sessions", web::get().to(sessions))
         .route("/api/auth/sessions", web::delete().to(end_others))
         .route("/api/auth/sessions/{id}", web::delete().to(end_session))

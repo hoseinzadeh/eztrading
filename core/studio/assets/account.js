@@ -29,6 +29,7 @@ async function openAccount() {
   $('ac-users-wrap').hidden = !account.owner;
   $('account-modal').hidden = false;
   try {
+    await refreshPasskeys();
     await refreshSessions();
     if (account.owner) await refreshUsers();
   } catch (e) { accountError(e.message); }
@@ -68,6 +69,52 @@ async function refreshSessions() {
   $('ac-others').hidden = sessions.length < 2;
 }
 
+const toBytes = (text) => Uint8Array.from(atob(text.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+const toText = (buffer) => btoa(String.fromCharCode(...new Uint8Array(buffer))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+
+async function refreshPasskeys() {
+  // A passkey is tied to a host name; a numeric address cannot have one.
+  const { hostname, port, protocol } = window.location;
+  const numeric = /^[\d.]+$/.test(hostname) || hostname.startsWith('[');
+  const url = `${protocol}//localhost${port ? ':' + port : ''}/`;
+  $('ac-passkey-link').href = url;
+  $('ac-passkey-link').textContent = url;
+  $('ac-passkey-localhost').hidden = !numeric;
+  $('ac-passkey-form').hidden = numeric || !window.PublicKeyCredential;
+  const { passkeys } = await api('GET', '/api/auth/passkeys');
+  const list = $('ac-passkeys');
+  list.textContent = '';
+  const day = (t) => new Date(t * 1000).toLocaleDateString();
+  for (const p of passkeys) {
+    accountRow(list, p.name, `for ${p.site}, added ${day(p.created)}${p.last_used ? ', last used ' + day(p.last_used) : ''}`,
+      accountButton('Remove', async () => { await api('DELETE', '/api/auth/passkeys/' + encodeURIComponent(p.id)); await refreshPasskeys(); }));
+  }
+}
+
+async function addPasskey(password) {
+  const o = await api('POST', '/api/auth/passkeys/start', {});
+  const c = await navigator.credentials.create({
+    publicKey: {
+      challenge: toBytes(o.challenge),
+      rp: { id: o.rpId, name: 'eztrading Studio' },
+      user: { id: toBytes(o.userId), name: o.userName, displayName: o.userName },
+      pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }],
+      excludeCredentials: o.existing.map((id) => ({ type: 'public-key', id: toBytes(id) })),
+      authenticatorSelection: { residentKey: 'required', userVerification: 'required' },
+      attestation: 'none',
+    },
+  });
+  await api('POST', '/api/auth/passkeys', {
+    password,
+    name: browserName(navigator.userAgent),
+    id: toText(c.rawId),
+    clientData: toText(c.response.clientDataJSON),
+    authenticatorData: toText(c.response.getAuthenticatorData()),
+    publicKey: toText(c.response.getPublicKey()),
+    alg: c.response.getPublicKeyAlgorithm(),
+  });
+}
+
 async function refreshUsers() {
   const { users } = await api('GET', '/api/auth/users');
   const list = $('ac-users');
@@ -100,6 +147,19 @@ $('ac-password-form').addEventListener('submit', async (ev) => {
     await refreshSessions();
     say('Password changed. Other sessions were signed out.', 'ok');
   } catch (e) { accountError(e.message); }
+});
+$('ac-passkey-form').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  accountError('');
+  try {
+    await addPasskey($('ac-passkey-password').value);
+    ev.target.reset();
+    await refreshPasskeys();
+    say('Passkey added.', 'ok');
+  } catch (e) {
+    const why = { NotAllowedError: 'No passkey was created.', InvalidStateError: 'This device already has a passkey for you.' };
+    accountError(why[e.name] || e.message);
+  }
 });
 $('ac-add-form').addEventListener('submit', async (ev) => {
   ev.preventDefault();

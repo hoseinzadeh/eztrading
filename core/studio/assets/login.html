@@ -16,6 +16,8 @@
   <label id="login-again-wrap" hidden>Password again <input id="login-again" type="password" autocomplete="new-password" maxlength="200"></label>
   <div id="login-error" class="error-box" role="alert" hidden></div>
   <button type="submit" id="login-button" class="btn primary">Sign in</button>
+  <button type="button" id="login-passkey" class="btn" hidden>Sign in with a passkey (Touch ID, Face ID)</button>
+  <p id="login-localhost" class="hint" hidden>Passkeys need the address <a id="login-localhost-link">localhost</a> instead of a number.</p>
 </form>
 <script src="/login.js"></script>
 </body>

@@ -254,7 +254,8 @@ async fn main() -> std::io::Result<()> {
         Some(auth)
     };
 
-    let url = format!("http://{}:{}/", if host == "0.0.0.0" { "localhost" } else { &host }, port);
+    // `localhost` rather than 127.0.0.1: passkeys only work on a host name.
+    let url = format!("http://{}:{}/", if host == "0.0.0.0" || host == "127.0.0.1" { "localhost" } else { &host }, port);
     println!("Strategy Studio is running at {url}");
     println!("Workspace: {}", args.dir.display());
     if !is_loopback(&host) {

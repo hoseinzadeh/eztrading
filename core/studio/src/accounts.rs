@@ -4,6 +4,7 @@
 //! browser's cookie; only its SHA-256 is stored, so the files cannot be used to sign in.
 //! Times are Unix seconds, passed in so that expiry can be tested.
 
+use crate::passkeys::{self, Site};
 use openssl::{memcmp, pkcs5, rand::rand_bytes, sha::sha256};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -21,6 +22,10 @@ const MAX_FAILURES: u32 = 5;
 const LOCK_SECS: u64 = 60;
 /// `last_seen` is written to disk at most this often.
 const TOUCH_SECS: u64 = 300;
+/// How long a passkey request may take, and how many may be under way.
+const CHALLENGE_SECS: u64 = 300;
+const MAX_CHALLENGES: usize = 500;
+const MAX_PASSKEYS: usize = 20;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct User {
@@ -28,6 +33,46 @@ struct User {
     hash: String,
     owner: bool,
     created: u64,
+    #[serde(default)]
+    passkeys: Vec<Passkey>,
+}
+
+/// A passkey's public half. The private half never leaves the person's device.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Passkey {
+    pub id: String,
+    pub key: String,
+    pub alg: i32,
+    pub name: String,
+    /// The host name it works on.
+    pub site: String,
+    pub created: u64,
+    pub last_used: Option<u64>,
+}
+
+/// What the browser sends to create a passkey, base64 encoded.
+#[derive(Debug, Deserialize)]
+pub struct NewPasskey {
+    pub name: String,
+    pub id: String,
+    #[serde(rename = "clientData")]
+    pub client_data: String,
+    #[serde(rename = "authenticatorData")]
+    pub authenticator_data: String,
+    #[serde(rename = "publicKey")]
+    pub public_key: String,
+    pub alg: i32,
+}
+
+/// What the browser sends to sign in with one, base64 encoded.
+#[derive(Debug, Deserialize)]
+pub struct PasskeyReply {
+    pub id: String,
+    #[serde(rename = "clientData")]
+    pub client_data: String,
+    #[serde(rename = "authenticatorData")]
+    pub authenticator_data: String,
+    pub signature: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,6 +122,8 @@ struct Inner {
     sessions: BTreeMap<String, Session>,
     /// Wrong passwords in a row, and when the last one was.
     failures: HashMap<String, (u32, u64)>,
+    /// One-time passkey challenges: whose (none: for signing in) and until when.
+    challenges: HashMap<String, (Option<String>, u64)>,
 }
 
 pub struct Accounts {
@@ -158,7 +205,7 @@ impl Accounts {
             let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
         }
         let _ = std::fs::write(dir.join(".gitignore"), "# Accounts and sessions: never commit these.\n*\n");
-        let inner = Inner { users: read(&dir.join("users.json"))?, sessions: read(&dir.join("sessions.json"))?, failures: HashMap::new() };
+        let inner = Inner { users: read(&dir.join("users.json"))?, sessions: read(&dir.join("sessions.json"))?, ..Inner::default() };
         Ok(Self { dir, inner: Mutex::new(inner) })
     }
 
@@ -195,7 +242,7 @@ impl Accounts {
             return Err(format!("there is already an account called {name}"));
         }
         let owner = i.users.is_empty();
-        i.users.insert(name.to_owned(), User { salt, hash, owner, created: now });
+        i.users.insert(name.to_owned(), User { salt, hash, owner, created: now, passkeys: vec![] });
         self.save_users(&i).inspect_err(|_| {
             i.users.remove(name);
         })
@@ -263,11 +310,90 @@ impl Accounts {
             return Err(WRONG.into());
         }
         i.failures.remove(name);
+        self.new_session(&mut i, name, agent, now)
+    }
+
+    fn new_session(&self, i: &mut Inner, name: &str, agent: &str, now: u64) -> Result<String, String> {
         let token = random(32)?;
         i.sessions.retain(|_, s| s.alive(now));
         i.sessions.insert(token_key(&token), Session { user: name.to_owned(), created: now, last_seen: now, agent: agent.chars().take(200).collect() });
-        self.save_sessions(&i)?;
+        self.save_sessions(i)?;
         Ok(token)
+    }
+
+    /// A fresh one-time value for a passkey request, for `user` (none: signing in).
+    pub fn challenge(&self, user: Option<&str>, now: u64) -> Result<String, String> {
+        let mut bytes = [0u8; 32];
+        rand_bytes(&mut bytes).map_err(|e| format!("no random numbers: {e}"))?;
+        let challenge = passkeys::encode(&bytes);
+        let mut i = self.lock();
+        i.challenges.retain(|_, (_, until)| now < *until);
+        if i.challenges.len() >= MAX_CHALLENGES {
+            return Err("too many sign-ins at once; try again in a few minutes".into());
+        }
+        i.challenges.insert(challenge.clone(), (user.map(str::to_owned), now + CHALLENGE_SECS));
+        Ok(challenge)
+    }
+
+    /// Uses up the challenge in the browser's reply; each works once.
+    fn take_challenge(&self, client_data: &[u8], user: Option<&str>, now: u64) -> Result<String, String> {
+        let challenge = passkeys::challenge_of(client_data)?;
+        match self.lock().challenges.remove(&challenge) {
+            Some((owner, until)) if owner.as_deref() == user && now < until => Ok(challenge),
+            _ => Err("that took too long; try again".into()),
+        }
+    }
+
+    pub fn passkeys(&self, user: &str) -> Vec<Passkey> {
+        self.lock().users.get(user).map(|u| u.passkeys.clone()).unwrap_or_default()
+    }
+
+    /// Saves a new passkey. Needs the password too, so that someone who finds a
+    /// browser left signed in cannot add a way back in.
+    pub fn add_passkey(&self, who: &Who, password: &str, new: &NewPasskey, site: &Site, now: u64) -> Result<(), String> {
+        let user = self.lock().users.get(&who.name).cloned().ok_or("no such account")?;
+        if !Self::password_matches(&user, password) {
+            return Err("the current password is wrong".into());
+        }
+        let client = passkeys::decode(&new.client_data)?;
+        let challenge = self.take_challenge(&client, Some(&who.name), now)?;
+        let key = passkeys::decode(&new.public_key)?;
+        passkeys::verify_new(&client, &passkeys::decode(&new.authenticator_data)?, &key, new.alg, &challenge, site)?;
+        if new.id.is_empty() || new.id.len() > 1400 || passkeys::decode(&new.id).is_err() {
+            return Err("the passkey's id is not usable".into());
+        }
+        let mut i = self.lock();
+        if i.users.values().any(|u| u.passkeys.iter().any(|p| p.id == new.id)) {
+            return Err("this passkey is already saved".into());
+        }
+        let u = i.users.get_mut(&who.name).ok_or("no such account")?;
+        if u.passkeys.len() >= MAX_PASSKEYS {
+            return Err("that is enough passkeys; remove one first".into());
+        }
+        let name = new.name.trim().chars().take(60).collect::<String>();
+        u.passkeys.push(Passkey { id: new.id.clone(), key: passkeys::encode(&key), alg: new.alg, name: if name.is_empty() { "Passkey".into() } else { name }, site: site.id.clone(), created: now, last_used: None });
+        self.save_users(&i)
+    }
+
+    pub fn remove_passkey(&self, user: &str, id: &str) -> Result<(), String> {
+        let mut i = self.lock();
+        i.users.get_mut(user).ok_or("no such account")?.passkeys.retain(|p| p.id != id);
+        self.save_users(&i)
+    }
+
+    /// Signs in whoever owns the passkey that signed the challenge.
+    pub fn sign_in_with_passkey(&self, reply: &PasskeyReply, site: &Site, agent: &str, now: u64) -> Result<String, String> {
+        let client = passkeys::decode(&reply.client_data)?;
+        let challenge = self.take_challenge(&client, None, now)?;
+        let found = self.lock().users.iter().find_map(|(n, u)| u.passkeys.iter().find(|p| p.id == reply.id).map(|p| (n.clone(), p.clone())));
+        let (name, passkey) = found.ok_or("this passkey is not saved here; sign in with your password")?;
+        passkeys::verify_use(&client, &passkeys::decode(&reply.authenticator_data)?, &passkeys::decode(&reply.signature)?, &passkeys::decode(&passkey.key)?, passkey.alg, &challenge, site)?;
+        let mut i = self.lock();
+        // It may have been removed while the signature was being checked.
+        let p = i.users.get_mut(&name).and_then(|u| u.passkeys.iter_mut().find(|p| p.id == reply.id)).ok_or("this passkey was removed")?;
+        p.last_used = Some(now);
+        self.save_users(&i)?;
+        self.new_session(&mut i, &name, agent, now)
     }
 
     /// Who the token belongs to, if its session is still good.
@@ -405,6 +531,49 @@ mod tests {
         assert!(a.remove("ann").is_err());
         a.remove("bob").unwrap();
         assert!(a.check(&bob, NOW).is_none());
+    }
+
+    #[test]
+    fn a_passkey_signs_in_once_per_challenge_until_removed() {
+        use crate::passkeys::{encode, fake::Device, ES256};
+        let (dir, a) = with_owner();
+        let site = Site::from_origin("http://localhost:8787").unwrap();
+        let device = Device::new();
+        let token = a.sign_in("ann", "correct horse", "t", NOW).unwrap();
+        let who = a.check(&token, NOW).unwrap();
+        let new = |challenge: &str| NewPasskey {
+            name: "Laptop".into(),
+            id: encode(b"credential-1"),
+            client_data: encode(&Device::client_data("webauthn.create", challenge, &site.origin)),
+            authenticator_data: encode(&Device::authenticator_data("localhost", 0x45)),
+            public_key: encode(&device.public()),
+            alg: ES256,
+        };
+        // Adding one needs the password and a challenge made for this person.
+        let c = a.challenge(Some("ann"), NOW).unwrap();
+        assert!(a.add_passkey(&who, "wrong horse", &new(&c), &site, NOW).is_err());
+        assert!(a.add_passkey(&who, "correct horse", &new("made-up"), &site, NOW).is_err());
+        let anyones = a.challenge(None, NOW).unwrap();
+        assert!(a.add_passkey(&who, "correct horse", &new(&anyones), &site, NOW).is_err());
+        a.add_passkey(&who, "correct horse", &new(&c), &site, NOW).unwrap();
+
+        let reply = |challenge: &str| {
+            let client = Device::client_data("webauthn.get", challenge, &site.origin);
+            let auth = Device::authenticator_data("localhost", 0x05);
+            PasskeyReply { id: encode(b"credential-1"), signature: encode(&device.sign(&auth, &client)), client_data: encode(&client), authenticator_data: encode(&auth) }
+        };
+        // It survives a restart, signs in, and the same reply cannot be used twice.
+        let a = Accounts::open(dir.path()).unwrap();
+        let c = a.challenge(None, NOW).unwrap();
+        let session = a.sign_in_with_passkey(&reply(&c), &site, "t", NOW).unwrap();
+        assert_eq!(a.check(&session, NOW).unwrap().name, "ann");
+        assert!(a.sign_in_with_passkey(&reply(&c), &site, "t", NOW).is_err());
+        let late = a.challenge(None, NOW).unwrap();
+        assert!(a.sign_in_with_passkey(&reply(&late), &site, "t", NOW + CHALLENGE_SECS).is_err());
+
+        a.remove_passkey("ann", &encode(b"credential-1")).unwrap();
+        let c = a.challenge(None, NOW).unwrap();
+        assert!(a.sign_in_with_passkey(&reply(&c), &site, "t", NOW).is_err());
     }
 
     #[test]
