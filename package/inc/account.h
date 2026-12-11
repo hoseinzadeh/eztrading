@@ -1,5 +1,6 @@
 #pragma once
 
+#include <mutex>
 #include <unordered_map>
 #include <ticker.h>
 
@@ -24,13 +25,44 @@ public:
     template <class T> bool operator!=(const T &val) { return shares != val; }
 };
 
+/// One bot's holdings and cash; the bot's machine owns it, so bots never share holdings.
+/// The host opens it with the bot's starting capital; from then on buys are limited to the cash
+/// and every fill is reported to the host. A book nobody opened (a plain test) just counts shares.
+struct Book {
+    std::mutex m;
+    std::unordered_map<std::string, Position> positions;
+    double cash = 0;
+    bool tracked = false;
+    bool warned = false;
+
+    void open(double capital) {
+        std::lock_guard<std::mutex> lock(m);
+        tracked = true;
+        cash = capital;
+    }
+};
+
+namespace sml {
+/// The book of the bot whose process is on this thread (a shared one outside any bot).
+Book &current_book();
+/// The number of that bot (0: none).
+unsigned current_run();
+/// The newest close and bar time of `sym` (false: no prices yet).
+bool last_price(const std::string &sym, double &price, int64_t &ts);
+/// Tell the host about a fill (see `ezt_set_fill_hook`).
+void report_fill(unsigned run, const std::string &sym, double shares, double price, int64_t ts);
+void warn(const std::string &text);
+}
+
 class Account {
 private:
-    std::unordered_map<std::string, Position> positions;
     float cash_ = 0; // the broker layer sets it; the sandbox account starts empty
 public:
     /// Cash available, as `account.cash()` in SML.
-    float cash() const { return cash_; }
+    float cash() const;
+    /// Cash plus what the holdings are worth at the latest prices.
+    float equity() const;
+    float buying_power() const { return cash(); }
     void set_cash(float c) { cash_ = c; }
     // TODO: Change there to place order
     //  signal order;

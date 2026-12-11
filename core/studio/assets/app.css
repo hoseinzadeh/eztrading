@@ -386,3 +386,12 @@ body.login-page { align-items: center; justify-content: center; }
 
 .cluster-log { max-height: 320px; overflow: auto; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 8px 10px; font-size: 12px; white-space: pre-wrap; }
 #cluster-log-wrap .row { justify-content: space-between; align-items: center; }
+
+.gain { color: #1fb866; }
+.loss { color: #ff4d4d; }
+.perf-detail { margin: 12px 0 18px; }
+.perf-stats { display: grid; grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: 8px; margin: 8px 0; }
+.perf-stats .stat { border: 1px solid var(--line); border-radius: var(--radius); padding: 6px 10px; }
+.perf-stats .v { font-size: 16px; font-weight: 600; }
+.perf-chart { width: 100%; max-width: 760px; height: auto; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); }
+#cluster-perf svg { width: 96px; height: 28px; }

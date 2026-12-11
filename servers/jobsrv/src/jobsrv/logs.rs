@@ -40,6 +40,11 @@ fn keep(line: &str, level: c_int) {
     lines.push_back(format!("{}  {kind}{text}", com::chrono::Local::now().format("%H:%M:%S")));
 }
 
+/// A line from the server itself about a bot (a fill), kept with the bot's own lines.
+pub fn note(id: u32, text: &str) {
+    keep(&format!("[bot {id}] {text}"), 0);
+}
+
 /// The runtime's log hook.
 ///
 /// # Safety

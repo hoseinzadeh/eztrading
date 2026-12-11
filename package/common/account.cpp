@@ -1,33 +1,89 @@
 #include <account.h>
+#include <algorithm>
 
 std::unordered_map<Symbol, Signal<Ticker>> Tickers;
 Account SandBox;
 
+float Account::cash() const {
+    Book &b = sml::current_book();
+    std::lock_guard<std::mutex> lock(b.m);
+    return b.tracked ? (float)b.cash : cash_;
+}
+
+float Account::equity() const {
+    Book &b = sml::current_book();
+    std::lock_guard<std::mutex> lock(b.m);
+    if (!b.tracked) return cash_;
+    double total = b.cash;
+    for (auto &[sym, pos] : b.positions) {
+        double price = 0;
+        int64_t ts = 0;
+        if (pos.shares != 0 && sml::last_price(sym, price, ts)) total += pos.shares * price;
+    }
+    return (float)total;
+}
+
 Position &Account::buy(const Symbol &sym, float shares, Worker *job) {
-    Position &pos = positions[sym];
-    if (job->is_preprocessing) return pos;
-    pos.shares += shares;
-    // cash -= shares * ticker->close;
-    return pos;
+    float purchased;
+    return buy(sym, shares, purchased, job);
 }
 
 Position &Account::buy(const Symbol &sym, float shares, float &purchased, Worker *job) {
-    Position &pos = positions[sym];
-    if (job->is_preprocessing) return pos;
-    pos.shares += purchased = shares;
-    // cash -= shares * ticker->close;
-    return pos;
+    Book &b = sml::current_book();
+    double price = 0;
+    int64_t ts = 0;
+    float q = shares;
+    bool fill = false;
+    Position *pos;
+    {
+        std::lock_guard<std::mutex> lock(b.m);
+        pos = &b.positions[sym];
+        if (job->is_preprocessing) return *pos;
+        bool priced = b.tracked && sml::last_price(sym, price, ts) && price > 0;
+        if (priced) {
+            float affordable = (float)std::max(0.0, b.cash / price);
+            if (q > affordable) {
+                if (!b.warned) {
+                    b.warned = true;
+                    sml::warn("not enough cash: a buy of " + std::to_string(shares) + " " + sym + " was reduced to " + std::to_string(affordable));
+                }
+                q = affordable;
+            }
+        }
+        pos->shares += purchased = q;
+        if (priced && q > 0) {
+            b.cash -= (double)q * price;
+            fill = true;
+        }
+    }
+    if (fill) sml::report_fill(sml::current_run(), sym, q, price, ts);
+    return *pos;
 }
 
 Position &Account::sell(const Symbol &sym, float shares, Worker *job) {
-    Position &pos = positions[sym];
-    if (job->is_preprocessing) return pos;
-    float val = std::min(pos.shares, shares);
-    // cash += ticker->close * val;
-    pos.shares -= val;
-    return pos;
+    Book &b = sml::current_book();
+    double price = 0;
+    int64_t ts = 0;
+    float val = 0;
+    bool fill = false;
+    Position *pos;
+    {
+        std::lock_guard<std::mutex> lock(b.m);
+        pos = &b.positions[sym];
+        if (job->is_preprocessing) return *pos;
+        val = std::min(pos->shares, shares);
+        if (b.tracked && val > 0 && sml::last_price(sym, price, ts) && price > 0) {
+            b.cash += (double)val * price;
+            fill = true;
+        }
+        pos->shares -= val;
+    }
+    if (fill) sml::report_fill(sml::current_run(), sym, -val, price, ts);
+    return *pos;
 }
 
 Position &Account::position(const Symbol &sym) {
-    return positions[sym];
+    Book &b = sml::current_book();
+    std::lock_guard<std::mutex> lock(b.m);
+    return b.positions[sym];
 }

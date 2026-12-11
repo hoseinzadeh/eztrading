@@ -159,6 +159,8 @@ pub fn configure(cfg: &mut web::ServiceConfig, state: web::Data<AppState>) {
                 .route("/api/cluster/bots/{id}/stop", web::post().to(cluster_stop))
                 .route("/api/cluster/bots/{id}/ai", web::post().to(cluster_bot_ai))
                 .route("/api/cluster/bots/{id}/log", web::get().to(cluster_bot_log))
+                .route("/api/cluster/performance", web::get().to(cluster_performance))
+                .route("/api/cluster/performance/{id}", web::get().to(cluster_performance_run))
                 .route("/api/brokers", web::get().to(brokers_list))
                 .route("/api/brokers/kill", web::post().to(brokers_kill))
                 .route("/api/brokers/schema", web::get().to(brokers_schema))
@@ -1445,6 +1447,30 @@ async fn cluster_bot_log(state: web::Data<AppState>, req: HttpRequest, id: web::
     let id = id.into_inner();
     let lines = on_own_bot(&state, &req, id, move |c| c.bot_log(id)).await?;
     Ok(HttpResponse::Ok().json(json!({ "lines": lines })))
+}
+
+/// How the bots are doing: one line per recorded run, the viewer's own (all, for the admin).
+async fn cluster_performance(state: web::Data<AppState>, req: HttpRequest) -> ApiResult {
+    let viewer = cluster_viewer(&state, &req).await?;
+    let c = state.cluster.clone();
+    let all = web::block(move || c.perf_list()).await.map_err(|e| ApiError::internal(e.to_string()))?.map_err(ApiError::conflict)?;
+    Ok(HttpResponse::Ok().json(json!({ "runs": viewer.runs(all) })))
+}
+
+/// One bot's record in full: the account's value over time, trades, holdings and the numbers.
+async fn cluster_performance_run(state: web::Data<AppState>, req: HttpRequest, id: web::Path<u32>, q: web::Query<std::collections::HashMap<String, String>>) -> ApiResult {
+    let id = id.into_inner();
+    let started = q.get("started").and_then(|s| s.parse::<i64>().ok());
+    let viewer = cluster_viewer(&state, &req).await?;
+    let c = state.cluster.clone();
+    let found = web::block(move || c.perf_run(id, started)).await.map_err(|e| ApiError::internal(e.to_string()))?.map_err(ApiError::conflict)?;
+    match found {
+        Some(p) if viewer.owns_run(p.user_id) => {
+            let stats = p.stats();
+            Ok(HttpResponse::Ok().json(json!({ "run": p, "stats": stats })))
+        }
+        _ => Err(ApiError::not_found(format!("no record for bot {id}"))),
+    }
 }
 
 // ---- brokerage connections -----------------------------------------------

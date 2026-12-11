@@ -28,6 +28,8 @@ struct Hooks {
     void *ask_ctx = nullptr;
     std::atomic<bool> stopped{false};
     std::atomic<double> bar_secs{0.0};
+    void (*fill)(void *, unsigned, const char *, double, double, long long) = nullptr;
+    void *fill_ctx = nullptr;
 };
 Hooks &hooks() {
     static Hooks h;
@@ -48,12 +50,15 @@ struct Pending {
 };
 thread_local Pending pending;
 thread_local unsigned pending_run = 0;
+thread_local double pending_capital = 0;
 thread_local machine *bound = nullptr;
 } // namespace
 
 machine::machine() {
     run_id_.store(pending_run);
     pending_run = 0;
+    if (pending_capital > 0) book_.open(pending_capital);
+    pending_capital = 0;
     if (pending.set) {
         ask_ = pending.ask;
         ask_ctx_ = pending.ctx;
@@ -677,6 +682,44 @@ TickerAt bar_at(const std::string &sym, long long off) {
     return at;
 }
 
+// ---- accounts: what each bot holds, and the fills the host is told about -----------------------
+
+Book &current_book() {
+    static Book shared;
+    machine *m = machine::current();
+    return m ? m->book() : shared;
+}
+
+unsigned current_run() {
+    machine *m = machine::current();
+    return m ? m->run_id() : 0;
+}
+
+bool last_price(const std::string &sym, double &price, int64_t &ts) {
+    auto &mk = market();
+    std::shared_lock lock(mk.m);
+    auto it = mk.series.find(sym);
+    if (it == mk.series.end() || it->second.bars.empty()) return false;
+    const Bar &b = it->second.bars.back();
+    price = b.close;
+    ts = b.ts;
+    return std::isfinite(price);
+}
+
+void report_fill(unsigned run, const std::string &sym, double shares, double price, int64_t ts) {
+    auto &h = hooks();
+    void (*fn)(void *, unsigned, const char *, double, double, long long);
+    void *ctx;
+    {
+        std::lock_guard<std::mutex> lock(h.m);
+        fn = h.fill;
+        ctx = h.fill_ctx;
+    }
+    if (fn && run) fn(ctx, run, sym.c_str(), shares, price, (long long)ts);
+}
+
+void warn(const std::string &text) { log(WARNING, text); }
+
 Ind indicator(const std::string &sym, const char *method, const List &args) {
     int kind = -1;
     for (int i = 0; i < 9; i++)
@@ -1144,4 +1187,28 @@ extern "C" void ezt_machine_set_bar_seconds(sml::machine *m, double seconds) {
 
 TickerAt bars_ago(const Signal<Ticker> &ticker, long long offset) {
     return sml::bar_at(sml::symbol_of(ticker), offset);
+}
+
+extern "C" void ezt_next_capital(double capital) { sml::pending_capital = capital; }
+
+extern "C" void ezt_set_fill_hook(void (*fn)(void *, unsigned, const char *, double, double, long long), void *ctx) {
+    auto &h = sml::hooks();
+    std::lock_guard<std::mutex> lock(h.m);
+    h.fill = fn;
+    h.fill_ctx = ctx;
+}
+
+extern "C" double ezt_machine_book(sml::machine *m, void (*held)(void *, const char *, double, double), void *ctx) {
+    if (!m) return -1;
+    Book &b = m->book();
+    std::lock_guard<std::mutex> lock(b.m);
+    if (!b.tracked) return -1;
+    for (auto &[sym, pos] : b.positions) {
+        if (pos.shares == 0) continue;
+        double price = NAN;
+        int64_t ts = 0;
+        sml::last_price(sym, price, ts);
+        if (held) held(ctx, sym.c_str(), pos.shares, price);
+    }
+    return b.cash;
 }

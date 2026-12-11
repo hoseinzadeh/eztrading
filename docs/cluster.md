@@ -156,6 +156,25 @@ inline C++ are refused. Studio endpoints: `GET /api/cluster`, `POST /api/cluster
 `tools/cluster_e2e.py` runs the whole path against a running cluster and Studio (deploy, wait for a real
 price in the job server's log, redeploy, stop).
 
+### How the bots are doing
+
+Every bot has its own account in the engine: it starts with a capital (100,000 unless the
+deployment says otherwise), `account.buy` and `account.sell` fill at the latest price and change
+the cash (a buy is cut to what the cash allows, as in a backtest), and `account.cash()` and
+`account.equity()` answer for that bot only. The job server looks at each account every 15 seconds
+and keeps one record per run in the database (`bot_perf` records): the account's value over time,
+every trade, the holdings and the numbers of a backtest report (profit, return, largest drop,
+trades, share of closing trades in profit). The record stays after the bot stops, so the history is
+kept for 180 days; a bot that is started again after a restart begins a new record.
+
+In Studio's Cluster tab, **Running bots** shows each bot's value and return, and **Performance
+history** lists every run with a small curve. **Details** shows the account's value with the buys
+and sells marked, the holdings, the trades, and a CSV download of the trades. People see only their
+own runs; the owner account sees all. A strategy that has to run on every new price needs
+`listen Tickers[sym];` in its process (Studio's simulation wakes it on every bar anyway).
+
+A plugin built before this has no account: deploy it again to get a record.
+
 ### Who sees what
 
 With [sign-in](studio.md#accounts-and-sign-in) on, the owner is the cluster's

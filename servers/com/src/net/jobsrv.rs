@@ -92,15 +92,29 @@ pub struct BotOptions {
     /// This bot's AI kill switch: while on, every AI call uses its fallback.
     #[serde(default)]
     pub ai_stopped: bool,
+    /// The money the bot's account starts with (`None`: [`BotOptions::DEFAULT_CAPITAL`]).
+    #[serde(default)]
+    pub capital: Option<f64>,
 }
 
 impl BotOptions {
+    /// Starting money when none is chosen (the same as a backtest in Studio).
+    pub const DEFAULT_CAPITAL: f64 = 100_000.0;
+    pub fn capital(&self) -> f64 {
+        self.capital.unwrap_or(Self::DEFAULT_CAPITAL)
+    }
+
     /// The kind of configuration record bot settings are kept as (named by the bot's id).
     pub const KIND: &'static str = "bot_options";
     /// The longest bar a bot may use (one week).
     pub const MAX_BAR_SECONDS: f64 = 7.0 * 86_400.0;
 
     pub fn check(&self) -> Result<(), String> {
+        if let Some(c) = self.capital {
+            if !c.is_finite() || c <= 0.0 || c > 1e12 {
+                return Err("the starting capital must be more than 0 and at most 1,000,000,000,000".into());
+            }
+        }
         match self.bar_seconds {
             Some(s) if !s.is_finite() || s < 1.0 || s > Self::MAX_BAR_SECONDS => {
                 Err(format!("the bar size must be between 1 second and {} seconds", Self::MAX_BAR_SECONDS))
@@ -223,7 +237,7 @@ mod tests {
     fn bot_options_are_kept_with_the_bot() {
         let mut db = crate::db::open(&crate::db::DbConfig::from_url("sqlite::memory:").unwrap()).unwrap();
         assert_eq!(BotOptions::load(&mut *db, 4).unwrap(), BotOptions::default());
-        let o = BotOptions { bar_seconds: Some(60.0), ai_stopped: true };
+        let o = BotOptions { bar_seconds: Some(60.0), ai_stopped: true, capital: Some(5000.0) };
         o.save(&mut *db, 4).unwrap();
         assert_eq!(BotOptions::load(&mut *db, 4).unwrap(), o);
         assert_eq!(BotOptions::load(&mut *db, 5).unwrap(), BotOptions::default());

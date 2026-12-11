@@ -295,10 +295,21 @@
     </div>
     <div>
       <h3 class="side-h" id="cluster-bots-h">Running bots</h3>
-      <div class="table-wrap"><table id="cluster-bots"><thead><tr><th>Bot</th><th>Plugin</th><th>Machine</th><th>User</th><th>Server</th><th>Bars</th><th>AI</th><th></th></tr></thead><tbody></tbody></table></div>
+      <div class="table-wrap"><table id="cluster-bots"><thead><tr><th>Bot</th><th>Plugin</th><th>Machine</th><th>User</th><th>Server</th><th>Bars</th><th>AI</th><th>Value</th><th>Return</th><th></th></tr></thead><tbody></tbody></table></div>
       <div id="cluster-log-wrap" hidden>
         <div class="row"><h3 class="side-h" id="cluster-log-title"></h3><button type="button" id="cluster-log-close" class="btn">Close log</button></div>
         <pre id="cluster-log" class="cluster-log" aria-live="polite"></pre>
+      </div>
+      <h3 class="side-h" id="cluster-perf-h">Performance history</h3>
+      <div class="table-wrap"><table id="cluster-perf"><thead><tr><th>Bot</th><th>Strategy</th><th id="perf-user-h">User</th><th>Started</th><th>Ended</th><th>Value</th><th>Return</th><th>Max drop</th><th>Trades</th><th>Wins</th><th>Curve</th><th></th></tr></thead><tbody></tbody></table></div>
+      <div id="cluster-perf-wrap" class="perf-detail" hidden>
+        <div class="row"><h3 class="side-h" id="cluster-perf-title"></h3><button type="button" id="cluster-perf-csv" class="btn">Download trades (CSV)</button><button type="button" id="cluster-perf-close" class="btn">Close</button></div>
+        <div id="cluster-perf-stats" class="perf-stats"></div>
+        <svg id="cluster-perf-chart" class="perf-chart" viewBox="0 0 720 240" role="img" aria-label="Account value over time"></svg>
+        <h4 class="side-h">Holdings now</h4>
+        <div class="table-wrap"><table id="cluster-perf-holdings"><thead><tr><th>Symbol</th><th>Shares</th><th>Price</th><th>Value</th></tr></thead><tbody></tbody></table></div>
+        <h4 class="side-h">Trades</h4>
+        <div class="table-wrap"><table id="cluster-perf-trades"><thead><tr><th>Time</th><th>Side</th><th>Symbol</th><th>Shares</th><th>Price</th></tr></thead><tbody></tbody></table></div>
       </div>
       <h3 class="side-h">Plugins on the cluster</h3>
       <div class="table-wrap"><table id="cluster-plugins"><thead><tr><th>Id</th><th>Name</th><th>Owner</th><th>Machines</th><th>Version</th></tr></thead><tbody></tbody></table></div>
@@ -388,6 +399,7 @@
       <label>Plugin name <input id="cl-name" maxlength="60" required></label>
       <label>Machine <select id="cl-machine"></select></label>
       <label>Run as user <select id="cl-user"></select></label>
+      <label>Starting money <input id="cl-capital" type="number" min="1" step="any" placeholder="100000" title="What the bot's account starts with; its profit and loss are measured against it"></label>
       <label>Bar size <select id="cl-barsecs"><option value="" selected>Engine default</option><option value="60">1 minute</option><option value="300">5 minutes</option><option value="3600">1 hour</option><option value="86400">1 day</option><option value="604800">1 week</option></select></label>
       <label class="inline"><input type="checkbox" id="cl-ai-stopped"> Start with AI calls stopped</label>
     </div>

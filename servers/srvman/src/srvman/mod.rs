@@ -715,6 +715,12 @@ impl SrvMan {
         Ok(SrvManRep::Successful)
     }
 
+    /// Every recorded run (bots write them while they run and when they stop).
+    fn perf_records(&mut self) -> Result<Vec<com::perf::Perf>, SrvManError> {
+        let rows = self.store()?.config_list(Some(com::perf::KIND)).map_err(SrvManError::Err)?;
+        Ok(rows.into_iter().filter_map(|r| serde_json::from_value(r.body).ok()).collect())
+    }
+
     fn ensure_user(&mut self, name: &str, email: &str) -> Result<SrvManRep, SrvManError> {
         let users = com::db::User::download_all(self.store()?).map_err(SrvManError::Err)?;
         if let Some(u) = users.values().find(|u| u.email() == email) {
@@ -883,6 +889,22 @@ impl Server for SrvMan {
                 Self::jobsrv_request(conn, 0, JobSrvReq::BotLog(*run_id))
             }
             SrvManReq::EnsureUser(name, email) => self.ensure_user(name, email),
+            SrvManReq::PerfList => {
+                let mut runs = self.perf_records()?;
+                runs.sort_by(|a, b| b.started.cmp(&a.started).then(b.run.cmp(&a.run)));
+                Ok(SrvManRep::PerfList(runs.iter().map(|p| p.summary()).collect()))
+            }
+            SrvManReq::PerfRun(run_id, started) => {
+                let latest = self
+                    .perf_records()?
+                    .into_iter()
+                    .filter(|p| p.run == *run_id && started.map_or(true, |s| p.started == s))
+                    .max_by_key(|p| p.started);
+                match latest {
+                    Some(p) => Ok(SrvManRep::Perf(Box::new(p))),
+                    None => Err(SrvManError::Err(failed!(format!("No performance is recorded for bot {run_id}")))),
+                }
+            }
             SrvManReq::Stop(run_id) => {
                 let conn = self.bot_server(*run_id)?;
                 Self::jobsrv_request(conn, 0, JobSrvReq::Stop(*run_id))

@@ -89,6 +89,13 @@ pub enum SrvManReq {
 
     /// The id of the user with this email, adding one with this name if there is none
     EnsureUser(String, String),
+
+    /// One line per recorded run of a bot (running or finished): its account value, profit and so on
+    PerfList,
+
+    /// The full record of a bot's run: the one that started at that time, else its latest
+    /// (by the id `list bots` shows)
+    PerfRun(RunId, Option<i64>),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -131,6 +138,12 @@ pub enum SrvManRep {
 
     /// A user's id
     UserId(UserId),
+
+    /// The recorded runs
+    PerfList(Vec<crate::perf::Summary>),
+
+    /// One run in full
+    Perf(Box<crate::perf::Perf>),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -98,6 +98,9 @@ pub struct DeployRequest {
     /// Start the bot with its AI calls stopped (every call uses its fallback)
     #[serde(default)]
     pub ai_stopped: bool,
+    /// The money the bot's account starts with (none: 100,000)
+    #[serde(default)]
+    pub capital: Option<f64>,
 }
 
 impl Cluster {
@@ -325,6 +328,24 @@ impl Cluster {
         }
     }
 
+    /// Every recorded run of a bot, newest first: running ones and finished ones.
+    pub fn perf_list(&self) -> Result<Vec<com::perf::Summary>, String> {
+        match self.request(SrvManReq::PerfList)? {
+            SrvManRep::PerfList(l) => Ok(l),
+            other => Err(format!("unexpected answer from srvman: {other:?}")),
+        }
+    }
+
+    /// The latest recorded run of a bot, in full.
+    pub fn perf_run(&self, id: u32, started: Option<i64>) -> Result<Option<com::perf::Perf>, String> {
+        match self.request(SrvManReq::PerfRun(id, started)) {
+            Ok(SrvManRep::Perf(p)) => Ok(Some(*p)),
+            Ok(other) => Err(format!("unexpected answer from srvman: {other:?}")),
+            Err(e) if e.contains("No performance is recorded") => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// The cluster user of a Studio account, created the first time.
     pub fn account_user(&self, account: &str) -> Result<u32, String> {
         match self.request(SrvManReq::EnsureUser(account.to_owned(), crate::cluster_access::email_of(account)))? {
@@ -368,7 +389,7 @@ impl Cluster {
         if req.source.contains("{%") {
             return Err("strategies with inline C++ ({% ... %}) are not accepted from Studio: they would run as native code on the cluster. Upload them with the CLI if you trust them".into());
         }
-        com::net::BotOptions { bar_seconds: req.bar_seconds, ai_stopped: req.ai_stopped }.check()?;
+        com::net::BotOptions { bar_seconds: req.bar_seconds, ai_stopped: req.ai_stopped, capital: req.capital }.check()?;
         let id = self.next_task.fetch_add(1, Ordering::SeqCst);
         let task = Arc::new(Mutex::new(Task { id, name: name.clone(), user: req.user, steps: vec![], done: false, error: None, bot: None }));
         {
@@ -481,7 +502,7 @@ impl Cluster {
         ok(format!("loaded on {loaded} server(s)"));
 
         step("Starting the bot");
-        let options = com::net::BotOptions { bar_seconds: req.bar_seconds, ai_stopped: req.ai_stopped };
+        let options = com::net::BotOptions { bar_seconds: req.bar_seconds, ai_stopped: req.ai_stopped, capital: req.capital };
         let ids = self.submit(if options == com::net::BotOptions::default() {
             SrvManReq::Launch(req.user, machine)
         } else {
@@ -538,14 +559,14 @@ mod tests {
         let c = Cluster::new(None);
         assert!(!c.configured());
         assert_eq!(c.status()["configured"], false);
-        let req = |source: &str| DeployRequest { user: 1, name: "x".into(), source: source.into(), machine: "M".into(), params: Default::default(), bar_seconds: None, ai_stopped: false };
+        let req = |source: &str| DeployRequest { user: 1, name: "x".into(), source: source.into(), machine: "M".into(), params: Default::default(), bar_seconds: None, ai_stopped: false, capital: None };
         assert!(c.deploy(req("machine M {}")).unwrap_err().contains("srvman"));
     }
 
     #[test]
     fn names_and_inline_cpp_are_checked_before_anything_is_sent() {
         let c = Cluster::new(Some("127.0.0.1:1".into()));
-        let req = |name: &str, source: &str| DeployRequest { user: 1, name: name.into(), source: source.into(), machine: "M".into(), params: Default::default(), bar_seconds: None, ai_stopped: false };
+        let req = |name: &str, source: &str| DeployRequest { user: 1, name: name.into(), source: source.into(), machine: "M".into(), params: Default::default(), bar_seconds: None, ai_stopped: false, capital: None };
         assert!(c.deploy(req("bad name!", "machine M {}")).unwrap_err().contains("letters, digits"));
         assert!(c.deploy(req("ok", "machine M { {% system(\"x\"); %} }")).unwrap_err().contains("inline C++"));
         assert!(c.deploy(req("ok", &"x".repeat(300_000))).unwrap_err().contains("too large"));

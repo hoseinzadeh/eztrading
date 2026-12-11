@@ -302,6 +302,7 @@ impl CommandInterface for SrvManCI {
                                     _ => None,
                                 },
                                 ai_stopped: args.get("--no-ai").is_some(),
+                                ..Default::default()
                             };
                             options.check().map_err(|e| failed!(e))?;
                             let req = if options == com::net::BotOptions::default() {

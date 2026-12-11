@@ -2,6 +2,7 @@ pub mod net;
 pub mod data;
 pub mod api;
 pub mod db;
+pub mod perf;
 pub mod ptr;
 pub mod status;
 

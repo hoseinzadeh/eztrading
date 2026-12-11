@@ -1650,7 +1650,7 @@ async function removeConnection(s, c) {
 }
 
 // ---- server cluster (srvman) ------------------------------------------------------------
-const cluster = { configured: false, data: null, timer: 0, task: null, logBot: null };
+const cluster = { configured: false, data: null, timer: 0, task: null, logBot: null, perf: [], perfOpen: null };
 
 function clusterLoop(immediate) {
   clearTimeout(cluster.timer);
@@ -1692,6 +1692,11 @@ async function refreshCluster() {
   const bots = document.querySelector('#cluster-bots tbody');
   bots.textContent = '';
   const users = new Map((d.users || []).map((u) => [u.id, `${u.name} ${u.lastname || ''}`.trim()]));
+  let runs = [];
+  try { runs = (await api('GET', '/api/cluster/performance')).runs || []; } catch (_) { /* the bots still show */ }
+  cluster.perf = runs;
+  const running = new Map(runs.filter((r) => r.ended == null).map((r) => [r.run, r]));
+  renderPerfHistory(runs, users, admin);
   for (const b of d.bots || []) {
     const tr = el('tr');
     const stop = el('button', { className: 'btn danger', textContent: 'Stop' });
@@ -1721,10 +1726,10 @@ async function refreshCluster() {
     // Only the admin can allow AI calls: they use the admin's AI account.
     ai.hidden = !admin && b.ai_stopped;
     const act = el('td'); act.append(log, ' ', ai, ' ', stop);
-    tr.append(el('td', { textContent: String(b.id) }), el('td', { textContent: b.plugin_name }), el('td', { textContent: b.machine.replace(/^.*::/, '') }), el('td', { textContent: users.get(b.user_id) || String(b.user_id) }), el('td', { textContent: b.server == null ? '–' : String(b.server) }), el('td', { textContent: barLabel(b.bar_seconds) }), el('td', { className: b.ai_stopped ? 'muted' : '', textContent: b.ai_stopped ? 'stopped' : 'on' }), act);
+    tr.append(el('td', { textContent: String(b.id) }), el('td', { textContent: b.plugin_name }), el('td', { textContent: b.machine.replace(/^.*::/, '') }), el('td', { textContent: users.get(b.user_id) || String(b.user_id) }), el('td', { textContent: b.server == null ? '–' : String(b.server) }), el('td', { textContent: barLabel(b.bar_seconds) }), el('td', { className: b.ai_stopped ? 'muted' : '', textContent: b.ai_stopped ? 'stopped' : 'on' }), ...perfCells(running.get(b.id)), act);
     bots.append(tr);
   }
-  if (!(d.bots || []).length) { const tr = el('tr'); tr.append(el('td', { colSpan: 8, className: 'muted', textContent: 'No bots are running.' })); bots.append(tr); }
+  if (!(d.bots || []).length) { const tr = el('tr'); tr.append(el('td', { colSpan: 10, className: 'muted', textContent: 'No bots are running.' })); bots.append(tr); }
   const plugins = document.querySelector('#cluster-plugins tbody');
   plugins.textContent = '';
   for (const p of d.plugins || []) {
@@ -1751,6 +1756,116 @@ async function refreshCluster() {
   $('cluster-pill').hidden = !n;
   $('cluster-pill').textContent = String(n);
   $('cluster-pill').className = 'pill run';
+}
+
+const money = (x) => (x == null || !isFinite(x) ? '–' : x.toLocaleString(undefined, { maximumFractionDigits: 2, minimumFractionDigits: 2 }));
+const pct = (x) => (x == null || !isFinite(x) ? '–' : `${x >= 0 ? '+' : ''}${x.toFixed(2)}%`);
+const when = (t) => (t ? new Date(t * 1000).toLocaleString() : '–');
+
+/** The "Value" and "Return" cells of a bot (what its account is worth now, and against its start). */
+function perfCells(r) {
+  if (!r) return [el('td', { className: 'muted', textContent: '–' }), el('td', { className: 'muted', textContent: '–' })];
+  const up = r.stats.return_pct >= 0;
+  return [el('td', { textContent: money(r.stats.equity) }), el('td', { className: up ? 'gain' : 'loss', textContent: pct(r.stats.return_pct) })];
+}
+
+/** Every recorded run, running or finished: the history that is kept. */
+function renderPerfHistory(runs, users, admin) {
+  $('perf-user-h').hidden = !admin;
+  const body = document.querySelector('#cluster-perf tbody');
+  body.textContent = '';
+  for (const r of runs) {
+    const tr = el('tr');
+    const up = r.stats.return_pct >= 0;
+    const open = el('button', { className: 'btn', textContent: 'Details' });
+    open.addEventListener('click', () => { cluster.perfOpen = { run: r.run, started: r.started }; refreshPerfDetail().catch((e) => say(e.message, 'err')); });
+    const user = el('td', { textContent: users.get(r.user_id) || String(r.user_id) });
+    user.hidden = !admin;
+    const spark = el('td'); spark.append(sparkline(r.spark, up));
+    const ended = r.ended ? `${when(r.ended)}${r.end_reason === 'restarted' ? ' (restart)' : ''}` : 'running';
+    const act = el('td'); act.append(open);
+    tr.append(el('td', { textContent: String(r.run) }), el('td', { textContent: `${r.plugin} / ${r.machine.replace(/^.*::/, '')}` }), user, el('td', { textContent: when(r.started) }), el('td', { className: r.ended ? '' : 'up', textContent: ended }), el('td', { textContent: money(r.stats.equity) }), el('td', { className: up ? 'gain' : 'loss', textContent: pct(r.stats.return_pct) }), el('td', { textContent: r.stats.max_drawdown_pct.toFixed(1) + '%' }), el('td', { textContent: String(r.stats.trades) }), el('td', { textContent: r.stats.win_rate == null ? '–' : r.stats.win_rate.toFixed(0) + '%' }), spark, act);
+    body.append(tr);
+  }
+  if (!runs.length) { const tr = el('tr'); tr.append(el('td', { colSpan: 12, className: 'muted', textContent: 'Nothing recorded yet. A bot is recorded from the moment it starts (a bot built before this needs to be deployed again).' })); body.append(tr); }
+  if (cluster.perfOpen) refreshPerfDetail().catch(() => {});
+}
+
+/** One run in full: the numbers, the account's value over time with the trades marked, holdings and trades. */
+async function refreshPerfDetail() {
+  const open = cluster.perfOpen;
+  $('cluster-perf-wrap').hidden = !open;
+  if (!open) return;
+  const { run: p, stats: s } = await api('GET', `/api/cluster/performance/${open.run}?started=${open.started}`);
+  if (!cluster.perfOpen || cluster.perfOpen.run !== open.run) return;
+  $('cluster-perf-title').textContent = `Bot ${p.run}: ${p.plugin} / ${p.machine.replace(/^.*::/, '')}, started ${when(p.started)}${p.ended ? `, ended ${when(p.ended)}` : ', running'}`;
+  const stats = $('cluster-perf-stats');
+  stats.textContent = '';
+  const days = s.seconds / 86400;
+  const dur = days >= 1 ? `${days.toFixed(1)} days` : s.seconds >= 3600 ? `${(s.seconds / 3600).toFixed(1)} hours` : `${Math.round(s.seconds / 60)} min`;
+  for (const [k, v, cls] of [['Started with', money(p.capital)], ['Worth now', money(s.equity)], ['Profit / loss', money(s.pnl), s.pnl >= 0 ? 'gain' : 'loss'], ['Return', pct(s.return_pct), s.return_pct >= 0 ? 'gain' : 'loss'], ['Largest drop', s.max_drawdown_pct.toFixed(2) + '%'], ['Trades', String(s.trades)], ['Closed in profit', s.win_rate == null ? '–' : s.win_rate.toFixed(0) + '%'], ['Realized profit', money(s.realized), s.realized >= 0 ? 'gain' : 'loss'], ['Cash', money(p.cash)], ['Running for', dur]]) {
+    const d = el('div', { className: 'stat' });
+    d.append(el('div', { className: 'muted', textContent: k }), el('div', { className: 'v ' + (cls || ''), textContent: v }));
+    stats.append(d);
+  }
+  drawEquity($('cluster-perf-chart'), p);
+  const hb = document.querySelector('#cluster-perf-holdings tbody');
+  hb.textContent = '';
+  for (const h of p.holdings) {
+    const tr = el('tr');
+    tr.append(el('td', { textContent: h.symbol }), el('td', { textContent: String(h.shares) }), el('td', { textContent: money(h.price) }), el('td', { textContent: money(h.price == null ? null : h.price * h.shares) }));
+    hb.append(tr);
+  }
+  if (!p.holdings.length) { const tr = el('tr'); tr.append(el('td', { colSpan: 4, className: 'muted', textContent: p.ended ? 'Nothing held when it ended.' : 'Nothing held.' })); hb.append(tr); }
+  const tb = document.querySelector('#cluster-perf-trades tbody');
+  tb.textContent = '';
+  for (const t of [...p.trades].reverse()) {
+    const tr = el('tr');
+    tr.append(el('td', { textContent: when(t.t) }), el('td', { className: t.shares > 0 ? 'gain' : 'loss', textContent: t.shares > 0 ? 'buy' : 'sell' }), el('td', { textContent: t.symbol }), el('td', { textContent: String(Math.abs(t.shares)) }), el('td', { textContent: money(t.price) }));
+    tb.append(tr);
+  }
+  if (!p.trades.length) { const tr = el('tr'); tr.append(el('td', { colSpan: 5, className: 'muted', textContent: 'No trades yet.' })); tb.append(tr); }
+  cluster.perfCsv = p;
+}
+
+/** The account's value as a line, the starting capital dashed, buys and sells as triangles. */
+function drawEquity(svg, p) {
+  const ns = 'http://www.w3.org/2000/svg';
+  svg.textContent = '';
+  const pts = p.equity;
+  const W = 720, H = 240, L = 64, R = 12, T = 12, B = 26;
+  const add = (tag, attrs, text) => { const n = document.createElementNS(ns, tag); for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v); if (text != null) n.textContent = text; svg.append(n); return n; };
+  if (pts.length < 2) { add('text', { x: W / 2, y: H / 2, 'text-anchor': 'middle', fill: '#888' }, 'Waiting for the first values…'); return; }
+  const t0 = pts[0].t, t1 = pts[pts.length - 1].t || t0 + 1;
+  const vals = pts.map((x) => x.equity).concat([p.capital]);
+  let lo = Math.min(...vals), hi = Math.max(...vals);
+  const pad = (hi - lo || Math.abs(hi) * 0.01 || 1) * 0.08;
+  lo -= pad; hi += pad;
+  const X = (t) => L + ((t - t0) / (t1 - t0 || 1)) * (W - L - R);
+  const Y = (v) => T + (1 - (v - lo) / (hi - lo)) * (H - T - B);
+  for (let i = 0; i <= 4; i++) {
+    const v = lo + ((hi - lo) * i) / 4;
+    add('line', { x1: L, x2: W - R, y1: Y(v), y2: Y(v), stroke: '#8884', 'stroke-width': 1 });
+    add('text', { x: L - 6, y: Y(v) + 4, 'text-anchor': 'end', 'font-size': 11, fill: '#999' }, Math.abs(v) >= 1000 ? Math.round(v).toLocaleString() : v.toFixed(2));
+  }
+  add('line', { x1: L, x2: W - R, y1: Y(p.capital), y2: Y(p.capital), stroke: '#ccc', 'stroke-dasharray': '5 4', 'stroke-width': 1 });
+  const up = pts[pts.length - 1].equity >= p.capital;
+  add('polyline', { points: pts.map((x) => `${X(x.t).toFixed(1)},${Y(x.equity).toFixed(1)}`).join(' '), fill: 'none', stroke: up ? '#2fcf7a' : '#ff5c5c', 'stroke-width': 2 });
+  const at = (t) => { let best = pts[0]; for (const x of pts) if (Math.abs(x.t - t) < Math.abs(best.t - t)) best = x; return best; };
+  for (const tr of p.trades) {
+    if (tr.t < t0 || tr.t > t1) continue;
+    const x = X(tr.t), y = Y(at(tr.t).equity), buy = tr.shares > 0;
+    add('polygon', { points: buy ? `${x - 5},${y + 9} ${x + 5},${y + 9} ${x},${y - 1}` : `${x - 5},${y - 9} ${x + 5},${y - 9} ${x},${y + 1}`, fill: buy ? '#1fb866' : '#ff4d4d' });
+  }
+  const fmt = (t) => new Date(t * 1000).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  add('text', { x: L, y: H - 8, 'font-size': 11, fill: '#999' }, fmt(t0));
+  add('text', { x: W - R, y: H - 8, 'font-size': 11, fill: '#999', 'text-anchor': 'end' }, fmt(t1));
+}
+
+function perfCsv(p) {
+  const rows = [['time', 'side', 'symbol', 'shares', 'price']];
+  for (const t of p.trades) rows.push([new Date(t.t * 1000).toISOString(), t.shares > 0 ? 'buy' : 'sell', t.symbol, Math.abs(t.shares), t.price]);
+  return rows.map((r) => r.join(',')).join('\n') + '\n';
 }
 
 function clusterDown(d) {
@@ -1805,6 +1920,7 @@ async function openClusterDeploy() {
   for (const u of d.users || []) us.append(el('option', { value: u.id, textContent: `${u.name} ${u.lastname || ''} (#${u.id})` }));
   renderParams(a.params || [], 'cl-params');
   $('cl-barsecs').value = '';
+  $('cl-capital').value = '';
   const admin = d.admin !== false;
   us.closest('label').hidden = !admin;
   $('cl-ai-stopped').checked = !admin;
@@ -1826,7 +1942,7 @@ async function submitClusterDeploy(ev) {
   steps.textContent = '';
   try {
     const barSecs = $('cl-barsecs').value;
-    const { task } = await api('POST', '/api/cluster/deploy', { user: Number($('cl-user').value), name: $('cl-name').value.trim(), source: editor.getValue(), machine: $('cl-machine').value, params, bar_seconds: barSecs ? Number(barSecs) : null, ai_stopped: $('cl-ai-stopped').checked });
+    const { task } = await api('POST', '/api/cluster/deploy', { user: Number($('cl-user').value), name: $('cl-name').value.trim(), source: editor.getValue(), machine: $('cl-machine').value, params, bar_seconds: barSecs ? Number(barSecs) : null, capital: $('cl-capital').value ? Number($('cl-capital').value) : null, ai_stopped: $('cl-ai-stopped').checked });
     for (;;) {
       const t = await api('GET', `/api/cluster/tasks/${task}`);
       steps.textContent = '';
@@ -2765,6 +2881,14 @@ function wire() {
   $('cn-test').addEventListener('click', testConnection);
   $('cn-cancel').addEventListener('click', () => { $('conn-modal').hidden = true; });
   $('cluster-form').addEventListener('submit', submitClusterDeploy);
+  $('cluster-perf-close').addEventListener('click', () => { cluster.perfOpen = null; $('cluster-perf-wrap').hidden = true; });
+  $('cluster-perf-csv').addEventListener('click', () => {
+    const p = cluster.perfCsv;
+    if (!p) return;
+    const a = el('a', { href: URL.createObjectURL(new Blob([perfCsv(p)], { type: 'text/csv' })), download: `bot-${p.run}-trades.csv` });
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  });
   $('cluster-log-close').addEventListener('click', () => { cluster.logBot = null; refreshBotLog().catch(() => {}); });
   $('cl-cancel').addEventListener('click', () => { $('cluster-modal').hidden = true; if (live.view === 'cluster') refreshCluster().catch(() => {}); });
   $('live-new').addEventListener('click', () => { setView('editor'); openDeploy(); });

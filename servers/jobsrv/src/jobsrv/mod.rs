@@ -16,6 +16,7 @@ use std::{collections::{HashMap, HashSet}, fs::OpenOptions, io::Write, net::Sock
 
 pub mod ai;
 mod logs;
+mod perf;
 pub mod sch;
 
 pub struct Plugin {
@@ -51,6 +52,8 @@ pub struct JobSrv {
     server_id: Option<usize>,
     /// The AI connections bots use, from the database.
     ai: AiHost,
+    /// Where bot performance records are kept.
+    db_config: DbConfig,
 }
 
 unsafe impl Send for JobSrv {}
@@ -78,6 +81,7 @@ impl JobSrv {
         }
         scheduler_lib_path += "\0";
         let db = db::open(&db_config)?;
+        let perf_db = db_config.clone();
         let ai = AiHost::open(Path::new(&workspace), &db_config).map_err(|e| failed!(e, ErrorCode::Database))?;
         println!("{}", ai.describe());
         Ok(Self {
@@ -96,6 +100,7 @@ impl JobSrv {
             db,
             server_id,
             ai,
+            db_config: perf_db,
         })
     }
 
@@ -164,6 +169,11 @@ impl JobSrv {
             println!(">> loading plugin ...");
             let hdl = libc::dlopen(lib_path.as_bytes().as_ptr() as *mut i8, libc::RTLD_LAZY);
             hooks = EngineHooks::load(hdl);
+            if !hooks.tracks_accounts() {
+                eprintln!(
+                    "Plugin {plugin_id} was built before bots had their own account: rebuild it to record how its bots perform."
+                );
+            }
             if !hooks.available() {
                 eprintln!(
                     "Plugin {plugin_id} was built before bots had their own AI connection, kill switch and bar size: \
@@ -330,6 +340,7 @@ impl JobSrv {
                     let ai = self.ai.for_run(run_id, options);
                     plugin.hooks.prepare(&ai, options);
                     plugin.hooks.number(run_id);
+                    plugin.hooks.capital(options.capital());
                     let handle = unsafe {
                         self.api.launch_machine(
                             plugin.api.handle,
@@ -342,6 +353,9 @@ impl JobSrv {
                     if let Err(e) = sch.add_machine(handle) {
                         self.ai.retire(ai);
                         return Err(e);
+                    }
+                    if let Some(book) = plugin.hooks.book().filter(|_| plugin.hooks.tracks_accounts()) {
+                        perf::start(&self.db_config, run_id, user_id, &plugin.name, machine.name.as_str(), options.capital(), handle, book);
                     }
                     self.runs.insert(
                         run_id,
@@ -441,6 +455,7 @@ impl JobSrv {
         let Some(run) = self.runs.remove(&run_id) else {
             return Err(failed!(format!("No bot {run_id} is running on this server")));
         };
+        perf::finish(&self.db_config, run_id);
         println!("Stopping bot {run_id} for user {} (machine {} from plugin {})", run.user_id, run.machine_name.trim_end_matches('\0'), run.plugin_id);
         unsafe { self.api.stop_machine(run.handle) };
         if let Some(sch) = self.schedulers.get_mut(run.sch_idx) {

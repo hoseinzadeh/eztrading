@@ -95,6 +95,9 @@ type SetStoppedFn = unsafe extern "C" fn(machine: *mut c_void, stopped: c_int);
 type RunIdFn = unsafe extern "C" fn(id: u32);
 type LogFn = unsafe extern "C" fn(ctx: *mut c_void, level: c_int, line: *const std::ffi::c_char);
 type SetLogFn = unsafe extern "C" fn(f: Option<LogFn>, ctx: *mut c_void);
+type CapitalFn = unsafe extern "C" fn(capital: f64);
+type FillFn = unsafe extern "C" fn(ctx: *mut c_void, run: u32, sym: *const std::ffi::c_char, shares: f64, price: f64, ts: i64);
+type SetFillFn = unsafe extern "C" fn(f: Option<FillFn>, ctx: *mut c_void);
 
 /// The per-run hooks of one loaded plugin's runtime.
 #[derive(Clone, Copy, Default)]
@@ -102,6 +105,8 @@ pub struct EngineHooks {
     next: Option<NextFn>,
     set_stopped: Option<SetStoppedFn>,
     run_id: Option<RunIdFn>,
+    capital: Option<CapitalFn>,
+    book: Option<super::perf::BookFn>,
 }
 
 impl EngineHooks {
@@ -121,7 +126,13 @@ impl EngineHooks {
         if let Some(p) = sym(b"ezt_set_log\0") {
             std::mem::transmute::<*mut c_void, SetLogFn>(p)(Some(super::logs::collect), std::ptr::null_mut());
         }
+        // Collect the bots' fills, so their performance can be recorded.
+        if let Some(p) = sym(b"ezt_set_fill_hook\0") {
+            std::mem::transmute::<*mut c_void, SetFillFn>(p)(Some(super::perf::collect_fill), std::ptr::null_mut());
+        }
         EngineHooks {
+            capital: sym(b"ezt_next_capital\0").map(|p| std::mem::transmute::<*mut c_void, CapitalFn>(p)),
+            book: sym(b"ezt_machine_book\0").map(|p| std::mem::transmute::<*mut c_void, super::perf::BookFn>(p)),
             run_id: sym(b"ezt_next_run_id\0").map(|p| std::mem::transmute::<*mut c_void, RunIdFn>(p)),
             next: sym(b"ezt_next_machine\0").map(|p| std::mem::transmute::<*mut c_void, NextFn>(p)),
             set_stopped: sym(b"ezt_machine_ai_set_stopped\0").map(|p| std::mem::transmute::<*mut c_void, SetStoppedFn>(p)),
@@ -147,6 +158,23 @@ impl EngineHooks {
     pub fn number(&self, run_id: RunId) {
         if let Some(f) = self.run_id {
             unsafe { f(run_id) };
+        }
+    }
+
+    /// The plugin's runtime keeps each bot's account (capital, cash, holdings, fills).
+    pub fn tracks_accounts(&self) -> bool {
+        self.capital.is_some() && self.book.is_some()
+    }
+
+    /// The runtime's reader of a bot's account.
+    pub fn book(&self) -> Option<super::perf::BookFn> {
+        self.book
+    }
+
+    /// Gives the next machine built on this thread its starting capital.
+    pub fn capital(&self, capital: f64) {
+        if let Some(f) = self.capital {
+            unsafe { f(capital) };
         }
     }
 

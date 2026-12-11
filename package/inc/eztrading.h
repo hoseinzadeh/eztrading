@@ -33,6 +33,7 @@ namespace sml {
         std::atomic_bool ai_stopped_{false};
         std::atomic<double> bar_secs_{0.0};
         std::atomic<unsigned> run_id_{0};
+        Book book_;
     public:
         /// Takes the settings the host prepared for the next run on this thread (`ezt_next_machine`).
         machine();
@@ -74,6 +75,8 @@ namespace sml {
         double bar_seconds() const { return bar_secs_.load(); }
         /// The host's number for this run (0: none); its log lines start with `[bot N] `.
         unsigned run_id() const { return run_id_.load(); }
+        /// This run's holdings and cash (what `account.buy`/`sell` change).
+        Book &book() { return book_; }
 
         /// The run whose process is running on this thread (null outside a process).
         static machine *current();
@@ -92,4 +95,12 @@ extern "C" {
 void ezt_machine_ai_set_stopped(sml::machine *m, int stopped);
 /// A running bot's bar size in seconds (0: read it from the prices).
 void ezt_machine_set_bar_seconds(sml::machine *m, double seconds);
+/// What a bot holds right now: calls `held(ctx, symbol, shares, latest price)` for every open
+/// position (the price is NaN before the first bar) and returns the cash. -1 if the bot has no
+/// tracked account.
+double ezt_machine_book(sml::machine *m, void (*held)(void *ctx, const char *sym, double shares, double price), void *ctx);
+/// The starting capital of the next machine built on this thread (see `ezt_next_run_id`).
+void ezt_next_capital(double capital);
+/// Called for every fill of a tracked bot: (ctx, bot number, symbol, shares (negative: sold), price, bar time).
+void ezt_set_fill_hook(void (*fn)(void *ctx, unsigned run, const char *sym, double shares, double price, long long ts), void *ctx);
 }
