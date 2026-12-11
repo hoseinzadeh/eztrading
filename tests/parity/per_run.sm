@@ -1,0 +1,17 @@
+// Parity example: two runs of one plugin, each with its own AI answers, kill switch and bar size
+// (the job server sets them per bot). Engine only.
+use std::*;
+
+machine PerRun {
+    param sym: Symbol = "TEST" as "Symbol";
+    param brain: AI = "" as "AI connection";
+
+    init { launch (p, A); }
+
+    process p {
+        state A: goto A {
+            let d = brain.ask("Mood for " + sym + "?", "none");
+            printf("%s %.2f", d, Tickers[sym].sma(1)[-1 days]);
+        }
+    }
+}

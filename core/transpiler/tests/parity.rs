@@ -36,7 +36,7 @@ fn cxx() -> String {
 }
 
 /// The strategies in tests/parity. They are all built together, before the first test runs.
-const STRATEGIES: [&str; 5] = ["language", "indicators", "ai", "errors", "trend_rider"];
+const STRATEGIES: [&str; 6] = ["language", "indicators", "ai", "errors", "trend_rider", "per_run"];
 
 /// Where a strategy's source lives: tests/parity, or examples/ for a shipped example.
 fn source(name: &str) -> PathBuf {
@@ -502,3 +502,129 @@ fn trend_rider_trades_the_same() {
     assert!(studio.logs.iter().any(|l| l.contains(" buy ")) && studio.logs.iter().any(|l| l.contains(" sell ")), "no round trip: {:?}", studio.logs);
     assert_same("trend rider", &studio.logs, &engine.logs);
 }
+
+/// One bot's settings, as the job server gives them before launching it.
+struct RunSetup {
+    ai: Option<Box<dyn Inference>>,
+    ai_stopped: bool,
+    bar_secs: f64,
+}
+
+/// Two runs of one plugin in the same library, stepped together, each launched with its own
+/// settings (`ezt_next_machine`) and no library-wide AI hook or bar size. Lines are printed in
+/// launch order on every bar. `stop_second_at` turns the second run's AI off from that bar on
+/// (`ezt_machine_ai_set_stopped`).
+fn run_two(so: &Path, machine: &str, closes: &[f64], runs: [RunSetup; 2], stop_second_at: Option<usize>) -> Engine {
+    static RUN: AtomicU64 = AtomicU64::new(1);
+    let run = RUN.fetch_add(1, Ordering::SeqCst);
+    let copies = std::env::temp_dir().join(format!("ezt-parity-two-{}", std::process::id()));
+    std::fs::create_dir_all(&copies).unwrap();
+    let copy = copies.join(format!("run{run}.so"));
+    std::fs::copy(so, &copy).unwrap();
+    let lib = Box::leak(Box::new(dlopen::raw::Library::open(&copy).expect("the plugin loads")));
+    let out: &'static Output = Box::leak(Box::default());
+    unsafe {
+        let set_log: unsafe extern "C" fn(unsafe extern "C" fn(*mut c_void, c_int, *const c_char), *mut c_void) = lib.symbol("ezt_set_log").unwrap();
+        set_log(on_log, out as *const Output as *mut c_void);
+        let next: unsafe extern "C" fn(Option<AskFn>, *mut c_void, c_int, f64) = lib.symbol("ezt_next_machine").unwrap();
+        let set_stopped: unsafe extern "C" fn(*mut c_void, c_int) = lib.symbol("ezt_machine_ai_set_stopped").unwrap();
+        let set_ticker: unsafe extern "C" fn(*const c_char, i64, f32, f32, f32, f32, c_int) = lib.symbol("ezt_set_ticker").unwrap();
+        let step_new: unsafe extern "C" fn() -> *mut c_void = lib.symbol("ezt_step_new").unwrap();
+        let step_bar: unsafe extern "C" fn(*mut c_void) = lib.symbol("ezt_step_bar").unwrap();
+        let launch: unsafe extern "C" fn(u32, *mut c_void, *const c_char, *mut c_char) -> *mut c_void = lib.symbol("launch").unwrap();
+        let sym = CString::new("TEST").unwrap();
+        let bars = studio::market::bars_from_closes(closes, BAR_SECS);
+        let sch = step_new();
+        let mut machines = vec![];
+        let mut setups: Vec<RunSetup> = runs.into_iter().collect();
+        for (i, b) in bars.iter().enumerate() {
+            out.bar.store(i, Ordering::SeqCst);
+            let ts = (i as f64 * BAR_SECS) as i64;
+            set_ticker(sym.as_ptr(), ts, b.open as f32, b.high as f32, b.low as f32, b.close as f32, b.volume as c_int);
+            if i == 0 {
+                for (k, setup) in setups.iter_mut().enumerate() {
+                    let (ask, ctx) = match setup.ai.take() {
+                        Some(inner) => {
+                            let bridge: &'static EngineBridge = Box::leak(EngineBridge::new(inner));
+                            (Some(EngineBridge::ask as AskFn), bridge.ctx())
+                        }
+                        None => (None, std::ptr::null_mut()),
+                    };
+                    next(ask, ctx, setup.ai_stopped as c_int, setup.bar_secs);
+                    let name = CString::new(machine).unwrap();
+                    let m = launch(run as u32 * 10 + k as u32, sch, name.as_ptr(), std::ptr::null_mut());
+                    assert!(!m.is_null(), "the plugin has no machine {machine}");
+                    machines.push(m);
+                }
+            }
+            if stop_second_at == Some(i) {
+                set_stopped(machines[1], 1);
+            }
+            step_bar(sch);
+        }
+        let take = |m: &Mutex<Vec<String>>| std::mem::take(&mut *m.lock().unwrap());
+        Engine { logs: take(&out.logs), warnings: take(&out.warnings), errors: take(&out.errors), failure: None }
+    }
+}
+
+/// Answers every question with a fixed word and counts the calls.
+struct Word(&'static str, Arc<AtomicUsize>);
+impl Inference for Word {
+    fn ask(&mut self, _: &str, _: &Prompt) -> Result<String, AiError> {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        Ok(self.0.into())
+    }
+}
+
+#[test]
+fn each_run_has_its_own_ai_kill_switch_and_bar_size() {
+    let Some(so) = plugin("per_run") else { return };
+    let closes = [100.0, 101.0, 102.0, 103.0, 104.0];
+    let (a, b) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let engine = run_two(
+        &so,
+        "per_run::PerRun",
+        &closes,
+        [
+            RunSetup { ai: Some(Box::new(Word("buy", a.clone()))), ai_stopped: false, bar_secs: BAR_SECS },
+            // half-day bars: one day back is two bars back
+            RunSetup { ai: Some(Box::new(Word("sell", b.clone()))), ai_stopped: false, bar_secs: BAR_SECS / 2.0 },
+        ],
+        Some(3),
+    );
+    assert!(engine.errors.is_empty(), "{:?}", engine.errors);
+    // bar 0 has no history for either run; bar 1 only for the first (one bar back)
+    let expected: Vec<String> = [
+        "bar 1: buy 100.00",
+        "bar 2: buy 101.00",
+        "bar 2: sell 100.00",
+        "bar 3: buy 102.00",
+        "bar 3: none 101.00",
+        "bar 4: buy 103.00",
+        "bar 4: none 102.00",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    assert_eq!(engine.logs, expected);
+    // each run asked its own hook; the second stopped asking once its kill switch went on
+    assert_eq!(a.load(Ordering::SeqCst), 5);
+    assert_eq!(b.load(Ordering::SeqCst), 3);
+    assert!(engine.warnings.iter().any(|w| w.contains("the kill switch is on")), "{:?}", engine.warnings);
+
+    // A run launched with its kill switch on never reaches its hook.
+    let c = Arc::new(AtomicUsize::new(0));
+    let engine = run_two(
+        &so,
+        "per_run::PerRun",
+        &closes,
+        [
+            RunSetup { ai: Some(Box::new(Word("buy", c.clone()))), ai_stopped: true, bar_secs: BAR_SECS },
+            RunSetup { ai: None, ai_stopped: false, bar_secs: 0.0 },
+        ],
+        None,
+    );
+    assert_eq!(c.load(Ordering::SeqCst), 0);
+    assert!(engine.logs.iter().all(|l| l.contains("none")), "{:?}", engine.logs);
+}
+

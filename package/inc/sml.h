@@ -527,4 +527,10 @@ void ezt_set_inference(int (*ask)(void *ctx, const char *conn, const char *syste
 void ezt_ai_set_stopped(int stopped);
 /// The bar size in seconds, when the host knows it (otherwise it is read from the timestamps).
 void ezt_set_bar_seconds(double seconds);
+/// Settings for the next run that `launch` starts on this thread, so each bot has its own: how
+/// its AI calls are answered (`ask` null: the library-wide hook), its AI kill switch, and its bar
+/// size in seconds (0: the library-wide one). Taken before any of its processes starts.
+void ezt_next_machine(int (*ask)(void *ctx, const char *conn, const char *system, const char *prompt, void *sink,
+                                 void (*write)(void *sink, const char *s, size_t n)),
+                      void *ctx, int ai_stopped, double bar_seconds);
 }
