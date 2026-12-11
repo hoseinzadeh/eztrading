@@ -462,7 +462,7 @@ impl Source {
             token.src.col = col;
             Error {
                 token,
-                what: format!("syntax error: {}", e.variant.message()),
+                what: format!("syntax error: {}", syntax_hint(&e, &file, row, col)),
             }
         })?;
         let mut ast = AST {
@@ -503,5 +503,67 @@ impl Source {
         std::fs::write(hdr_file, source.header(&top_ns, lib_interface)).expect("unable to write .h");
         std::fs::write(src_file, source.source(&top_ns, lib_interface)).expect("unable to write .cpp");
         Ok(source)
+    }
+}
+
+/// The words the language reserves: they cannot be names of variables, parameters, states or
+/// functions (see `keywords` in the grammar).
+const RESERVED: &[&str] = &[
+    "if", "else", "for", "in", "machine", "static", "process", "param", "init", "signal", "let", "state", "goto", "on",
+    "event", "return", "ref", "top", "fn", "const", "launch", "emit", "attach", "listen", "every", "class", "pub",
+    "use", "mut", "break", "continue", "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "int",
+    "float", "bool",
+];
+
+/// What the parser says, made useful: the parser only knows it wanted "char" (the first letter
+/// of a name); say that a name was expected and, when the text there is a reserved word, which.
+fn syntax_hint(e: &pest::error::Error<Rule>, source: &str, row: usize, col: usize) -> String {
+    let plain = e.variant.message().to_string();
+    let wants_name = matches!(&e.variant, pest::error::ErrorVariant::ParsingError { positives, .. }
+        if positives.iter().any(|r| matches!(r, Rule::char | Rule::ident | Rule::ident_atom)));
+    if !wants_name {
+        return plain;
+    }
+    let line: Vec<char> = source.lines().nth(row.saturating_sub(1)).unwrap_or("").chars().collect();
+    let word = |c: &char| c.is_alphanumeric() || *c == '_';
+    let at = col.saturating_sub(1).min(line.len());
+    let mut found: String = line[at..].iter().take_while(|c| word(c)).collect();
+    if found.is_empty() {
+        // The parser stops after a reserved word it refused as a name: the word is just before.
+        let start = line[..at].iter().rposition(|c| !word(c)).map_or(0, |i| i + 1);
+        found = line[start..at].iter().collect();
+    }
+    if RESERVED.contains(&found.as_str()) {
+        format!(
+            "`{found}` is a reserved word of SML and cannot be used as a name here; pick another name (for example `{found}_value`). Reserved words: {}",
+            RESERVED.join(", ")
+        )
+    } else if found.is_empty() {
+        "expected a name (a letter or `_`, then letters, digits or `_`) at this position".to_owned()
+    } else {
+        format!("expected a name (a letter or `_`, then letters, digits or `_`), found `{found}`")
+    }
+}
+
+#[cfg(test)]
+mod syntax_hint_tests {
+    use super::*;
+
+    fn hint(src: &str) -> String {
+        let e = EZTParser::parse(Rule::code, src).unwrap_err();
+        let (row, col) = match e.line_col {
+            pest::error::LineColLocation::Pos(p) | pest::error::LineColLocation::Span(p, _) => p,
+        };
+        syntax_hint(&e, src, row, col)
+    }
+
+    #[test]
+    fn a_reserved_word_used_as_a_name_is_named() {
+        let m = |name: &str| format!("machine M {{ init {{ launch (p(), A); }} process p() {{ state A: goto A {{ let {name} = 1.0; }} }} }}");
+        for w in ["top", "ref", "event", "on", "float"] {
+            let h = hint(&m(w));
+            assert!(h.starts_with(&format!("`{w}` is a reserved word")), "{h}");
+        }
+        assert!(hint(&m("3x")).contains("expected a name"), "{}", hint(&m("3x")));
     }
 }
