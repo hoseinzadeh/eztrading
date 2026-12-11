@@ -187,6 +187,10 @@ Index an indicator for its earlier values: `Tickers[sym].sma(20)[-1]` is
 yesterday's average. Until there is enough history the value is not a number,
 and a guard that reads it is simply false.
 
+**Earlier bars:** `Tickers[sym][-3].close` is the close three bars back
+(`[0]` is the current bar). In the compiled engine on the cluster every price
+update is a new bar.
+
 **Signals:** `crosses_above(a, b)` and `crosses_below(a, b)` are true on the
 bar where `a` moves above (below) `b`, for example two averages.
 `bar_index()` is the number of the current bar, from 0.

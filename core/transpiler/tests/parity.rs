@@ -36,7 +36,7 @@ fn cxx() -> String {
 }
 
 /// The strategies in tests/parity. They are all built together, before the first test runs.
-const STRATEGIES: [&str; 6] = ["language", "indicators", "ai", "errors", "trend_rider", "per_run"];
+const STRATEGIES: [&str; 7] = ["bars_back", "language", "indicators", "ai", "errors", "trend_rider", "per_run"];
 
 /// Where a strategy's source lives: tests/parity, or examples/ for a shipped example.
 fn source(name: &str) -> PathBuf {
@@ -352,6 +352,17 @@ fn language_matches() {
     assert!(engine.errors.is_empty(), "{:?}", engine.errors);
     assert!(!studio.logs.is_empty());
     assert_same("language.sm", &studio.logs, &engine.logs);
+}
+
+#[test]
+fn earlier_bars_match() {
+    let Some(so) = plugin("bars_back") else { return };
+    let closes = wave();
+    let studio = studio_run("bars_back", &closes, None).unwrap();
+    let engine = run_engine(&so, "bars_back::BarsBack", &closes, Ai::None, false);
+    assert!(engine.errors.is_empty(), "{:?}", engine.errors);
+    assert!(studio.logs.len() > 10);
+    assert_same("bars_back.sm", &studio.logs, &engine.logs);
 }
 
 #[test]

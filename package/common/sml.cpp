@@ -651,6 +651,27 @@ const std::string &symbol_of(const Signal<Ticker> &sig) {
     fail("this value is not a ticker from `Tickers`");
 }
 
+TickerAt bar_at(const std::string &sym, long long off) {
+    auto &mk = market();
+    std::shared_lock lock(mk.m);
+    auto it = mk.series.find(sym);
+    if (it == mk.series.end()) fail("no price data for symbol `" + sym + "`");
+    auto &bars = it->second.bars;
+    long long last = (long long)bars.size() - 1;
+    long long idx = last + off;
+    if (idx < 0) throw NoHistory{};
+    if (idx > last) fail("a strategy cannot look into the future");
+    const Bar &b = bars[(size_t)idx];
+    TickerAt at{};
+    at.bar.timestamp = b.ts;
+    at.bar.open = (float)b.open;
+    at.bar.high = (float)b.high;
+    at.bar.low = (float)b.low;
+    at.bar.close = (float)b.close;
+    at.bar.volume = (int)b.volume;
+    return at;
+}
+
 Ind indicator(const std::string &sym, const char *method, const List &args) {
     int kind = -1;
     for (int i = 0; i < 9; i++)
@@ -1112,4 +1133,8 @@ extern "C" void ezt_machine_ai_set_stopped(sml::machine *m, int stopped) {
 
 extern "C" void ezt_machine_set_bar_seconds(sml::machine *m, double seconds) {
     if (m) m->set_bar_seconds(seconds);
+}
+
+TickerAt bars_ago(const Signal<Ticker> &ticker, long long offset) {
+    return sml::bar_at(sml::symbol_of(ticker), offset);
 }

@@ -1,0 +1,27 @@
+// Parity example: reading earlier bars by number, `Tickers[sym][-i]`.
+// Studio and the compiled engine must print the same lines.
+use std::*;
+
+// Average log return over the last `n` bars.
+fn drift(sym: Symbol, n: int) -> float {
+    let total = 0.0;
+    for i in 0..n {
+        total = total + ln(Tickers[sym][-i].close / Tickers[sym][-(i + 1)].close);
+    }
+    return total / n;
+}
+
+machine BarsBack {
+    param sym: Symbol = "TEST" as "Symbol";
+
+    init { launch (p, A); }
+
+    process p {
+        state A: goto A {
+            if bar_index() >= 6 {
+                printf("%.2f %.2f %.2f", Tickers[sym][0].close, Tickers[sym][-1].close, Tickers[sym][-5].close);
+                printf("%.4f", drift(sym, 5));
+            }
+        }
+    }
+}

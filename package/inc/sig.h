@@ -14,6 +14,8 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <fstream>
+#include <cmath>
+#include <type_traits>
 #include <vec.h>
 
 #define MAX_HISTORY_SIZE (16 << 10)
@@ -197,6 +199,13 @@ public:
 
     const T* operator[](system_clock::duration delta) const {
         return &history(delta);
+    }
+
+    /// `Tickers[sym][-3]`: the bar three back (0 is the current one). Only tickers
+    /// have it; `bars_ago` is declared with `Ticker`.
+    template <class N, std::enable_if_t<std::is_arithmetic_v<N>, int> = 0>
+    auto operator[](N offset) const {
+        return bars_ago(*this, std::llround((double)offset));
     }
 
     const T& history(system_clock::duration delta) const {
