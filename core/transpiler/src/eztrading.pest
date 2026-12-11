@@ -77,7 +77,7 @@ infix = _{ assign | math8 | math9 | math1 | math2 |
     prefix = { not | ref_ | neg }
 
     not = { "!" }
-    ref_ = { "ref" }
+    ref_ = @{ "ref" ~ !char }
     neg = { "-" }
 
     postfix = _{ indx | pack | temp }
@@ -203,9 +203,9 @@ range_inclusive = { "..=" }
 
 // Function arguments
 arg = { constant? ~ (signal_ref | refr)? ~ ident ~ ":" ~ typ }
-signal_ref = { "signal" }
-refr = { "ref" }
-constant = { "const" }
+signal_ref = @{ "signal" ~ !char }
+refr = @{ "ref" ~ !char }
+constant = @{ "const" ~ !char }
 args = { "(" ~ (arg ~ ",")* ~ arg? ~ ")" }
 
 // Function declarations

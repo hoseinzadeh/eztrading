@@ -369,6 +369,15 @@ mod tests {
     }
 
     #[test]
+    fn names_that_start_with_a_keyword_are_plain_names() {
+        let m = messages(
+            "machine M { param reference_mode: text = \"a\"; param signal_x: float = 1.0; init { launch (p(), A); }
+             process p() { let ref_price = 0.0; state A: goto A { if reference_mode == \"a\" { ref_price = Tickers[\"X\"].close * signal_x; } if ref_price > 1.0 { ref_price = 0.0; } } } }",
+        );
+        assert!(!m.iter().any(|d| d.contains("not simulated") || d.contains("never used")), "{m:?}");
+    }
+
+    #[test]
     fn simulation_blockers_name_unsupported_constructs() {
         let s = parse("machine M { init { launch (p, A); } process p { state A: goto A { if true {% x(); %} } } }");
         // Inline C++ is a parse-level construct; either it parses (and is flagged) or is a syntax issue.
