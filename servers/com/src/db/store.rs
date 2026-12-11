@@ -51,6 +51,26 @@ pub struct StoredBot {
     pub server_id: Option<i64>,
 }
 
+/// One AI call a strategy made, as saved for replay: the answer (or why the call failed) to one
+/// question for one connection. `source` says who asked (`bot 12`, `backtest`, ...); a replay looks
+/// answers up by connection and question, whoever asked first.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StoredAnswer {
+    /// Filled in by the store.
+    #[serde(default)]
+    pub id: i64,
+    pub source: String,
+    /// The connection asked (`""`: the default one).
+    pub conn: String,
+    /// A stable hash of the question (the inference crate's `question_key`).
+    pub question_key: String,
+    pub answer: Option<String>,
+    pub error: Option<String>,
+    /// Filled in by the store.
+    #[serde(default)]
+    pub created_at: Option<NaiveDateTime>,
+}
+
 /// A stored configuration record: one data provider, brokerage account, AI provider, server and
 /// so on. `kind` says what it configures (`data_provider`, `broker`, ...), `name` tells records of
 /// a kind apart, and `body` is the configuration itself as JSON. `version` starts at 1 and goes up
@@ -169,6 +189,14 @@ pub trait Store: Send {
     fn secret_get(&mut self, name: &str) -> DbResult<Option<SealedSecret>>;
     fn secret_list(&mut self) -> DbResult<Vec<SecretInfo>>;
     fn secret_delete(&mut self, name: &str) -> DbResult<bool>;
+
+    // AI answers saved for replay.
+    /// Save one answer (or failure) and return its id.
+    fn ai_answer_add(&mut self, a: &StoredAnswer) -> DbResult<i64>;
+    /// The latest saved answer to this question for this connection, if any call got one.
+    fn ai_answer_find(&mut self, conn: &str, question_key: &str) -> DbResult<Option<String>>;
+    /// Every call one source saved, oldest first.
+    fn ai_answers_for(&mut self, source: &str) -> DbResult<Vec<StoredAnswer>>;
 }
 
 impl std::fmt::Debug for dyn Store {

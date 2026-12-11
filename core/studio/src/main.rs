@@ -190,7 +190,8 @@ async fn main() -> std::io::Result<()> {
     // Restoring may talk to a brokerage (blocking HTTP), so it must not run on the async worker.
     // The limits are set before anything is restored so that the saved ones apply from the start.
     let dir = args.dir.clone();
-    let inference = Arc::new(studio::inference_db::registry(&args.dir, db_cfg.as_ref(), env.clone()).map_err(other)?);
+    let (inference, ai_db) = studio::inference_db::open_registry(&args.dir, db_cfg.as_ref(), env.clone()).map_err(other)?;
+    let inference = Arc::new(inference);
     println!("AI connections are kept in {}", inference.storage());
     let ai_connections = inference.connections();
     if !ai_connections.is_empty() {
@@ -225,6 +226,7 @@ async fn main() -> std::io::Result<()> {
         live: live_manager.clone(),
         cluster,
         settings: settings.clone(),
+        ai_db,
     });
 
     let url = format!("http://{}:{}/", if host == "0.0.0.0" { "localhost" } else { &host }, port);

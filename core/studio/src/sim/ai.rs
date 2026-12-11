@@ -26,22 +26,28 @@ pub enum AiMode {
 }
 
 /// What answers a backtest's AI calls. `Off` gives `None` (every call uses its
-/// fallback). `Cache` answers from `<workspace>/.inference/cache.jsonl` first and
-/// asks for real (within `max_calls`) only what it has not seen; with
-/// `max_calls` 0 it only replays. `Live` asks for real every time, within
+/// fallback). `Cache` answers from saved answers first and asks for real (within
+/// `max_calls`) only what it has not seen; with `max_calls` 0 it only replays.
+/// Saved answers are in the database when `db` is given (the answers live bots got
+/// too, so a backtest can replay them), otherwise in
+/// `<workspace>/.inference/cache.jsonl`. `Live` asks for real every time, within
 /// `max_calls`. The kill switch stops real calls in every mode.
 pub fn for_backtest(
     mode: AiMode,
     max_calls: usize,
     registry: &std::sync::Arc<ezt_inference::Registry>,
     workspace: &std::path::Path,
+    db: Option<&ezt_inference::db::DbInference>,
     stopped: ezt_inference::runtime::StopFn,
 ) -> Option<Box<dyn ezt_inference::Inference>> {
     use ezt_inference::runtime::{Budget, Cache, Live};
     let live = Budget { inner: Live { registry: registry.clone(), stopped }, left: max_calls, used: 0 };
     match mode {
         AiMode::Off => None,
-        AiMode::Cache => Some(Box::new(Cache::open(workspace.join(".inference").join("cache.jsonl"), live))),
+        AiMode::Cache => Some(match db {
+            Some(db) => Box::new(Cache::new(Box::new(db.answers("backtest")), live)),
+            None => Box::new(Cache::open(workspace.join(".inference").join("cache.jsonl"), live)),
+        }),
         AiMode::Live => Some(Box::new(live)),
     }
 }

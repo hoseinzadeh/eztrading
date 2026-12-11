@@ -164,7 +164,7 @@ A backtest request takes `"ai": {"mode": ..., "max_calls": 200}`:
 | Mode | What AI calls get |
 | --- | --- |
 | `off` (default) | Their fallbacks. Repeatable, free, and free of look-ahead. |
-| `cache` | Answers kept in `<workspace>/.inference/cache.jsonl` from earlier runs; a question not seen before is asked for real, within `max_calls`. With `max_calls: 0` it only replays. |
+| `cache` | Saved answers first: with a database (`--db-url`), the `ai_answers` table, which also holds every answer the cluster's bots got; otherwise `<workspace>/.inference/cache.jsonl` from earlier runs. A question not seen before is asked for real, within `max_calls`, and saved. With `max_calls: 0` it only replays. |
 | `live` | Real answers every time, within `max_calls`. |
 
 `max_calls` is at most 10,000. The result reports `ai_calls` and
@@ -206,6 +206,39 @@ replay, cache, scripted) into that hook, so the engine gets the same
 connections, limits, recorded answers and kill switch as Studio. With no hook
 installed (a backtest) every call gets its fallback. The connections themselves
 come from the configuration store, never from the engine.
+
+Those two calls are for the whole plugin library, so every bot of a plugin would
+share them. A job server gives each bot its own instead: right before it
+launches a machine it calls
+
+```c
+void ezt_next_machine(ask, ctx, int ai_stopped, double bar_seconds); // for the next machine built on this thread
+void ezt_machine_ai_set_stopped(sml::machine *m, int stopped);       // one running bot's kill switch
+```
+
+and the machine keeps that hook, kill switch and bar size (0: the default) for
+its whole life. A machine with no hook of its own uses the library's.
+
+## Bots on the cluster
+
+A job server uses the AI connections and keys in the platform database (the
+same records Studio's Settings and `ezt-db import` write; keys need the master
+key). Each bot gets its own chain: real calls within the connection's limits,
+unless the bot's AI kill switch is on. Every answer or failure is saved in the
+`ai_answers` table under `bot <id>`, so a backtest in `cache` mode (or a rerun)
+replays it instead of asking again.
+
+A job server does not replay a bot's answers after a restart: it doesn't replay
+the bot's past bars either, so the bot carries on from the current price and asks
+again when it needs to.
+
+Each bot's AI can be stopped and allowed again while it runs, and it stays that
+way after a restart: `ai-stop <bot>` and `ai-start <bot>` in the CLI, the **Stop
+AI** button in Studio's Cluster tab, or `POST /api/cluster/bots/{id}/ai` with
+`{"stopped": true}`. The bot keeps running; its AI calls use their fallbacks.
+Plugins built before this existed have no `ezt_next_machine`: the job server
+says so when it loads one, and that plugin's bots get their fallbacks until it is
+rebuilt.
 
 ## Tests
 

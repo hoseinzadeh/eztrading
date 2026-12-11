@@ -281,6 +281,7 @@ impl Compile for ProcFn {
             .map(|(name, ty)| ty.header() << " " << name)
             .collect::<Lines>().join(", ") << ") {" << NewLine
             << "auto *__current_process__ = __" << &self.func.ident << "_process;" << NewLine
+            << "sml::bind_machine(this);" << NewLine
             << "try {" << NewLine
             << self.func.block.source(ns) << NewLine;
         if let Some(int) = &self.func.interval {

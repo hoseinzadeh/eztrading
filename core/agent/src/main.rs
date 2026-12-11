@@ -33,6 +33,13 @@ struct ModelOpts {
     #[arg(long, env = "EZT_WORKSPACE", default_value = "strategies")]
     workspace: PathBuf,
 
+    /// Use the AI connections and keys in the platform database (the ones Studio's Settings and
+    /// the job server use) instead of the workspace's files: a URL without the password, e.g.
+    /// mysql://ez@127.0.0.1:3306/eztrading. The password comes from EZTRADING_DB_PASSWORD; keys
+    /// need EZTRADING_MASTER_KEY. See docs/database.md.
+    #[arg(long, env = "EZTRADING_DB_URL")]
+    db_url: Option<String>,
+
     /// The AI connection to use (as set up in Studio). Default: the
     /// default connection.
     #[arg(long, env = "EZT_AGENT_CONNECTION", conflicts_with = "provider")]
@@ -120,8 +127,17 @@ impl ModelOpts {
         Settings::default().with(&serde_json::Value::Object(o))
     }
 
+    /// The AI connections: in the database with --db-url, otherwise the workspace's files.
+    fn registry(&self) -> Result<Registry, String> {
+        let db = match &self.db_url {
+            Some(url) => Some(com::db::DbConfig::from_url(url).and_then(|c| c.normalized()).map_err(|e| e.to_string())?),
+            None => None,
+        };
+        ezt_inference::db::registry(&self.workspace, db.as_ref(), Arc::new(|n: &str| std::env::var(n).ok()))
+    }
+
     fn model(&self, s: &Settings) -> Result<Arc<dyn ChatModel>, String> {
-        let reg = Registry::from_process_env(&self.workspace);
+        let reg = self.registry()?;
         let Some(provider) = &self.provider else {
             return settings::model(&reg, s);
         };

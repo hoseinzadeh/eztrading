@@ -216,6 +216,36 @@ pub fn configs_conformance(db: &mut dyn Store, tag: &str) -> Result<(), Status> 
     }
     cfgs.delete_secret(&tok)?;
     check(cfgs.delete_secret(&secret)? && !cfgs.delete_secret(&secret)?, "delete a secret")?;
+    answers_conformance(db, tag)
+}
+
+/// AI answers saved for replay.
+pub fn answers_conformance(db: &mut dyn Store, tag: &str) -> Result<(), Status> {
+    use super::StoredAnswer;
+    let source = format!("bot {tag}");
+    let conn = format!("brain-{tag}");
+    let call = |q: &str, answer: Option<&str>, error: Option<&str>| StoredAnswer {
+        id: 0,
+        source: source.clone(),
+        conn: conn.clone(),
+        question_key: q.to_owned(),
+        answer: answer.map(str::to_owned),
+        error: error.map(str::to_owned),
+        created_at: None,
+    };
+    check(db.ai_answer_find(&conn, "q1")?.is_none(), "no answer before one is saved")?;
+    let a = db.ai_answer_add(&call("q1", Some("buy"), None))?;
+    let b = db.ai_answer_add(&call("q2", None, Some("timed out")))?;
+    let c = db.ai_answer_add(&call("q1", Some("sell ünïcode"), None))?;
+    check(a > 0 && b > a && c > b, "answers get increasing ids")?;
+    check(db.ai_answer_find(&conn, "q1")?.as_deref() == Some("sell ünïcode"), "the newest answer wins")?;
+    check(db.ai_answer_find(&conn, "q2")?.is_none(), "a failed call is no answer")?;
+    check(db.ai_answer_find("other", "q1")?.is_none(), "answers belong to their connection")?;
+    let all = db.ai_answers_for(&source)?;
+    check(all.len() == 3 && all.iter().map(|x| x.id).collect::<Vec<_>>() == vec![a, b, c], "a source's calls, oldest first")?;
+    check(all[1].error.as_deref() == Some("timed out") && all[1].answer.is_none(), "a failure keeps its reason")?;
+    check(all[0].created_at.is_some(), "an answer has a time")?;
+    check(db.ai_answers_for(&format!("none {tag}"))?.is_empty(), "another source has none")?;
     Ok(())
 }
 

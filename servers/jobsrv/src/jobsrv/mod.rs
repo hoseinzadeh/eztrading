@@ -8,17 +8,21 @@ use com::{
     net::{man::HeartBeat, *},
     status::{ErrorCode, Status},
 };
+use ai::{AiHost, EngineHooks, RunAi};
 use crossbeam_channel::*;
 use dlopen::wrapper::Container;
 use sch::Scheduler;
 use std::{collections::{HashMap, HashSet}, fs::OpenOptions, io::Write, net::SocketAddr, path::Path};
 
+pub mod ai;
 pub mod sch;
 
 pub struct Plugin {
     api: PluginAPI,
     name: String,
     active_users: HashSet<UserId>,
+    /// The runtime's per-run hooks (AI chain, kill switch, bar size).
+    hooks: EngineHooks,
 }
 
 pub struct Run {
@@ -28,12 +32,8 @@ pub struct Run {
     machine_json: String,
     sch_idx: usize,
     handle: *mut std::ffi::c_void,
-}
-
-impl Run {
-    fn new(user_id: u32, plugin_id: u32, machine_name: String, machine_json: String, sch_idx: usize, handle: *mut std::ffi::c_void) -> Run {
-        Self { user_id, plugin_id, machine_name, machine_json, sch_idx, handle }
-    }
+    options: BotOptions,
+    ai: RunAi,
 }
 
 pub struct JobSrv {
@@ -48,6 +48,8 @@ pub struct JobSrv {
     db: Box<dyn Store>,
     /// The id srvman gave this server (bots are stored with it so each server restores only its own)
     server_id: Option<usize>,
+    /// The AI connections bots use, from the database.
+    ai: AiHost,
 }
 
 unsafe impl Send for JobSrv {}
@@ -75,6 +77,8 @@ impl JobSrv {
         }
         scheduler_lib_path += "\0";
         let db = db::open(&db_config)?;
+        let ai = AiHost::open(Path::new(&workspace), &db_config).map_err(|e| failed!(e, ErrorCode::Database))?;
+        println!("{}", ai.describe());
         Ok(Self {
             api: SchApi::new(scheduler_lib_path)?,
             schedulers: vec![],
@@ -90,6 +94,7 @@ impl JobSrv {
             datasrv_conn,
             db,
             server_id,
+            ai,
         })
     }
 
@@ -152,10 +157,18 @@ impl JobSrv {
         let previous = self.plugins.remove(&plugin_id);
         lib_path += "\0";
         let mut api = PluginAPI::new();
+        let hooks;
         unsafe {
             use com::libc;
             println!(">> loading plugin ...");
             let hdl = libc::dlopen(lib_path.as_bytes().as_ptr() as *mut i8, libc::RTLD_LAZY);
+            hooks = EngineHooks::load(hdl);
+            if !hooks.available() {
+                eprintln!(
+                    "Plugin {plugin_id} was built before bots had their own AI connection, kill switch and bar size: \
+                     rebuild it; until then its AI calls use their fallbacks and its bars use the default size."
+                );
+            }
             if self.api.load(hdl, &mut api.handle) {
                 api.cnt = self.api.get_contents(&api);
             } else {
@@ -176,7 +189,7 @@ impl JobSrv {
                 }
             }
         }
-        self.plugins.insert(plugin_id, Plugin { api, name, active_users: HashSet::new() });
+        self.plugins.insert(plugin_id, Plugin { api, name, active_users: HashSet::new(), hooks });
         self.restore_bots(plugin_id);
         Ok(self.plugins.get_mut(&plugin_id).unwrap())
     }
@@ -215,8 +228,12 @@ impl JobSrv {
             if self.runs.contains_key(&run_id) {
                 continue;
             }
+            let options = BotOptions::load(self.db.as_mut(), run_id).unwrap_or_else(|e| {
+                eprintln!("Could not read the settings of bot {run_id} (using the defaults): {e}");
+                BotOptions::default()
+            });
             match serde_json::from_str::<Machine>(&json) {
-                Ok(machine) => match self.relaunch(&machine, user_id, run_id) {
+                Ok(machine) => match self.relaunch(&machine, user_id, run_id, &options) {
                     Ok(_) => {
                         println!("Restored bot {run_id} ({}) for user {user_id}", machine.name);
                         self.listen_to(&machine);
@@ -292,7 +309,7 @@ impl JobSrv {
     }
 
     /// Launch a machine without saving it to the database (loading) and return the scheduler index
-    pub fn relaunch(&mut self, machine: &Machine, user_id: u32, run_id: u32) -> Result<usize, Status> {
+    pub fn relaunch(&mut self, machine: &Machine, user_id: u32, run_id: u32, options: &BotOptions) -> Result<usize, Status> {
         if self.schedulers.is_empty() {
             Err(failed!("No scheduler is running"))
         } else if let Some((_, plugin_id)) = self.machines().get(&machine.name) {
@@ -307,6 +324,10 @@ impl JobSrv {
                     let machine_name = format!("{}\0", machine.name);
                     let machine_json = format!("{}\0", serde_json::to_string(&machine).unwrap());
                     plugin.active_users.insert(user_id);
+                    // The bot's own AI chain, kill switch and bar size go to the machine the
+                    // plugin builds next on this thread.
+                    let ai = self.ai.for_run(run_id, options);
+                    plugin.hooks.prepare(&ai, options);
                     let handle = unsafe {
                         self.api.launch_machine(
                             plugin.api.handle,
@@ -316,8 +337,23 @@ impl JobSrv {
                             machine_json.as_ptr() as *mut i8,
                         )
                     };
-                    sch.add_machine(handle)?;
-                    self.runs.insert(run_id, Run::new(user_id, *plugin_id, machine_name, machine_json, self.sch_idx, handle));
+                    if let Err(e) = sch.add_machine(handle) {
+                        self.ai.retire(ai);
+                        return Err(e);
+                    }
+                    self.runs.insert(
+                        run_id,
+                        Run {
+                            user_id,
+                            plugin_id: *plugin_id,
+                            machine_name,
+                            machine_json,
+                            sch_idx: self.sch_idx,
+                            handle,
+                            options: options.clone(),
+                            ai,
+                        },
+                    );
                     Ok(self.sch_idx)
                 } else {
                     Err(failed!(format!("User {user_id}'s subscription to plugin {plugin_id} has been expired")))
@@ -334,7 +370,8 @@ impl JobSrv {
     }
 
     /// Launch a machine and save it to the database (the bot is only kept if it starts)
-    pub fn launch(&mut self, machine: &Machine, user_id: u32) -> Result<usize, Status> {
+    pub fn launch(&mut self, machine: &Machine, user_id: u32, options: &BotOptions) -> Result<usize, Status> {
+        options.check().map_err(|e| failed!(e))?;
         let plugin_id = self.get_plugin_id(&machine.name)?;
         let bot = StoredBot {
             id: 0,
@@ -352,7 +389,11 @@ impl JobSrv {
                 return Err(e);
             }
         };
-        match self.relaunch(machine, user_id, run_id) {
+        if let Err(e) = options.save(self.db.as_mut(), run_id) {
+            let _ = self.db.rollback();
+            return Err(e);
+        }
+        match self.relaunch(machine, user_id, run_id, options) {
             Ok(idx) => {
                 if let Err(e) = self.db.commit() {
                     // The bot runs but isn't stored: stop it rather than lose it at the next restart.
@@ -371,7 +412,26 @@ impl JobSrv {
 
     pub fn stop(&mut self, run_id: u32) -> Result<(), Status> {
         self.stop_running(run_id)?;
-        self.db.remove_bot(run_id)
+        self.db.remove_bot(run_id)?;
+        BotOptions::remove(self.db.as_mut(), run_id)
+    }
+
+    /// Turn a running bot's AI kill switch on or off, and keep it with the bot.
+    pub fn set_ai_stopped(&mut self, run_id: u32, stopped: bool) -> Result<(), Status> {
+        let Some(run) = self.runs.get_mut(&run_id) else {
+            return Err(failed!(format!("No bot {run_id} is running on this server")));
+        };
+        let mut options = run.options.clone();
+        options.ai_stopped = stopped;
+        options.save(self.db.as_mut(), run_id)?;
+        run.options = options;
+        run.ai.set_stopped(stopped);
+        if let Some(p) = self.plugins.get(&run.plugin_id) {
+            // The runtime's own switch: a stopped bot's calls don't even reach this server.
+            unsafe { p.hooks.set_stopped(run.handle, stopped) };
+        }
+        println!("Bot {run_id}: AI calls {}", if stopped { "stopped" } else { "allowed again" });
+        Ok(())
     }
 
     /// Stop a bot without touching the database.
@@ -389,6 +449,7 @@ impl JobSrv {
                 p.active_users.remove(&run.user_id);
             }
         }
+        self.ai.retire(run.ai);
         Ok(())
     }
 
@@ -519,7 +580,15 @@ impl Server for JobSrv {
                 Ok(p) => Ok(JobSrvRep::Plugin(p.name.clone(), p.api.machines().clone())),
                 Err(e) => Err(JobSrvError::Err(e)),
             },
-            JobSrvReq::Launch(uid, sm) => match self.launch(sm, *uid) {
+            JobSrvReq::Launch(uid, sm) => match self.launch(sm, *uid, &BotOptions::default()) {
+                Ok(_) => Ok(JobSrvRep::Successful),
+                Err(e) => Err(JobSrvError::Err(e)),
+            },
+            JobSrvReq::LaunchWith(uid, sm, options) => match self.launch(sm, *uid, options) {
+                Ok(_) => Ok(JobSrvRep::Successful),
+                Err(e) => Err(JobSrvError::Err(e)),
+            },
+            JobSrvReq::SetAiStopped(run_id, stopped) => match self.set_ai_stopped(*run_id, *stopped) {
                 Ok(_) => Ok(JobSrvRep::Successful),
                 Err(e) => Err(JobSrvError::Err(e)),
             },

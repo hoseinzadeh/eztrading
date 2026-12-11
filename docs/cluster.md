@@ -121,8 +121,15 @@ build 1                                   # compiles it on a code server (a minu
 subscribe --user 1 --plugin 1 --expire 365
 load 1                                    # loads the plugin on every job server
 launch plugin_1::PriceLog --user 1 --set "equities=AAPL,BTC/USD"
+launch plugin_1::PriceLog --user 1 --bar 300 --no-ai   # 5-minute bars, AI calls stopped
+ai-stop 3                                 # stop bot 3's AI calls (it keeps running)
+ai-start 3                                # allow them again
 stop 3                                    # a bot id from `list bots`
 ```
+
+`--bar` sets the bot's bar size in seconds (its indicators and `[-1 days]`-style history use it;
+default: the engine's). A bot's bar size and AI switch are kept with it (configuration records of kind
+`bot_options`, named by the bot id) and apply again after a restart. See [AI connections](inference.md#bots-on-the-cluster).
 
 `--set "name=value ..."` sets parameters of type `float`, `double`, `int`, `bool` and `Vec<Symbol>`
 (comma-separated). Others keep their defaults.
@@ -137,12 +144,14 @@ cargo run -p studio -- --srvman 127.0.0.1:2022      # or EZT_SRVMAN=..., or Sett
 
 ![The Cluster tab](img/studio-cluster.png)
 
-A **Cluster** tab shows the servers, the running bots (with a Stop button) and the plugins, and the editor
-gets a **⬆ Cluster** button. It asks for a plugin name, the machine, the user and the parameters, then
+A **Cluster** tab shows the servers, the running bots (with their bar size, a Stop AI / Allow AI button and
+a Stop button) and the plugins, and the editor gets a **⬆ Cluster** button. It asks for a plugin name, the
+machine, the user, the parameters, the bar size and whether to start with AI calls stopped, then
 runs the same steps as above and shows each one: upload, compile, subscribe, load, launch. Deploying a
 strategy again under the same name stops the old bot, rebuilds and starts a new one. Strategies with
 inline C++ are refused. Studio endpoints: `GET /api/cluster`, `POST /api/cluster/deploy`,
-`GET /api/cluster/tasks[/{id}]`, `POST /api/cluster/bots/{id}/stop`.
+`GET /api/cluster/tasks[/{id}]`, `POST /api/cluster/bots/{id}/stop`, `POST /api/cluster/bots/{id}/ai`
+(`{"stopped": true|false}`).
 
 `tools/cluster_e2e.py` runs the whole path against a running cluster and Studio (deploy, wait for a real
 price in the job server's log, redeploy, stop).

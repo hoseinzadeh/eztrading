@@ -1694,11 +1694,26 @@ async function refreshCluster() {
       try { await api('POST', `/api/cluster/bots/${b.id}/stop`, {}); say(`Stopped bot ${b.id}`, 'ok'); } catch (e) { say(e.message, 'err'); }
       refreshCluster().catch(() => {});
     });
-    const act = el('td'); act.append(stop);
-    tr.append(el('td', { textContent: String(b.id) }), el('td', { textContent: b.plugin_name }), el('td', { textContent: b.machine.replace(/^.*::/, '') }), el('td', { textContent: users.get(b.user_id) || String(b.user_id) }), el('td', { textContent: b.server == null ? '–' : String(b.server) }), act);
+    // The bot's AI kill switch: stopped AI calls use their fallbacks; the bot keeps trading.
+    const ai = el('button', { className: b.ai_stopped ? 'btn' : 'btn danger', textContent: b.ai_stopped ? 'Allow AI' : 'Stop AI' });
+    ai.title = b.ai_stopped ? "Let this bot's AI calls through again" : "Stop this bot's AI calls: every call uses its fallback, and the bot keeps running";
+    ai.addEventListener('click', async () => {
+      const stopped = !b.ai_stopped;
+      if (stopped) {
+        const ok = await choose({ title: `Stop AI calls for bot ${b.id}?`, text: 'The bot keeps running, and every AI call it makes uses its fallback until you allow AI again. This holds after a restart.', options: [{ id: 'yes', label: 'Stop AI', cls: 'danger' }] });
+        if (!ok) return;
+      }
+      try {
+        await api('POST', `/api/cluster/bots/${b.id}/ai`, { stopped });
+        say(stopped ? `Stopped AI calls for bot ${b.id}` : `AI calls are allowed again for bot ${b.id}`, 'ok');
+      } catch (e) { say(e.message, 'err'); }
+      refreshCluster().catch(() => {});
+    });
+    const act = el('td'); act.append(ai, ' ', stop);
+    tr.append(el('td', { textContent: String(b.id) }), el('td', { textContent: b.plugin_name }), el('td', { textContent: b.machine.replace(/^.*::/, '') }), el('td', { textContent: users.get(b.user_id) || String(b.user_id) }), el('td', { textContent: b.server == null ? '–' : String(b.server) }), el('td', { textContent: barLabel(b.bar_seconds) }), el('td', { className: b.ai_stopped ? 'muted' : '', textContent: b.ai_stopped ? 'stopped' : 'on' }), act);
     bots.append(tr);
   }
-  if (!(d.bots || []).length) { const tr = el('tr'); tr.append(el('td', { colSpan: 6, className: 'muted', textContent: 'No bots are running.' })); bots.append(tr); }
+  if (!(d.bots || []).length) { const tr = el('tr'); tr.append(el('td', { colSpan: 8, className: 'muted', textContent: 'No bots are running.' })); bots.append(tr); }
   const plugins = document.querySelector('#cluster-plugins tbody');
   plugins.textContent = '';
   for (const p of d.plugins || []) {
@@ -1723,6 +1738,14 @@ async function refreshCluster() {
   $('cluster-pill').className = 'pill run';
 }
 
+/** A bar size in seconds, in words (`null`: the engine's default). */
+function barLabel(secs) {
+  if (secs == null) return 'default';
+  const units = [[604800, 'week'], [86400, 'day'], [3600, 'hour'], [60, 'minute'], [1, 'second']];
+  for (const [n, name] of units) if (secs >= n && secs % n === 0) { const k = secs / n; return `${k} ${name}${k === 1 ? '' : 's'}`; }
+  return `${secs} s`;
+}
+
 async function openClusterDeploy() {
   if (!editor) return;
   const a = state.analysis;
@@ -1744,6 +1767,8 @@ async function openClusterDeploy() {
   us.textContent = '';
   for (const u of d.users || []) us.append(el('option', { value: u.id, textContent: `${u.name} ${u.lastname || ''} (#${u.id})` }));
   renderParams(a.params || [], 'cl-params');
+  $('cl-barsecs').value = '';
+  $('cl-ai-stopped').checked = false;
   $('cl-steps').textContent = '';
   $('cl-error').hidden = true;
   $('cl-submit').disabled = false;
@@ -1760,7 +1785,8 @@ async function submitClusterDeploy(ev) {
   const steps = $('cl-steps');
   steps.textContent = '';
   try {
-    const { task } = await api('POST', '/api/cluster/deploy', { user: Number($('cl-user').value), name: $('cl-name').value.trim(), source: editor.getValue(), machine: $('cl-machine').value, params });
+    const barSecs = $('cl-barsecs').value;
+    const { task } = await api('POST', '/api/cluster/deploy', { user: Number($('cl-user').value), name: $('cl-name').value.trim(), source: editor.getValue(), machine: $('cl-machine').value, params, bar_seconds: barSecs ? Number(barSecs) : null, ai_stopped: $('cl-ai-stopped').checked });
     for (;;) {
       const t = await api('GET', `/api/cluster/tasks/${task}`);
       steps.textContent = '';

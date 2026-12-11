@@ -90,6 +90,12 @@ pub struct DeployRequest {
     /// Parameter id -> text value
     #[serde(default)]
     pub params: BTreeMap<String, String>,
+    /// The bot's bar size in seconds (none: the engine's default)
+    #[serde(default)]
+    pub bar_seconds: Option<f64>,
+    /// Start the bot with its AI calls stopped (every call uses its fallback)
+    #[serde(default)]
+    pub ai_stopped: bool,
 }
 
 impl Cluster {
@@ -160,8 +166,8 @@ impl Cluster {
             SrvManReq::List(SrvManListReq::Users) => |r| matches!(r, SrvManRep::Users(_)),
             SrvManReq::List(SrvManListReq::Bots) => |r| matches!(r, SrvManRep::Bots(_)),
             SrvManReq::List(SrvManListReq::Plugins) => |r| matches!(r, SrvManRep::JobSrv(_, JobSrvRep::AllPlugins(_))),
-            SrvManReq::Upload(_) | SrvManReq::Build(..) | SrvManReq::LoadPlugin(..) | SrvManReq::Launch(..) => |r| matches!(r, SrvManRep::Submitted(_)),
-            SrvManReq::Stop(_) => |r| matches!(r, SrvManRep::JobSrv(..)),
+            SrvManReq::Upload(_) | SrvManReq::Build(..) | SrvManReq::LoadPlugin(..) | SrvManReq::Launch(..) | SrvManReq::LaunchWith(..) => |r| matches!(r, SrvManRep::Submitted(_)),
+            SrvManReq::Stop(_) | SrvManReq::SetAiStopped(..) => |r| matches!(r, SrvManRep::JobSrv(..)),
             SrvManReq::Subscribe(..) | SrvManReq::Unsubscribe(..) => |r| matches!(r, SrvManRep::Successful),
             _ => |_| true,
         };
@@ -278,6 +284,15 @@ impl Cluster {
         json!({ "configured": true, "connected": true, "addr": self.addr(), "servers": servers, "users": users, "plugins": plugins, "bots": bots, "problems": problems })
     }
 
+    /// Turns a running bot's AI kill switch on (`true`: every AI call uses its fallback) or off.
+    pub fn set_bot_ai(&self, id: u32, stopped: bool) -> Result<(), String> {
+        match self.request(SrvManReq::SetAiStopped(id, stopped))? {
+            SrvManRep::JobSrv(_, JobSrvRep::Successful) => Ok(()),
+            SrvManRep::JobSrv(_, JobSrvRep::Error(e)) => Err(e.to_string()),
+            other => Err(format!("unexpected answer from srvman: {other:?}")),
+        }
+    }
+
     pub fn stop_bot(&self, id: u32) -> Result<(), String> {
         match self.request(SrvManReq::Stop(id))? {
             SrvManRep::JobSrv(_, JobSrvRep::Successful) => Ok(()),
@@ -312,6 +327,7 @@ impl Cluster {
         if req.source.contains("{%") {
             return Err("strategies with inline C++ ({% ... %}) are not accepted from Studio: they would run as native code on the cluster. Upload them with the CLI if you trust them".into());
         }
+        com::net::BotOptions { bar_seconds: req.bar_seconds, ai_stopped: req.ai_stopped }.check()?;
         let id = self.next_task.fetch_add(1, Ordering::SeqCst);
         let task = Arc::new(Mutex::new(Task { id, name: name.clone(), steps: vec![], done: false, error: None, bot: None }));
         {
@@ -424,7 +440,12 @@ impl Cluster {
         ok(format!("loaded on {loaded} server(s)"));
 
         step("Starting the bot");
-        let ids = self.submit(SrvManReq::Launch(req.user, machine))?;
+        let options = com::net::BotOptions { bar_seconds: req.bar_seconds, ai_stopped: req.ai_stopped };
+        let ids = self.submit(if options == com::net::BotOptions::default() {
+            SrvManReq::Launch(req.user, machine)
+        } else {
+            SrvManReq::LaunchWith(req.user, machine, options)
+        })?;
         match self.wait_job(ids[0], self.options().request_timeout)? {
             SrvManRep::JobSrv(_, JobSrvRep::Successful) => {}
             SrvManRep::JobSrv(_, JobSrvRep::Error(e)) => return Err(e.to_string()),
@@ -476,17 +497,23 @@ mod tests {
         let c = Cluster::new(None);
         assert!(!c.configured());
         assert_eq!(c.status()["configured"], false);
-        let req = |source: &str| DeployRequest { user: 1, name: "x".into(), source: source.into(), machine: "M".into(), params: Default::default() };
+        let req = |source: &str| DeployRequest { user: 1, name: "x".into(), source: source.into(), machine: "M".into(), params: Default::default(), bar_seconds: None, ai_stopped: false };
         assert!(c.deploy(req("machine M {}")).unwrap_err().contains("srvman"));
     }
 
     #[test]
     fn names_and_inline_cpp_are_checked_before_anything_is_sent() {
         let c = Cluster::new(Some("127.0.0.1:1".into()));
-        let req = |name: &str, source: &str| DeployRequest { user: 1, name: name.into(), source: source.into(), machine: "M".into(), params: Default::default() };
+        let req = |name: &str, source: &str| DeployRequest { user: 1, name: name.into(), source: source.into(), machine: "M".into(), params: Default::default(), bar_seconds: None, ai_stopped: false };
         assert!(c.deploy(req("bad name!", "machine M {}")).unwrap_err().contains("letters, digits"));
         assert!(c.deploy(req("ok", "machine M { {% system(\"x\"); %} }")).unwrap_err().contains("inline C++"));
         assert!(c.deploy(req("ok", &"x".repeat(300_000))).unwrap_err().contains("too large"));
+        let bars = |s: f64| DeployRequest { bar_seconds: Some(s), ..req("ok", "machine M {}") };
+        assert!(c.deploy(bars(0.0)).unwrap_err().contains("bar size"));
+        assert!(c.deploy(bars(1e9)).unwrap_err().contains("bar size"));
+        // the AI switch of a bot goes to srvman, so it fails cleanly when srvman is not there
+        assert!(c.set_bot_ai(3, true).is_err());
+        assert!(Cluster::new(None).set_bot_ai(3, true).unwrap_err().contains("srvman"));
         // an unreachable srvman is reported by the task, not by a hang
         let id = c.deploy(req("ok", "machine M {}")).unwrap();
         for _ in 0..100 {

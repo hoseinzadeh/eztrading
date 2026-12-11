@@ -77,6 +77,12 @@ pub enum SrvManReq {
 
     /// Shutdown the server
     Shutdown,
+
+    /// Launch a plugin for a user in a JobSrv, with per-bot settings (bar size, AI kill switch)
+    LaunchWith(UserId, Machine, BotOptions),
+
+    /// Stop (`true`) or allow again (`false`) a running bot's AI calls (by the id `list bots` shows)
+    SetAiStopped(RunId, bool),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -169,4 +175,10 @@ pub struct BotInfo {
     pub machine: MachineName,
     /// The job server it runs on
     pub server: Option<u32>,
+    /// The bot's bar size in seconds (`None`: the engine's default)
+    #[serde(default)]
+    pub bar_seconds: Option<f64>,
+    /// The bot's AI kill switch is on
+    #[serde(default)]
+    pub ai_stopped: bool,
 }

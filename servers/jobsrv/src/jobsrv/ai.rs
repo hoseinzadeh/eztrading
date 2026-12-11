@@ -1,0 +1,217 @@
+//! AI for the bots a job server runs.
+//!
+//! The AI connections are the ones in the platform database (the same records and keys Studio's
+//! Settings, `ezt-db import` and `ezt-agent --db-url` use). Every bot gets its own answer chain:
+//! [`Live`] calls within the connection's limits unless the bot's kill switch is on, and every
+//! answer (or failure) is saved in the database's `ai_answers` table under `bot <id>`, so a
+//! backtest or a rerun can replay it.
+//!
+//! The chain reaches the bot's machine through the plugin's runtime: [`EngineHooks::prepare`]
+//! hands it over (with the bot's bar size and kill switch) right before the machine is built, on
+//! the same thread. Plugins built before per-run settings existed don't have the hook; their bots
+//! run with AI calls using their fallbacks and the engine's default bar size.
+
+use com::db::DbConfig;
+use com::libc;
+use com::net::{BotOptions, RunId};
+use ezt_inference::db::DbInference;
+use ezt_inference::engine::{AskFn, EngineBridge};
+use ezt_inference::runtime::{Inference, Live, Recording};
+use ezt_inference::Registry;
+use std::ffi::{c_int, c_void};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+/// The AI side of the job server.
+pub struct AiHost {
+    registry: Arc<Registry>,
+    db: Option<Arc<DbInference>>,
+    /// Chains of stopped bots: a machine that is being stopped may still be in a call, so its
+    /// chain is kept until the server exits.
+    retired: Vec<Box<EngineBridge>>,
+}
+
+/// One bot's chain and kill switch.
+pub struct RunAi {
+    stopped: Arc<AtomicBool>,
+    bridge: Box<EngineBridge>,
+}
+
+impl RunAi {
+    pub fn set_stopped(&self, stopped: bool) {
+        self.stopped.store(stopped, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    fn answer(&self, conn: &str, prompt: &str) -> (c_int, String) {
+        self.bridge.answer(conn, &ezt_inference::Prompt { system: String::new(), prompt: prompt.into() })
+    }
+}
+
+impl AiHost {
+    /// The connections in the database `db` (keys need its master key).
+    pub fn open(workspace: &Path, db: &DbConfig) -> Result<Self, String> {
+        let (registry, store) =
+            ezt_inference::db::open_registry(workspace, Some(db), Arc::new(|n: &str| std::env::var(n).ok()))?;
+        Ok(Self::new(Arc::new(registry), store))
+    }
+
+    pub fn new(registry: Arc<Registry>, db: Option<Arc<DbInference>>) -> Self {
+        AiHost { registry, db, retired: vec![] }
+    }
+
+    /// Where the connections are kept and which ones there are, for the log.
+    pub fn describe(&self) -> String {
+        let names: Vec<String> = self.registry.connections().into_iter().map(|c| c.name).collect();
+        if names.is_empty() {
+            format!("AI connections are kept in {} (none set up yet)", self.registry.storage())
+        } else {
+            format!("AI connections are kept in {}: {}", self.registry.storage(), names.join(", "))
+        }
+    }
+
+    /// A new chain for bot `run_id`.
+    pub fn for_run(&self, run_id: RunId, options: &BotOptions) -> RunAi {
+        let stopped = Arc::new(AtomicBool::new(options.ai_stopped));
+        let flag = stopped.clone();
+        let live = Live { registry: self.registry.clone(), stopped: Arc::new(move || flag.load(Ordering::SeqCst)) };
+        let chain: Box<dyn Inference> = match &self.db {
+            Some(db) => Box::new(Recording { inner: live, sink: db.answers(&format!("bot {run_id}")).sink() }),
+            None => Box::new(live),
+        };
+        RunAi { stopped, bridge: EngineBridge::new(chain) }
+    }
+
+    /// A bot was stopped: no more calls, but its chain stays valid.
+    pub fn retire(&mut self, run: RunAi) {
+        run.set_stopped(true);
+        self.retired.push(run.bridge);
+    }
+}
+
+type NextFn = unsafe extern "C" fn(ask: Option<AskFn>, ctx: *mut c_void, ai_stopped: c_int, bar_seconds: f64);
+type SetStoppedFn = unsafe extern "C" fn(machine: *mut c_void, stopped: c_int);
+
+/// The per-run hooks of one loaded plugin's runtime.
+#[derive(Clone, Copy, Default)]
+pub struct EngineHooks {
+    next: Option<NextFn>,
+    set_stopped: Option<SetStoppedFn>,
+}
+
+impl EngineHooks {
+    /// Looks the hooks up in a plugin library opened with `dlopen`.
+    ///
+    /// # Safety
+    /// `dl` must be a live handle from `dlopen` (or null).
+    pub unsafe fn load(dl: *mut c_void) -> Self {
+        if dl.is_null() {
+            return Self::default();
+        }
+        let sym = |name: &[u8]| {
+            let p = libc::dlsym(dl, name.as_ptr() as *const libc::c_char);
+            (!p.is_null()).then_some(p)
+        };
+        EngineHooks {
+            next: sym(b"ezt_next_machine\0").map(|p| std::mem::transmute::<*mut c_void, NextFn>(p)),
+            set_stopped: sym(b"ezt_machine_ai_set_stopped\0").map(|p| std::mem::transmute::<*mut c_void, SetStoppedFn>(p)),
+        }
+    }
+
+    /// The plugin's runtime takes per-run settings.
+    pub fn available(&self) -> bool {
+        self.next.is_some()
+    }
+
+    /// Hands the next machine built on this thread its AI chain, kill switch and bar size. Call it
+    /// right before launching the machine, on the same thread. `false` if the plugin can't take it.
+    pub fn prepare(&self, ai: &RunAi, options: &BotOptions) -> bool {
+        let Some(next) = self.next else { return false };
+        let ask: AskFn = EngineBridge::ask;
+        unsafe { next(Some(ask), ai.bridge.ctx(), options.ai_stopped as c_int, options.bar_seconds.unwrap_or(0.0)) };
+        true
+    }
+
+    /// Turns a running machine's kill switch on or off in its runtime, so a stopped bot doesn't
+    /// even reach the host. `false` if the plugin can't.
+    ///
+    /// # Safety
+    /// `machine` must be a live machine of this plugin.
+    pub unsafe fn set_stopped(&self, machine: *mut c_void, stopped: bool) -> bool {
+        let Some(f) = self.set_stopped else { return false };
+        f(machine, stopped as c_int);
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ezt_inference::engine::{ANSWERED, FAILED};
+    use serde_json::json;
+
+    fn host(dir: &Path) -> (AiHost, Arc<DbInference>) {
+        let url = format!("sqlite://{}/ez.db", dir.display());
+        let cfg = DbConfig::from_url(&url).unwrap().normalized().unwrap();
+        let db = Arc::new(DbInference::new(com::db::open(&cfg).unwrap(), None, url, "no key".into()));
+        let registry = Arc::new(Registry::new(db.clone(), db.clone(), Arc::new(|_: &str| None)));
+        (AiHost::new(registry, Some(db.clone())), db)
+    }
+
+    #[test]
+    fn each_bot_has_its_own_kill_switch_and_its_calls_are_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut host, db) = host(dir.path());
+        assert!(host.describe().contains("none set up yet"));
+        let a = host.for_run(1, &BotOptions::default());
+        let b = host.for_run(2, &BotOptions { ai_stopped: true, ..Default::default() });
+
+        // No connection is set up: the call fails (the strategy uses its fallback) and the failure is saved.
+        let (st, why) = a.answer("", "mood?");
+        assert_eq!(st, FAILED);
+        assert!(why.contains("no default AI connection"), "{why}");
+        let (st, why) = b.answer("", "mood?");
+        assert_eq!(st, FAILED);
+        assert!(why.contains("kill switch"), "{why}");
+        b.set_stopped(false);
+        assert!(!b.answer("", "mood?").1.contains("kill switch"));
+        a.set_stopped(true);
+        assert!(a.answer("", "mood?").1.contains("kill switch"));
+
+        assert_eq!(db.answers("bot 1").calls().unwrap().len(), 2);
+        assert_eq!(db.answers("bot 2").calls().unwrap().len(), 2);
+        assert!(db.answers("bot 2").calls().unwrap()[0].error.as_deref().unwrap().contains("kill switch"));
+
+        host.retire(a);
+        assert_eq!(host.retired.len(), 1);
+    }
+
+    #[test]
+    fn a_connection_in_the_database_answers_a_bot() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, db) = host(dir.path());
+        // A local model server stand-in that always answers "buy".
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for s in server.incoming().take(1) {
+                let mut s = s.unwrap();
+                let mut buf = vec![0u8; 65536];
+                let _ = s.read(&mut buf);
+                let body = json!({"message": {"content": "buy"}, "prompt_eval_count": 3, "eval_count": 1}).to_string();
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            }
+        });
+        let reg = Registry::new(db.clone(), db.clone(), Arc::new(|_: &str| None));
+        reg.import(&serde_json::from_str(include_str!("../../../../examples/inference-providers/ollama.json")).unwrap()).unwrap();
+        reg.import(&json!({"name": "local", "provider": "ollama", "model": "m", "base_url": format!("http://{addr}"), "default": true})).unwrap();
+        assert!(host.describe().contains("local"));
+        let bot = host.for_run(9, &BotOptions::default());
+        assert_eq!(bot.answer("", "mood?"), (ANSWERED, "buy".into()));
+        let calls = db.answers("bot 9").calls().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].answer.as_deref(), Some("buy"));
+    }
+}

@@ -130,6 +130,16 @@ update = """UPDATE {secrets} SET key_id = :key_id, nonce = :nonce, ciphertext = 
 version = "SELECT version FROM {secrets} WHERE name = :name"
 delete = "DELETE FROM {secrets} WHERE name = :name"
 
+[ai_answers]
+insert = """INSERT INTO {ai_answers} (source, conn, question_key, answer, error, created_at)
+            VALUES (:source, :conn, :question_key, :answer, :error, :now) RETURNING id"""
+find = """SELECT answer FROM {ai_answers}
+          WHERE conn = :conn AND question_key = :question_key AND answer IS NOT NULL
+          ORDER BY id DESC LIMIT 1"""
+by_source = """SELECT id, source, conn, question_key, answer, error, created_at FROM {ai_answers}
+               WHERE source = :source ORDER BY id"""
+
+
 # Schema changes, applied in order by `migrate`; see mysql.toml.
 [[migrations]]
 id = 1
@@ -155,4 +165,21 @@ up = [
   created_at TIMESTAMP    NOT NULL,
   updated_at TIMESTAMP    NOT NULL
 )""",
+]
+
+[[migrations]]
+id = 2
+name = "AI answers saved for replay"
+up = [
+"""CREATE TABLE IF NOT EXISTS {ai_answers} (
+  id           BIGSERIAL PRIMARY KEY,
+  source       VARCHAR(190) NOT NULL,
+  conn         VARCHAR(64)  NOT NULL,
+  question_key VARCHAR(32)  NOT NULL,
+  answer       TEXT,
+  error        TEXT,
+  created_at   TIMESTAMP    NOT NULL
+)""",
+"""CREATE INDEX IF NOT EXISTS {ai_answers}_question ON {ai_answers} (conn, question_key)""",
+"""CREATE INDEX IF NOT EXISTS {ai_answers}_source ON {ai_answers} (source)""",
 ]

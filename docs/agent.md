@@ -81,10 +81,12 @@ The agent finds its model in this order:
    up in Studio's Settings or imported from JSON (see
    [AI connections](inference.md)).
 
-The command line reads connections from the workspace's files
-(`<workspace>/.config-store/` and `<workspace>/.secrets/`), which is where
-Studio keeps them when it has no database. Reading them from the database too
-is a planned follow-up.
+With `--db-url` (or `EZTRADING_DB_URL`), the command line uses the connections
+and keys in the platform database, the same ones Studio's Settings and the job
+servers use (keys need `EZTRADING_MASTER_KEY`, see [the database](database.md)).
+Without it, it reads the workspace's files (`<workspace>/.config-store/` and
+`<workspace>/.secrets/`), which is where Studio keeps them when it has no
+database.
 
 The assistant's settings are described once, in `core/agent/src/settings.rs`
 (`schema()` and `Settings::from_json`). Studio registers that description as
@@ -95,7 +97,8 @@ default.
 
 | Option | Environment | Default | Meaning |
 | --- | --- | --- | --- |
-| `--workspace` | `EZT_WORKSPACE` | `strategies` | Whose AI connections and keys to use. |
+| `--workspace` | `EZT_WORKSPACE` | `strategies` | Whose AI connections and keys to use (without `--db-url`). |
+| `--db-url` | `EZTRADING_DB_URL` | | Use the AI connections and keys in the platform database. |
 | `--connection` | `EZT_AGENT_CONNECTION` | saved, then the default connection | The AI connection to use. |
 | `--provider` | `EZT_AGENT_PROVIDER` | | Use a provider mapping directly instead of a connection. |
 | `--base-url` | `EZT_AGENT_BASE_URL` | the mapping's | With `--provider`: another server for the same API. |

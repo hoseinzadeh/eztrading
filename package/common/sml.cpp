@@ -12,6 +12,7 @@
 #include <mutex>
 #include <set>
 #include <shared_mutex>
+#include <tuple>
 #include <unordered_map>
 
 namespace sml {
@@ -33,6 +34,34 @@ Hooks &hooks() {
     return h;
 }
 } // namespace
+
+// ---- per-run settings -------------------------------------------------------------------------
+
+namespace {
+/// What the host set up for the next run launched on this thread (`ezt_next_machine`).
+struct Pending {
+    bool set = false;
+    AskFn ask = nullptr;
+    void *ctx = nullptr;
+    bool ai_stopped = false;
+    double bar_secs = 0.0;
+};
+thread_local Pending pending;
+thread_local machine *bound = nullptr;
+} // namespace
+
+machine::machine() {
+    if (pending.set) {
+        ask_ = pending.ask;
+        ask_ctx_ = pending.ctx;
+        ai_stopped_.store(pending.ai_stopped);
+        bar_secs_.store(pending.bar_secs > 0 ? pending.bar_secs : 0.0);
+        pending = Pending{};
+    }
+}
+
+machine *machine::current() { return bound; }
+void machine::bind(machine *m) { bound = m; }
 
 void log(int level, const std::string &line) {
     auto &h = hooks();
@@ -602,6 +631,7 @@ long long bar_index() {
 }
 
 double bar_seconds(const std::string &sym) {
+    if (machine *m = machine::current(); m && m->bar_seconds() > 0) return m->bar_seconds();
     double host = hooks().bar_secs.load();
     if (host > 0) return host;
     auto &mk = market();
@@ -717,10 +747,12 @@ struct Answer {
 
 Answer ask_ai(const std::string &conn, const std::string &system, const std::string &prompt) {
     auto &h = hooks();
-    if (h.stopped.load()) return {1, "the kill switch is on, so AI calls are stopped"};
-    int (*fn)(void *, const char *, const char *, const char *, void *, void (*)(void *, const char *, size_t));
-    void *ctx;
-    {
+    machine *m = machine::current();
+    if (h.stopped.load() || (m && m->ai_stopped())) return {1, "the kill switch is on, so AI calls are stopped"};
+    AskFn fn = nullptr;
+    void *ctx = nullptr;
+    if (m) std::tie(fn, ctx) = m->inference();
+    if (!fn) {
         std::lock_guard<std::mutex> lock(h.m);
         fn = h.ask;
         ctx = h.ask_ctx;
@@ -1069,3 +1101,15 @@ extern "C" void ezt_set_inference(int (*ask)(void *, const char *, const char *,
 extern "C" void ezt_ai_set_stopped(int stopped) { sml::hooks().stopped.store(stopped != 0); }
 
 extern "C" void ezt_set_bar_seconds(double seconds) { sml::hooks().bar_secs.store(seconds); }
+
+extern "C" void ezt_next_machine(sml::AskFn ask, void *ctx, int ai_stopped, double bar_seconds) {
+    sml::pending = sml::Pending{true, ask, ctx, ai_stopped != 0, bar_seconds};
+}
+
+extern "C" void ezt_machine_ai_set_stopped(sml::machine *m, int stopped) {
+    if (m) m->set_ai_stopped(stopped != 0);
+}
+
+extern "C" void ezt_machine_set_bar_seconds(sml::machine *m, double seconds) {
+    if (m) m->set_bar_seconds(seconds);
+}
