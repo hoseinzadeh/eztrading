@@ -2,7 +2,7 @@
 """End-to-end check of a running cluster through Strategy Studio's API (standard library only).
 
 Needs: the cluster up (srvman + datasrv + codesrv + jobsrv), a Studio started with
-`--srvman HOST:PORT`, and a data server that streams AAPL (see docs/cluster.md).
+`--srvman HOST:PORT --no-login`, and a data server that streams AAPL (see docs/cluster.md).
 
     python3 tools/cluster_e2e.py [--studio http://127.0.0.1:8787] [--logs ~/.eztrading]
 

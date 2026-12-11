@@ -28,14 +28,15 @@ cannot promise a response time.
 `srvman`, `datasrv`, `jobsrv` and `codesrv` talk over plain sockets with a handshake token only, and
 `srvman` starts them over SSH. Anyone who can reach srvman can upload, build and launch strategies, and
 strategies compile to native code, so the cluster must stay on a private network. Studio refuses
-strategies with inline C++ when deploying to the cluster, but it has no login either: do not expose a
-Studio that is connected to a cluster. See [docs/cluster.md](docs/cluster.md).
+strategies with inline C++ when deploying to the cluster, but anyone with a Studio account can use it:
+do not expose a Studio that is connected to a cluster. See [docs/cluster.md](docs/cluster.md).
 
 ## Strategy Studio deployments
 
 Studio can keep deployments running on the server, on a simulated account or
-through a brokerage connection. It has no login:
-keep it on loopback (the default) or behind an authenticating proxy. Studio only
+through a brokerage connection. It has a sign-in
+(docs/studio.md), but speaks plain HTTP:
+keep it on loopback (the default) or behind an HTTPS proxy. Studio only
 accepts requests whose `Host` and `Origin` are its own and writes only as JSON, which
 protects a local instance from other web pages. Market-data keys are named by a provider's mapping
 and read only from sources the user chose (the value saved in an owner-only

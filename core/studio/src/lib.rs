@@ -1,3 +1,4 @@
+pub mod accounts;
 pub mod analyze;
 pub mod brokers;
 pub mod builtins;
@@ -8,6 +9,7 @@ pub mod inference_db;
 pub mod cluster;
 pub mod config_store;
 pub mod ast;
+pub mod auth;
 pub mod diagram;
 pub mod feed;
 pub mod live;
@@ -18,3 +20,4 @@ pub mod settings;
 pub mod sim;
 pub mod syntax;
 pub mod testing;
+pub mod workspace;

@@ -480,7 +480,7 @@ hold:
 
 A live deployment is **not resumed automatically** after a server restart: it
 comes back paused and says so. Do not run Studio on a network you do not
-control: it has no login (see [studio.md](studio.md#security)).
+control: it speaks plain HTTP (see [studio.md](studio.md#security)).
 
 ## What happens on a restart
 

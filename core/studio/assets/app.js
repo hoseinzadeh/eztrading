@@ -53,6 +53,8 @@ async function api(method, path, body) {
   });
   let data = null;
   try { data = await res.json(); } catch { /* not JSON */ }
+  // The session ended: show the sign-in page.
+  if (res.status === 401 && !path.startsWith('/api/auth/')) window.location.reload();
   if (!res.ok) throw new Error((data && data.error) || `${res.status} ${res.statusText}`);
   return data;
 }

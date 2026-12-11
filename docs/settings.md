@@ -84,7 +84,7 @@ your secret manager or service environment.
 
 ## Who can change settings
 
-Studio has no login. Settings can be changed from the page only when:
+Besides [signing in](studio.md#accounts-and-sign-in), settings can be changed from the page only when:
 
 * Studio listens on loopback (`127.0.0.1`, `::1` or `localhost`), the default; or
 * Studio was started with the environment variable `EZT_SETTINGS_TOKEN`. Then every change and
