@@ -26,7 +26,7 @@ pub fn register(s: &Settings) {
     s.register(
         Section::single(SERVER, "Studio server", vec![
             Field::text("host", "Listen address").default(DEFAULT_HOST).restart()
-                .help("Keep it on loopback (127.0.0.1). Studio has no login: on any other address anyone who can reach it can use it, and settings become read-only unless EZT_SETTINGS_TOKEN is set."),
+                .help("Keep it on loopback (127.0.0.1). Studio speaks plain HTTP: on any other address put it behind an HTTPS proxy. Settings become read-only there unless EZT_SETTINGS_TOKEN is set."),
             Field::integer("port", "Port").default(DEFAULT_PORT).range(1.0, 65535.0).restart(),
             Field::list("allowed_hosts", "Extra host names").restart()
                 .help("Host names to accept besides localhost (needed behind a reverse proxy)."),

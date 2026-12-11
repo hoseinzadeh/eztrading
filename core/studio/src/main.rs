@@ -1,5 +1,6 @@
 //! `ezt-studio`: the Strategy Studio server. Run it, open the printed URL.
 
+use actix_web::middleware::from_fn;
 use actix_web::{web, App, HttpServer};
 use clap::Parser;
 use ezt_agent::compiler::Checker;
@@ -81,6 +82,11 @@ struct Args {
     /// examples/brokers/ and docs/brokers.md. May be repeated.
     #[arg(long = "import", value_name = "PATH")]
     import: Vec<PathBuf>,
+
+    /// Turn sign-in off: anyone who can reach the page uses the workspace. For scripts, or a
+    /// machine only you use. By default each person signs in and has their own settings.
+    #[arg(long)]
+    no_login: bool,
 }
 
 fn is_loopback(host: &str) -> bool {
@@ -144,7 +150,7 @@ async fn main() -> std::io::Result<()> {
     let port = u16::try_from(settings.int(config::SERVER, "port")).unwrap_or(config::DEFAULT_PORT);
     // Settings can be changed from the page only on loopback, unless a token guards them.
     let token = std::env::var("EZT_SETTINGS_TOKEN").ok().filter(|t| !t.trim().is_empty());
-    settings.set_write_policy(is_loopback(&host), token);
+    settings.set_write_policy(is_loopback(&host), token.clone());
 
     let stdlib = PathBuf::from(settings.opt_str(config::COMPILER, "stdlib").unwrap_or_else(|| config::DEFAULT_STDLIB.into()));
     let stdlib_text = std::fs::read_to_string(stdlib.join("std.sm")).unwrap_or_else(|e| {
@@ -229,20 +235,66 @@ async fn main() -> std::io::Result<()> {
         ai_db,
     });
 
-    let url = format!("http://{}:{}/", if host == "0.0.0.0" { "localhost" } else { &host }, port);
+    // With sign-in, the owner uses this workspace and everyone else gets one of their own.
+    let auth = if args.no_login {
+        None
+    } else {
+        let accounts = studio::accounts::Accounts::open(&args.dir).map_err(other)?;
+        let shared = studio::workspace::Shared {
+            checker: state.checker.clone(),
+            stdlib: state.stdlib.clone(),
+            allowed_hosts: state.allowed_hosts.clone(),
+            settings_writable: is_loopback(&host),
+            settings_token: token,
+            no_ai: args.no_ai,
+        };
+        let auth = studio::auth::Auth::new(accounts, &args.dir, state.clone(), Box::new(move |dir: &std::path::Path| studio::workspace::open(dir, &shared)));
+        let a = auth.clone();
+        for problem in web::block(move || a.open_all()).await.map_err(other)? {
+            eprintln!("warning: {problem}");
+        }
+        Some(auth)
+    };
+
+    // `localhost` rather than 127.0.0.1: passkeys only work on a host name.
+    let url = format!("http://{}:{}/", if host == "0.0.0.0" || host == "127.0.0.1" { "localhost" } else { &host }, port);
     println!("Strategy Studio is running at {url}");
     println!("Workspace: {}", args.dir.display());
     if !is_loopback(&host) {
-        eprintln!("warning: listening on {host}; Studio has no login and can run AI requests with your API key. Keep it on loopback or put it behind an authenticating proxy.");
+        if auth.is_some() {
+            eprintln!("warning: listening on {host} over plain HTTP: passwords can be read on the network. Put Studio behind an HTTPS proxy.");
+        } else {
+            eprintln!("warning: listening on {host} with --no-login; anyone who can reach it can use Studio and your API keys.");
+        }
         if !settings.needs_token() {
             eprintln!("note: Settings are read-only from the page while Studio listens beyond loopback. Set EZT_SETTINGS_TOKEN to allow changes with that token.");
         }
     }
-    let result = HttpServer::new(move || App::new().configure(|c| server::configure(c, state.clone())))
-        .bind((host.as_str(), port))?
-        .run()
-        .await;
+    match &auth {
+        Some(a) if a.accounts.is_empty() => println!("Open it to create your account."),
+        Some(_) => println!("Sign in with your account."),
+        None => println!("Sign-in is off (--no-login)."),
+    }
+    let result = match auth.clone() {
+        Some(auth) => {
+            let auth = web::Data::new(auth);
+            HttpServer::new(move || {
+                App::new()
+                    .wrap(from_fn(studio::auth::gate))
+                    .app_data(auth.clone())
+                    .configure(studio::auth::routes)
+                    .configure(|c| server::configure(c, state.clone()))
+            })
+            .bind((host.as_str(), port))?
+            .run()
+            .await
+        }
+        None => HttpServer::new(move || App::new().configure(|c| server::configure(c, state.clone()))).bind((host.as_str(), port))?.run().await,
+    };
     // Stop the deployment threads; their state is already on disk and they resume on the next start.
     live_manager.shutdown();
+    if let Some(a) = auth {
+        a.shutdown();
+    }
     result
 }

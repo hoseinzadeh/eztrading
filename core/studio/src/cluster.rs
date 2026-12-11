@@ -323,7 +323,7 @@ impl Cluster {
         if req.source.len() > 256 * 1024 {
             return Err("the strategy is too large".into());
         }
-        // Inline C++ is compiled and run natively on the cluster, and Studio has no login.
+        // Inline C++ is compiled and run natively on the cluster, so no Studio user may send it.
         if req.source.contains("{%") {
             return Err("strategies with inline C++ ({% ... %}) are not accepted from Studio: they would run as native code on the cluster. Upload them with the CLI if you trust them".into());
         }

@@ -24,6 +24,7 @@ actix-web = { workspace = true }
 tokio = { workspace = true }
 futures-util = { workspace = true }
 toml = { workspace = true }
+openssl = { workspace = true }
 ezt_agent = { package = "agent", path = "../agent" }
 ezt_broker = { package = "broker", path = "../broker" }
 ezt_inference = { package = "inference", path = "../inference", features = ["db"] }

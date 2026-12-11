@@ -1,0 +1,477 @@
+//! Sign-in for Studio: a gate in front of every request, the `/api/auth/*` routes, and
+//! one workspace per account.
+//!
+//! The first account (the owner) uses the workspace Studio was started with. Every other
+//! account gets its own under `<workspace>/.users/<name>/`: strategies, settings, keys and
+//! deployments of its own. Those workspaces cannot read the server's environment variables
+//! and cannot trade real money.
+//!
+//! This separates people who trust each other. It is not a sandbox against a hostile user:
+//! some settings can name files on the server.
+
+use crate::accounts::{Accounts, NewPasskey, PasskeyReply, Who};
+use crate::passkeys::Site;
+use crate::server::{self, AppState};
+use actix_web::body::{BoxBody, EitherBody, MessageBody};
+use actix_web::cookie::{time, Cookie, SameSite};
+use actix_web::dev::{Extensions, ServiceRequest, ServiceResponse};
+use actix_web::http::header;
+use actix_web::middleware::Next;
+use actix_web::{web, HttpMessage, HttpRequest, HttpResponse};
+use serde::Deserialize;
+use serde_json::json;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+const COOKIE: &str = "ezt_session";
+const LOGIN_HTML: &str = include_str!("../assets/login.html");
+const LOGIN_JS: &str = include_str!("../assets/login.js");
+const ACCOUNT_JS: &str = include_str!("../assets/account.js");
+
+/// Builds the state of an account's own workspace. It may block (it restores deployments).
+pub type Builder = Box<dyn Fn(&Path) -> Result<AppState, String> + Send + Sync>;
+
+pub struct Auth {
+    pub accounts: Accounts,
+    root: PathBuf,
+    allowed_hosts: Vec<String>,
+    owner: web::Data<AppState>,
+    members: Mutex<HashMap<String, web::Data<AppState>>>,
+    build: Builder,
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+impl Auth {
+    pub fn new(accounts: Accounts, root: &Path, owner: web::Data<AppState>, build: Builder) -> Arc<Self> {
+        Arc::new(Self { accounts, root: root.to_owned(), allowed_hosts: owner.allowed_hosts.clone(), owner, members: Mutex::new(HashMap::new()), build })
+    }
+
+    fn members(&self) -> MutexGuard<'_, HashMap<String, web::Data<AppState>>> {
+        self.members.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn workspace_of(&self, name: &str) -> PathBuf {
+        self.root.join(".users").join(name)
+    }
+
+    /// Opens a member's workspace if it is not open yet. Blocks.
+    pub fn open_workspace(&self, name: &str) -> Result<(), String> {
+        let mut members = self.members();
+        if !members.contains_key(name) {
+            let state = (self.build)(&self.workspace_of(name)).map_err(|e| format!("cannot open the workspace of {name}: {e}"))?;
+            members.insert(name.to_owned(), web::Data::new(state));
+        }
+        Ok(())
+    }
+
+    /// Opens every member's workspace, so their deployments resume at startup. Blocks.
+    pub fn open_all(&self) -> Vec<String> {
+        self.accounts.users().iter().filter(|u| !u.owner).filter_map(|u| self.open_workspace(&u.name).err()).collect()
+    }
+
+    /// Stops the deployment threads of every member (their state is on disk).
+    pub fn shutdown(&self) {
+        for s in self.members().values() {
+            s.live.shutdown();
+        }
+    }
+
+    fn state_of(&self, who: &Who) -> Option<web::Data<AppState>> {
+        if who.owner {
+            return Some(self.owner.clone());
+        }
+        self.members().get(&who.name).cloned()
+    }
+
+    /// Stops a removed member's deployments and sets their files aside (nothing is deleted).
+    fn close_workspace(&self, name: &str) {
+        if let Some(s) = self.members().remove(name) {
+            s.live.shutdown();
+        }
+        let dir = self.workspace_of(name);
+        if dir.exists() {
+            let _ = std::fs::rename(&dir, self.root.join(".users").join(format!(".removed-{name}-{}", now())));
+        }
+    }
+
+    fn who(&self, req: &HttpRequest) -> Option<Who> {
+        self.accounts.check(req.cookie(COOKIE)?.value(), now())
+    }
+}
+
+fn refuse(status: actix_web::http::StatusCode, message: &str) -> HttpResponse<BoxBody> {
+    HttpResponse::build(status).json(json!({ "error": message }))
+}
+
+fn asset(content_type: &'static str, body: &'static str) -> HttpResponse {
+    HttpResponse::Ok()
+        .insert_header((header::CONTENT_TYPE, content_type))
+        .insert_header((header::CACHE_CONTROL, "no-store"))
+        .insert_header(("X-Content-Type-Options", "nosniff"))
+        .insert_header(("X-Frame-Options", "DENY"))
+        .body(body)
+}
+
+/// What may be fetched without being signed in: the sign-in page and what it needs.
+fn public(path: &str) -> bool {
+    matches!(path, "/app.css" | "/login.js" | "/favicon.ico" | "/api/auth/status" | "/api/auth/login" | "/api/auth/setup" | "/api/auth/passkey/start" | "/api/auth/passkey/finish")
+}
+
+/// Runs before every request: lets only signed-in users through, and hands the
+/// request the workspace of whoever sent it.
+pub async fn gate<B: MessageBody + 'static>(auth: web::Data<Arc<Auth>>, mut req: ServiceRequest, next: Next<B>) -> Result<ServiceResponse<EitherBody<B, BoxBody>>, actix_web::Error> {
+    use actix_web::http::StatusCode;
+    let header_of = |name| req.headers().get(name).and_then(|v: &header::HeaderValue| v.to_str().ok());
+    if !server::host_allowed(header_of(header::HOST), &auth.allowed_hosts) || !server::origin_allowed(header_of(header::ORIGIN), &auth.allowed_hosts) {
+        return Ok(req.into_response(refuse(StatusCode::NOT_FOUND, "not found")).map_into_right_body());
+    }
+    if !public(req.path()) {
+        let Some(who) = auth.who(req.request()) else {
+            let reply = if req.path() == "/" { asset("text/html; charset=utf-8", LOGIN_HTML).map_into_boxed_body() } else { refuse(StatusCode::UNAUTHORIZED, "sign in first") };
+            return Ok(req.into_response(reply).map_into_right_body());
+        };
+        let Some(state) = auth.state_of(&who) else {
+            return Ok(req.into_response(refuse(StatusCode::SERVICE_UNAVAILABLE, "your workspace could not be opened; see the server's log")).map_into_right_body());
+        };
+        let mut data = Extensions::new();
+        data.insert(state);
+        req.add_data_container(Rc::new(data));
+        req.extensions_mut().insert(who);
+    }
+    next.call(req).await.map(ServiceResponse::map_into_left_body)
+}
+
+#[derive(Deserialize)]
+struct Credentials {
+    username: String,
+    password: String,
+}
+
+#[derive(Deserialize)]
+struct NewPassword {
+    current: String,
+    new: String,
+}
+
+fn signed_in(req: &HttpRequest) -> Option<Who> {
+    req.extensions().get::<Who>().cloned()
+}
+
+fn bad(message: String) -> HttpResponse {
+    HttpResponse::BadRequest().json(json!({ "error": message }))
+}
+
+fn done() -> HttpResponse {
+    HttpResponse::Ok().json(json!({ "ok": true }))
+}
+
+fn session_cookie(req: &HttpRequest, value: String, max_age: i64) -> Cookie<'static> {
+    // Secure only behind HTTPS: a browser would drop it on plain http://127.0.0.1.
+    let https = req.connection_info().scheme() == "https";
+    Cookie::build(COOKIE, value).path("/").http_only(true).same_site(SameSite::Strict).secure(https).max_age(time::Duration::seconds(max_age)).finish()
+}
+
+/// Password hashing takes a moment, so it runs off the request thread.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    web::block(f).await.map_err(|e| e.to_string())?
+}
+
+fn agent_of(req: &HttpRequest) -> String {
+    req.headers().get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("").to_owned()
+}
+
+/// Answers a sign-in: the session cookie and who it is for, or why not.
+fn signed_in_reply(auth: &Auth, req: &HttpRequest, result: Result<String, String>) -> HttpResponse {
+    match result {
+        Ok(token) => {
+            let user = auth.accounts.check(&token, now()).map(|w| w.name);
+            HttpResponse::Ok().cookie(session_cookie(req, token, crate::accounts::SESSION_MAX_SECS as i64)).json(json!({ "ok": true, "user": user }))
+        }
+        Err(e) => HttpResponse::Unauthorized().json(json!({ "error": e })),
+    }
+}
+
+async fn start_session(auth: Arc<Auth>, req: &HttpRequest, c: Credentials) -> HttpResponse {
+    let agent = agent_of(req);
+    let a = auth.clone();
+    let result = blocking(move || a.accounts.sign_in(&c.username, &c.password, &agent, now())).await;
+    signed_in_reply(&auth, req, result)
+}
+
+/// The web site this request came from, which a passkey is tied to.
+fn site_of(req: &HttpRequest) -> Result<Site, String> {
+    Site::from_origin(req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()).ok_or("passkeys need a web page")?)
+}
+
+async fn passkey_start(auth: web::Data<Arc<Auth>>, req: HttpRequest) -> HttpResponse {
+    match site_of(&req).and_then(|s| Ok((s, auth.accounts.challenge(None, now())?))) {
+        Ok((site, challenge)) => HttpResponse::Ok().json(json!({ "challenge": challenge, "rpId": site.id })),
+        Err(e) => bad(e),
+    }
+}
+
+async fn passkey_finish(auth: web::Data<Arc<Auth>>, req: HttpRequest, body: web::Json<PasskeyReply>) -> HttpResponse {
+    let result = site_of(&req).and_then(|site| auth.accounts.sign_in_with_passkey(&body, &site, &agent_of(&req), now()));
+    signed_in_reply(&auth, &req, result)
+}
+
+async fn list_passkeys(auth: web::Data<Arc<Auth>>, req: HttpRequest) -> HttpResponse {
+    let Some(who) = signed_in(&req) else { return HttpResponse::Unauthorized().finish() };
+    let list: Vec<_> = auth.accounts.passkeys(&who.name).into_iter().map(|p| json!({ "id": p.id, "name": p.name, "site": p.site, "created": p.created, "last_used": p.last_used })).collect();
+    HttpResponse::Ok().json(json!({ "passkeys": list }))
+}
+
+async fn new_passkey_start(auth: web::Data<Arc<Auth>>, req: HttpRequest) -> HttpResponse {
+    let Some(who) = signed_in(&req) else { return HttpResponse::Unauthorized().finish() };
+    match site_of(&req).and_then(|s| Ok((s, auth.accounts.challenge(Some(&who.name), now())?))) {
+        Ok((site, challenge)) => HttpResponse::Ok().json(json!({
+            "challenge": challenge,
+            "rpId": site.id,
+            "userId": crate::passkeys::encode(who.name.as_bytes()),
+            "userName": who.name,
+            "existing": auth.accounts.passkeys(&who.name).into_iter().map(|p| p.id).collect::<Vec<_>>(),
+        })),
+        Err(e) => bad(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct AddPasskey {
+    password: String,
+    #[serde(flatten)]
+    passkey: NewPasskey,
+}
+
+async fn add_passkey(auth: web::Data<Arc<Auth>>, req: HttpRequest, body: web::Json<AddPasskey>) -> HttpResponse {
+    let Some(who) = signed_in(&req) else { return HttpResponse::Unauthorized().finish() };
+    let site = match site_of(&req) {
+        Ok(s) => s,
+        Err(e) => return bad(e),
+    };
+    let auth = auth.get_ref().clone();
+    let b = body.into_inner();
+    match blocking(move || auth.accounts.add_passkey(&who, &b.password, &b.passkey, &site, now())).await {
+        Ok(()) => done(),
+        Err(e) => bad(e),
+    }
+}
+
+async fn remove_passkey(auth: web::Data<Arc<Auth>>, req: HttpRequest, id: web::Path<String>) -> HttpResponse {
+    let Some(who) = signed_in(&req) else { return HttpResponse::Unauthorized().finish() };
+    auth.accounts.remove_passkey(&who.name, &id).map_or_else(bad, |()| done())
+}
+
+async fn status(auth: web::Data<Arc<Auth>>, req: HttpRequest) -> HttpResponse {
+    let who = auth.who(&req);
+    HttpResponse::Ok().json(json!({ "setup": auth.accounts.is_empty(), "user": who.as_ref().map(|w| &w.name), "owner": who.as_ref().map(|w| w.owner) }))
+}
+
+/// Creates the first account. Only from this computer, and only while there is none.
+async fn setup(auth: web::Data<Arc<Auth>>, req: HttpRequest, body: web::Json<Credentials>) -> HttpResponse {
+    if !req.peer_addr().is_some_and(|a| a.ip().is_loopback()) {
+        return HttpResponse::Forbidden().json(json!({ "error": "create the first account from the computer Studio runs on" }));
+    }
+    let auth = auth.get_ref().clone();
+    let c = body.into_inner();
+    let (a, name, password) = (auth.clone(), c.username.clone(), c.password.clone());
+    if let Err(e) = blocking(move || a.accounts.create_first(&name, &password, now())).await {
+        return bad(e);
+    }
+    start_session(auth, &req, c).await
+}
+
+async fn login(auth: web::Data<Arc<Auth>>, req: HttpRequest, body: web::Json<Credentials>) -> HttpResponse {
+    start_session(auth.get_ref().clone(), &req, body.into_inner()).await
+}
+
+async fn logout(auth: web::Data<Arc<Auth>>, req: HttpRequest) -> HttpResponse {
+    let Some(who) = signed_in(&req) else { return done() };
+    if let Err(e) = auth.accounts.end_session(&who.name, &who.session) {
+        return bad(e);
+    }
+    HttpResponse::Ok().cookie(session_cookie(&req, String::new(), 0)).json(json!({ "ok": true }))
+}
+
+async fn change_password(auth: web::Data<Arc<Auth>>, req: HttpRequest, body: web::Json<NewPassword>) -> HttpResponse {
+    let Some(who) = signed_in(&req) else { return HttpResponse::Unauthorized().finish() };
+    let auth = auth.get_ref().clone();
+    let b = body.into_inner();
+    match blocking(move || auth.accounts.change_password(&who, &b.current, &b.new)).await {
+        Ok(()) => done(),
+        Err(e) => bad(e),
+    }
+}
+
+async fn sessions(auth: web::Data<Arc<Auth>>, req: HttpRequest) -> HttpResponse {
+    let Some(who) = signed_in(&req) else { return HttpResponse::Unauthorized().finish() };
+    HttpResponse::Ok().json(json!({ "sessions": auth.accounts.sessions(&who, now()) }))
+}
+
+async fn end_session(auth: web::Data<Arc<Auth>>, req: HttpRequest, id: web::Path<String>) -> HttpResponse {
+    let Some(who) = signed_in(&req) else { return HttpResponse::Unauthorized().finish() };
+    auth.accounts.end_session(&who.name, &id).map_or_else(bad, |()| done())
+}
+
+async fn end_others(auth: web::Data<Arc<Auth>>, req: HttpRequest) -> HttpResponse {
+    let Some(who) = signed_in(&req) else { return HttpResponse::Unauthorized().finish() };
+    auth.accounts.end_other_sessions(&who.name, &who.session).map_or_else(bad, |()| done())
+}
+
+fn owner_only(req: &HttpRequest) -> Result<(), HttpResponse> {
+    match signed_in(req) {
+        Some(w) if w.owner => Ok(()),
+        _ => Err(HttpResponse::Forbidden().json(json!({ "error": "only the owner can manage accounts" }))),
+    }
+}
+
+async fn users(auth: web::Data<Arc<Auth>>, req: HttpRequest) -> HttpResponse {
+    if let Err(r) = owner_only(&req) {
+        return r;
+    }
+    HttpResponse::Ok().json(json!({ "users": auth.accounts.users() }))
+}
+
+async fn add_user(auth: web::Data<Arc<Auth>>, req: HttpRequest, body: web::Json<Credentials>) -> HttpResponse {
+    if let Err(r) = owner_only(&req) {
+        return r;
+    }
+    let auth = auth.get_ref().clone();
+    let c = body.into_inner();
+    let result = blocking(move || {
+        auth.accounts.create(&c.username, &c.password, now())?;
+        auth.open_workspace(&c.username).inspect_err(|_| {
+            let _ = auth.accounts.remove(&c.username);
+        })
+    })
+    .await;
+    result.map_or_else(bad, |()| done())
+}
+
+async fn remove_user(auth: web::Data<Arc<Auth>>, req: HttpRequest, name: web::Path<String>) -> HttpResponse {
+    if let Err(r) = owner_only(&req) {
+        return r;
+    }
+    let auth = auth.get_ref().clone();
+    let name = name.into_inner();
+    let result = blocking(move || {
+        auth.accounts.remove(&name)?;
+        auth.close_workspace(&name);
+        Ok(())
+    })
+    .await;
+    result.map_or_else(bad, |()| done())
+}
+
+/// The sign-in routes. Register them before [`server::configure`], and wrap the app in [`gate`].
+pub fn routes(cfg: &mut web::ServiceConfig) {
+    cfg.route("/login.js", web::get().to(|| async { asset("text/javascript; charset=utf-8", LOGIN_JS) }))
+        .route("/account.js", web::get().to(|| async { asset("text/javascript; charset=utf-8", ACCOUNT_JS) }))
+        .route("/api/auth/status", web::get().to(status))
+        .route("/api/auth/setup", web::post().to(setup))
+        .route("/api/auth/login", web::post().to(login))
+        .route("/api/auth/logout", web::post().to(logout))
+        .route("/api/auth/password", web::post().to(change_password))
+        .route("/api/auth/passkey/start", web::post().to(passkey_start))
+        .route("/api/auth/passkey/finish", web::post().to(passkey_finish))
+        .route("/api/auth/passkeys", web::get().to(list_passkeys))
+        .route("/api/auth/passkeys", web::post().to(add_passkey))
+        .route("/api/auth/passkeys/start", web::post().to(new_passkey_start))
+        .route("/api/auth/passkeys/{id}", web::delete().to(remove_passkey))
+        .route("/api/auth/sessions", web::get().to(sessions))
+        .route("/api/auth/sessions", web::delete().to(end_others))
+        .route("/api/auth/sessions/{id}", web::delete().to(end_session))
+        .route("/api/auth/users", web::get().to(users))
+        .route("/api/auth/users", web::post().to(add_user))
+        .route("/api/auth/users/{name}", web::delete().to(remove_user));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::{self, Shared};
+    use actix_web::http::StatusCode;
+    use actix_web::{middleware::from_fn, test as atest, App};
+    use serde_json::Value;
+
+    #[actix_web::test]
+    async fn each_account_signs_in_and_sees_only_its_own_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = Shared {
+            checker: Arc::new(ezt_agent::compiler::Checker::new(PathBuf::from("none"), PathBuf::from("none"))),
+            stdlib: String::new(),
+            allowed_hosts: vec![],
+            settings_writable: true,
+            settings_token: None,
+            no_ai: true,
+        };
+        let root = dir.path().to_owned();
+        let (r, s) = (root.clone(), shared.clone());
+        let owner = web::Data::new(web::block(move || workspace::open(&r, &s)).await.unwrap().unwrap());
+        let auth = Auth::new(Accounts::open(&root).unwrap(), &root, owner.clone(), Box::new(move |d: &Path| workspace::open(d, &shared)));
+        let app = atest::init_service(App::new().wrap(from_fn(gate)).app_data(web::Data::new(auth.clone())).configure(routes).configure(|c| server::configure(c, owner.clone()))).await;
+
+        // One request; gives the status, the JSON body and the session cookie it set.
+        macro_rules! call {
+            ($method:ident, $path:expr, $cookie:expr, $body:expr) => {{
+                let mut req = atest::TestRequest::$method().uri($path).insert_header((header::HOST, "127.0.0.1:8787")).peer_addr("127.0.0.1:5000".parse().unwrap());
+                let cookie: Option<&Cookie<'static>> = $cookie;
+                if let Some(c) = cookie {
+                    req = req.cookie(c.clone());
+                }
+                let body: Option<Value> = $body;
+                if let Some(b) = body {
+                    req = req.set_json(b);
+                }
+                let res = atest::call_service(&app, req.to_request()).await;
+                let status = res.status();
+                let set = res.response().cookies().find(|c| c.name() == COOKIE).map(|c| c.into_owned());
+                let bytes = atest::read_body(res).await;
+                (status, serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned())), set)
+            }};
+        }
+
+        // Signed out: the page is the sign-in form and the API is closed.
+        assert!(call!(get, "/", None, None).1.as_str().unwrap().contains("login-form"));
+        for path in ["/api/files", "/api/settings", "/api/live", "/api/auth/users", "/app.js"] {
+            assert_eq!(call!(get, path, None, None).0, StatusCode::UNAUTHORIZED, "{path}");
+        }
+
+        let (status, _, cookie) = call!(post, "/api/auth/setup", None, Some(json!({ "username": "ann", "password": "ann's password" })));
+        assert_eq!(status, StatusCode::OK);
+        let ann = cookie.unwrap();
+        assert!(ann.http_only().unwrap_or(false) && ann.same_site() == Some(SameSite::Strict));
+        assert_eq!(call!(post, "/api/auth/setup", None, Some(json!({ "username": "eve", "password": "eve's password" }))).0, StatusCode::BAD_REQUEST);
+        assert_eq!(call!(put, "/api/files/anns.sm", Some(&ann), Some(json!({ "content": "// private" }))).0, StatusCode::OK);
+
+        assert_eq!(call!(post, "/api/auth/users", Some(&ann), Some(json!({ "username": "bob", "password": "bob's password" }))).0, StatusCode::OK);
+        assert_eq!(call!(post, "/api/auth/login", None, Some(json!({ "username": "bob", "password": "wrong password" }))).0, StatusCode::UNAUTHORIZED);
+        let bob = call!(post, "/api/auth/login", None, Some(json!({ "username": "bob", "password": "bob's password" }))).2.unwrap();
+
+        let (status, files, _) = call!(get, "/api/files", Some(&bob), None);
+        assert_eq!(status, StatusCode::OK);
+        assert!(!files.to_string().contains("anns.sm"), "{files}");
+        assert_eq!(call!(get, "/api/files/anns.sm", Some(&bob), None).0, StatusCode::NOT_FOUND);
+        assert!(call!(get, "/api/files", Some(&ann), None).1.to_string().contains("anns.sm"));
+        assert!(call!(get, "/api/settings", Some(&bob), None).1.to_string().contains(".users/bob"));
+        assert_eq!(call!(get, "/api/auth/users", Some(&bob), None).0, StatusCode::FORBIDDEN);
+        assert_eq!(call!(delete, "/api/auth/users/ann", Some(&bob), None).0, StatusCode::FORBIDDEN);
+
+        // Signing out ends the session even if the cookie is kept.
+        assert_eq!(call!(post, "/api/auth/logout", Some(&ann), None).0, StatusCode::OK);
+        assert_eq!(call!(get, "/api/files", Some(&ann), None).0, StatusCode::UNAUTHORIZED);
+
+        // Removing an account signs it out and sets its files aside.
+        let ann = call!(post, "/api/auth/login", None, Some(json!({ "username": "ann", "password": "ann's password" }))).2.unwrap();
+        assert_eq!(call!(delete, "/api/auth/users/bob", Some(&ann), None).0, StatusCode::OK);
+        assert_eq!(call!(get, "/api/files", Some(&bob), None).0, StatusCode::UNAUTHORIZED);
+        assert!(!root.join(".users/bob").exists());
+
+        auth.shutdown();
+        owner.live.shutdown();
+    }
+}

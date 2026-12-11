@@ -211,9 +211,37 @@ replace the built-in prompts. It is stored with the other settings (in the
 database when Studio has one) and read again for every request, so changes apply
 at once. Nothing names a provider or a model by default.
 
-## Security
+## Accounts and sign-in
 
-Studio is a local development tool with no login.
+The first time you open Studio it asks you to create an account. That first
+account is the **owner**: it uses the workspace Studio was started with, so your
+existing strategies, settings and deployments are there.
+
+The owner adds other people under the account button (top right). Each of them
+gets a workspace of their own in `<workspace>/.users/<name>/`: strategies,
+settings, API keys, market data, AI connections and deployments. Their
+workspaces cannot read the server's environment variables, and cannot trade real
+money even with `--allow-live`. Removing a person stops their deployments and
+sets their folder aside; nothing is deleted.
+
+* **Passkeys**: under the account button, *Add a passkey* to sign in with Touch ID,
+  Face ID, Windows Hello or a security key. Nothing outside Studio is involved.
+  A passkey belongs to a host name, so open Studio as `http://localhost:8787`, not
+  `http://127.0.0.1:8787`. The password keeps working.
+* A session ends after 7 days without use, or 30 days after signing in. The
+  account window lists where you are signed in and can sign those out.
+  Changing your password signs out your other sessions.
+* After 5 wrong passwords in a row an account waits a minute.
+* Passwords are stored as salted scrypt hashes in `<workspace>/.auth/`.
+* Forgot the owner's password? Stop Studio, delete the folder `<workspace>/.auth/`
+  and start it again to create the owner anew. Then add the others again; a
+  person added under the same name finds their files.
+* `--no-login` turns sign-in off (for scripts, such as `tools/cluster_e2e.py`).
+
+Accounts keep the work of people who trust each other apart. They are not a
+sandbox against a hostile user: some settings can name files on the server.
+
+## Security
 
 * It listens on `127.0.0.1` by default and answers only to the `Host` names
   `localhost`, `127.0.0.1`, `[::1]` and any `--allow-host` you add, which blocks
@@ -229,8 +257,8 @@ Studio is a local development tool with no login.
   ([settings.md](settings.md#secrets)).
 * Diagram labels are escaped and rendered by Mermaid in strict mode; all other
   text is inserted into the page as text.
-* The AI tab uses your AI connection's key on your behalf, so do not expose Studio to other
-  people (`--host 0.0.0.0` prints a warning). The compiler is only ever asked to
+* Studio speaks plain HTTP, so beyond your own computer put it behind an HTTPS proxy
+  (`--host 0.0.0.0` prints a warning). The compiler is only ever asked to
   translate SML to C++; nothing is built or executed.
 
 ## HTTP API
