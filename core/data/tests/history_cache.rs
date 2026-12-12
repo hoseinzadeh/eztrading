@@ -3,7 +3,7 @@
 
 use ezt_data::config::ConfigSource;
 use ezt_data::keys::{EnvFn, Keys};
-use ezt_data::{BarSize, MemoryConfig, Registry, HISTORY_CACHE};
+use ezt_data::{BarSize, MemoryConfig, Registry, HISTORY_CACHE, RECENT_REUSE_SECS};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
@@ -173,16 +173,24 @@ fn a_range_with_no_bars_is_not_asked_for_again() {
 }
 
 #[test]
-fn recent_bars_are_fetched_every_time() {
+fn recent_bars_are_reused_briefly_and_then_asked_for_again() {
     let (url, seen) = stand_in();
     let (reg, _) = registry(&url, true, 5000);
     // "Now" is Friday 2026-03-06 at noon: Thursday's and Friday's bars may still change.
     let now = date("2026-03-06") + 12 * 3600;
-    let a = reg.history_cached("twelvedata", "AAPL", &day(), date("2026-02-23"), now, now, false).unwrap();
+    let from = date("2026-02-23");
+    let a = reg.history_cached("twelvedata", "AAPL", &day(), from, now, now, false).unwrap();
     assert_eq!(a.bars.len(), 10);
-    let b = reg.history_cached("twelvedata", "AAPL", &day(), date("2026-02-23"), now, now, false).unwrap();
+    // The next strategy of a comparison, a little later: the same bars, nothing asked.
+    let b = reg.history_cached("twelvedata", "AAPL", &day(), from, now + 90, now + 90, false).unwrap();
+    assert_eq!((b.requests, b.from_cache, b.fetched), (0, 10, 0));
     assert_eq!(b.bars, a.bars);
-    assert_eq!(b.requests, 1, "only the unsettled end is asked for again");
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    // Later only the unsettled end is asked for again.
+    let later = now + RECENT_REUSE_SECS;
+    let c = reg.history_cached("twelvedata", "AAPL", &day(), from, later, later, false).unwrap();
+    assert_eq!(c.bars, a.bars);
+    assert_eq!(c.requests, 1);
     let q = &seen.lock().unwrap()[1];
     assert!(q["start_date"].as_str() > "2026-03-03", "{q:?}");
 }

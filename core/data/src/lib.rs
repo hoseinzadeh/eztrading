@@ -21,7 +21,7 @@ pub mod stream;
 pub mod time;
 
 pub use barsize::BarSize;
-pub use cache::{Loaded, HISTORY_CACHE};
+pub use cache::{Loaded, HISTORY_CACHE, RECENT_REUSE_SECS};
 pub use config::{Config, ConfigSource, MemoryConfig};
 pub use keys::{KeySource, Keys, SecretStore};
 pub use registry::{check_keys, check_mapping, ProviderInfo, Registry, TestResult};

@@ -7,8 +7,9 @@
 //! record only counts while the provider's mapping and the address it uses are the ones the
 //! bars came from (`fingerprint`); edit the mapping or point it elsewhere and the bars are
 //! fetched again. Recent bars (the last day, or two bars, whichever is longer) are never
-//! marked as covered: they may still be forming or be corrected, so they are fetched each
-//! time.
+//! marked as covered, because they may still be forming or be corrected. They are saved
+//! apart (`recent`) and reused for one bar, at most [`RECENT_REUSE_SECS`], so that runs
+//! made together (the strategies of a comparison) see the same prices and ask only once.
 //!
 //! Records go through [`crate::ConfigSource`], like provider mappings: the platform database
 //! when there is one. Nothing in them is secret.
@@ -24,6 +25,27 @@ use std::collections::BTreeMap;
 pub const HISTORY_CACHE: &str = "data_history_cache";
 /// Most bars kept in one record. Past this, only the range of the latest request is kept.
 pub const MAX_CACHED_BARS: usize = 200_000;
+
+/// Longest time bars that may still change are reused before asking again.
+pub const RECENT_REUSE_SECS: i64 = 15 * 60;
+
+/// Bars that may still change, as the provider sent them at `at`.
+struct Recent {
+    from: i64,
+    to: i64,
+    at: i64,
+    bars: BTreeMap<i64, Bar>,
+}
+
+impl Recent {
+    /// The range these bars answer for at `now`, while they are young enough.
+    fn range(&self, now: i64, reuse: i64) -> Option<(i64, i64)> {
+        let age = now - self.at;
+        // A request that reached the present also answers for the moments since.
+        let to = if self.to >= self.at { self.at + reuse } else { self.to };
+        (0..reuse).contains(&age).then_some((self.from, to))
+    }
+}
 
 /// Bars loaded for a backtest, and where they came from.
 #[derive(Debug, Clone, Default, Serialize)]
@@ -99,6 +121,19 @@ struct Saved {
     ranges: Vec<(i64, i64)>,
     bars: BTreeMap<i64, Bar>,
     meta: BTreeMap<String, String>,
+    recent: Option<Recent>,
+}
+
+fn read_bars(v: Option<&Value>) -> BTreeMap<i64, Bar> {
+    let bar = |x: &Value| {
+        let f = |i: usize| x.get(i).and_then(Value::as_f64);
+        Some(Bar { time: x.get(0)?.as_i64()?, open: f(1)?, high: f(2)?, low: f(3)?, close: f(4)?, volume: f(5)? })
+    };
+    v.and_then(Value::as_array).map(|a| a.iter().filter_map(bar).map(|b| (b.time, b)).collect()).unwrap_or_default()
+}
+
+fn bar_rows(bars: &BTreeMap<i64, Bar>) -> Vec<Value> {
+    bars.values().map(|b| json!([b.time, b.open, b.high, b.low, b.close, b.volume])).collect()
 }
 
 impl Saved {
@@ -108,13 +143,13 @@ impl Saved {
         }
         let pair = |x: &Value| Some((x.get(0)?.as_i64()?, x.get(1)?.as_i64()?));
         let ranges = v.get("ranges").and_then(Value::as_array).map(|a| a.iter().filter_map(pair).collect()).unwrap_or_default();
-        let bar = |x: &Value| {
-            let f = |i: usize| x.get(i).and_then(Value::as_f64);
-            Some(Bar { time: x.get(0)?.as_i64()?, open: f(1)?, high: f(2)?, low: f(3)?, close: f(4)?, volume: f(5)? })
-        };
-        let bars = v.get("bars").and_then(Value::as_array).map(|a| a.iter().filter_map(bar).map(|b| (b.time, b)).collect()).unwrap_or_default();
+        let bars = read_bars(v.get("bars"));
+        let recent = v.get("recent").and_then(|r| {
+            let n = |k: &str| r.get(k).and_then(Value::as_i64);
+            Some(Recent { from: n("from")?, to: n("to")?, at: n("at")?, bars: read_bars(r.get("bars")) })
+        });
         let meta = v.get("meta").and_then(|m| serde_json::from_value(m.clone()).ok()).unwrap_or_default();
-        Saved { ranges: merge_ranges(ranges), bars, meta }
+        Saved { ranges: merge_ranges(ranges), bars, meta, recent }
     }
 
     fn covers(&self, t: i64) -> bool {
@@ -128,8 +163,7 @@ impl Saved {
     }
 
     fn body(&self, provider: &str, symbol: &str, size: &BarSize, fingerprint: &str, now: i64) -> Value {
-        let bars: Vec<Value> = self.bars.values().map(|b| json!([b.time, b.open, b.high, b.low, b.close, b.volume])).collect();
-        json!({
+        let mut body = json!({
             "provider": provider,
             "symbol": symbol,
             "bar_size": size.to_string(),
@@ -137,8 +171,12 @@ impl Saved {
             "updated_at": now,
             "ranges": self.ranges.iter().map(|(a, b)| json!([a, b])).collect::<Vec<_>>(),
             "meta": self.meta,
-            "bars": bars,
-        })
+            "bars": bar_rows(&self.bars),
+        });
+        if let Some(r) = &self.recent {
+            body["recent"] = json!({ "from": r.from, "to": r.to, "at": r.at, "bars": bar_rows(&r.bars) });
+        }
+        body
     }
 }
 
@@ -181,8 +219,18 @@ impl Registry {
         };
         // Bars this recent may still change, so they are never marked as covered.
         let settled = now - (2 * size.secs()).max(86_400);
-        let missing = gaps(start, end, &saved.ranges);
-        let from_cache = saved.bars.range(start..=end).filter(|(t, _)| saved.covers(**t)).count();
+        let reuse = size.secs().min(RECENT_REUSE_SECS);
+        let young = saved.recent.as_ref().and_then(|r| r.range(now, reuse));
+        if young.is_none() {
+            saved.recent = None;
+        }
+        let missing = gaps(start, end, &merge_ranges(saved.ranges.iter().copied().chain(young).collect()));
+        // What is already here: settled bars, and recent ones that are still young.
+        let mut answer: BTreeMap<i64, Bar> = saved.bars.range(start..=end).filter(|(t, _)| saved.covers(**t)).map(|(t, b)| (*t, *b)).collect();
+        if let (Some(r), Some((a, b))) = (&saved.recent, young) {
+            answer.extend(r.bars.range(start..=end).filter(|(t, _)| (a..=b).contains(*t)).map(|(t, b)| (*t, *b)));
+        }
+        let from_cache = answer.len();
         let mut loaded = Loaded { from_cache, ..Default::default() };
         let mut fresh: BTreeMap<i64, Bar> = BTreeMap::new();
         let mut failure = None;
@@ -204,6 +252,18 @@ impl Registry {
                         if a <= settled {
                             saved.ranges.push((a, b.min(settled)));
                         }
+                        if b > settled {
+                            let from = a.max(settled.saturating_add(1));
+                            let sent = fresh.range(from..=b).map(|(t, bar)| (*t, *bar));
+                            match &mut saved.recent {
+                                // Joined to what was there: it stays as old as its oldest part.
+                                Some(r) if from <= r.to.saturating_add(reuse) && b.saturating_add(1) >= r.from => {
+                                    (r.from, r.to) = (r.from.min(from), r.to.max(b));
+                                    r.bars.extend(sent);
+                                }
+                                _ => saved.recent = Some(Recent { from, to: b, at: now, bars: sent.collect() }),
+                            }
+                        }
                     }
                     Err(e) => {
                         failure = Some(e);
@@ -212,8 +272,7 @@ impl Registry {
                 }
             }
         }
-        // The answer: saved bars where the saved ranges cover, fetched bars for the rest.
-        let mut answer: BTreeMap<i64, Bar> = saved.bars.range(start..=end).filter(|(t, _)| saved.covers(**t)).map(|(t, b)| (*t, *b)).collect();
+        // The answer: the bars that were here, and the fetched ones for the rest.
         answer.extend(fresh.iter().map(|(t, b)| (*t, *b)));
         if changed {
             saved.ranges = merge_ranges(std::mem::take(&mut saved.ranges));

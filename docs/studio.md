@@ -119,8 +119,10 @@ you set for it there. Nothing is built in.
 what is saved and asks the provider only for what is missing, so running the
 same backtest again needs no request and gives the same bars and the same
 result. Ranges that had no bars (weekends, holidays) are remembered too. Bars
-from the last day (or the last two bars, for larger sizes) are always fetched
-again, since they may still change. Saved history stops counting when you edit
+from the last day (or the last two bars, for larger sizes) may still change, so
+they are only reused for one bar, at most 15 minutes: the strategies of a
+comparison get the same prices and the provider is asked once. After that they
+are fetched again. Saved history stops counting when you edit
 the provider's mapping (other than its description) or point it at another
 address, and it is deleted with the provider. Tick **Fetch again** to replace
 it. Up to 200,000 bars are kept per provider, symbol and size. Saved history
