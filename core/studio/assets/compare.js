@@ -14,8 +14,9 @@ async function openCompare() {
       $('cmp-start').value = `${now.getFullYear() - 4}-01-01`;
       // A week ago: finished days stay saved, so each strategy doesn't download them again.
       $('cmp-end').value = day(new Date(now.getTime() - 6 * 86400000));
-      await compareProviders();
     }
+    // Every time: a key may have been added in Settings since the last look.
+    await compareProviders();
     await loadFiles();
     compareList();
   } catch (e) {
@@ -25,11 +26,29 @@ async function openCompare() {
 
 async function compareProviders() {
   const sel = $('cmp-provider');
+  const before = sel.options.length ? sel.value : null;
   let providers = [];
-  try { providers = (await api('GET', '/api/data-providers')).providers || []; } catch (e) { /* synthetic still works */ }
+  let failed = '';
+  try { providers = (await api('GET', '/api/data-providers')).providers || []; } catch (e) { failed = `The data providers could not be listed: ${e.message}`; }
   sel.textContent = '';
-  for (const p of providers.filter((x) => x.history && x.ready)) sel.append(el('option', { value: p.name, textContent: p.name }));
+  const why = [];
+  // One that can't be used stays in the list, greyed out, with the reason under the box.
+  // A mapping that can't be read has no address and no history to speak of; it is listed too.
+  for (const p of providers.filter((x) => x.history || !x.hosts.length)) {
+    const usable = p.history && p.ready;
+    sel.append(el('option', { value: p.name, textContent: usable ? p.name : `${p.name} (not ready)`, disabled: !usable }));
+    if (usable) continue;
+    const key = p.keys.find((k) => !k.origin && k.note);
+    why.push(`${p.name}: ${(key && key.note) || p.error || 'not ready'}`);
+  }
   sel.append(el('option', { value: '', textContent: 'Made-up prices (for trying it out)' }));
+  const ready = [...sel.options].filter((o) => !o.disabled);
+  // Keep the choice made before, but leave made-up prices once real ones become usable.
+  sel.value = before && ready.some((o) => o.value === before) ? before : ready[0].value;
+  if (failed) why.push(failed);
+  else if (!providers.some((x) => x.history)) why.push('No provider with price history is set up yet. Import one in Settings.');
+  $('cmp-provider-why').textContent = why.join('\n');
+  $('cmp-provider-why').hidden = !why.length;
   compareDates();
 }
 

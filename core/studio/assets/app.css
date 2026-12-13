@@ -369,6 +369,7 @@ td.st-filled { color: var(--good); } td.st-rejected, td.st-canceled, td.st-expir
 .cmp-good { color: var(--good); }
 .cmp-bad { color: var(--bad); }
 #cmp-notes { white-space: pre-line; margin-top: 10px; }
+#cmp-provider-why { white-space: pre-line; margin-top: 8px; }
 @media (max-width: 800px) { .compare { grid-template-columns: 1fr; overflow: auto; } .cmp-side { max-height: 240px; } }
 #cmp-table th:first-child, #cmp-table td:first-child { text-align: left; }
 
