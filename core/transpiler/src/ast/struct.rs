@@ -300,18 +300,6 @@ impl Compile for Struct {
                     .push((ns.nid.borrow().current().clone(), Definition::Fn(Func::Cons(init))));
             }
 
-            if is_model {
-                let mut state_fn = Fn::default();
-                state_fn.ident = Token::from("__save_state");
-                state_fn.args.push((Token::from("filepath"), Type::Prim(Token::from("const char*"))));
-                state_fn.ret = Type::Void;
-                s.scope.defs.push((ns.nid.borrow().current().clone(), Definition::Fn(Func::Fn(state_fn.clone()))));
-
-                state_fn.ident = Token::from("__load_state");
-                s.scope.defs.push((ns.nid.borrow().current().clone(), Definition::Fn(Func::Fn(state_fn))));
-                // TODO: Add the code block for both functions
-            }
-
             Ok(if is_model {
                 Definition::Model(s)
             } else {
@@ -419,6 +407,18 @@ impl Compile for Struct {
         }
 
         lines = lines << "public:" << NewLine;
+        if self.is_model {
+            // The machine's own variables, for snapshots (parameters come from the launch).
+            let params: Vec<String> = self.extract_params().iter().map(|v| v.ident.as_str().to_owned()).collect();
+            let members: Vec<String> = self.scope.defs.iter().filter_map(|(_, d)| match d {
+                Definition::Var(v) if !v.ty.is_static() && !v.ty.is_pub() && !v.val_is_signal && !v.is_directive && !params.iter().any(|p| p == v.ident.as_str()) => Some(v.ident.as_str().to_owned()),
+                _ => None,
+            }).collect();
+            for (name, ty, call) in [("__save_members", "sml::snapshot::Writer &__s", "__s"), ("__load_members", "const sml::snapshot::Reader &__s", "__s")] {
+                let body: String = members.iter().map(|m| format!("{call}.var(\"{m}\", {m});\n")).collect();
+                lines = lines << format!("void {name}({ty}) override {{\n{body}}}\n").as_str();
+            }
+        }
         if self.is_model {
             lines = lines << "static __contents::machine __get_contents() {" << NewLine
                     << "__contents::machine machine(\"" << self.scope.nid.as_str() << "::" << &self.ident << "\");" << NewLine

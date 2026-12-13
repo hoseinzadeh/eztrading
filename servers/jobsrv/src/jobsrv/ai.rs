@@ -107,6 +107,7 @@ pub struct EngineHooks {
     run_id: Option<RunIdFn>,
     capital: Option<CapitalFn>,
     book: Option<super::perf::BookFn>,
+    state: Option<super::state::StateHooks>,
 }
 
 impl EngineHooks {
@@ -130,7 +131,16 @@ impl EngineHooks {
         if let Some(p) = sym(b"ezt_set_fill_hook\0") {
             std::mem::transmute::<*mut c_void, SetFillFn>(p)(Some(super::perf::collect_fill), std::ptr::null_mut());
         }
+        let state = || {
+            Some(super::state::StateHooks {
+                next: std::mem::transmute::<*mut c_void, super::state::NextFn>(sym(b"ezt_next_snapshot\0")?),
+                snapshot: std::mem::transmute::<*mut c_void, super::state::SnapshotFn>(sym(b"ezt_machine_snapshot\0")?),
+                history_save: std::mem::transmute::<*mut c_void, super::state::HistorySaveFn>(sym(b"ezt_history_save\0")?),
+                history_load: std::mem::transmute::<*mut c_void, super::state::HistoryLoadFn>(sym(b"ezt_history_load\0")?),
+            })
+        };
         EngineHooks {
+            state: state(),
             capital: sym(b"ezt_next_capital\0").map(|p| std::mem::transmute::<*mut c_void, CapitalFn>(p)),
             book: sym(b"ezt_machine_book\0").map(|p| std::mem::transmute::<*mut c_void, super::perf::BookFn>(p)),
             run_id: sym(b"ezt_next_run_id\0").map(|p| std::mem::transmute::<*mut c_void, RunIdFn>(p)),
@@ -169,6 +179,11 @@ impl EngineHooks {
     /// The runtime's reader of a bot's account.
     pub fn book(&self) -> Option<super::perf::BookFn> {
         self.book
+    }
+
+    /// The plugin can save and load a bot's state.
+    pub fn state(&self) -> Option<super::state::StateHooks> {
+        self.state
     }
 
     /// Gives the next machine built on this thread its starting capital.

@@ -10,6 +10,7 @@
 #include <account.h>
 #include <contents.h>
 #include <sml.h>
+#include <snapshot.h>
 #include <sstream>
 #include <type_traits>
 #include <utility>
@@ -34,9 +35,17 @@ namespace sml {
         std::atomic<double> bar_secs_{0.0};
         std::atomic<unsigned> run_id_{0};
         Book book_;
+        // What the bot's state was after each process's latest wake (see snapshot.h).
+        mutable std::mutex snap_m_;
+        std::map<std::string, snapshot::Entry> snap_, restore_;
+        std::map<std::string, double> held_;
+        double cash_ = 0;
+        bool members_restored_ = false;
+        std::atomic<unsigned long long> snap_version_{0};
     public:
         /// Takes the settings the host prepared for the next run on this thread (`ezt_next_machine`).
         machine();
+        void load_snapshot(const std::string &text);
         machine(const machine &) = delete;
         machine &operator=(const machine &) = delete;
         virtual ~machine() = default;
@@ -78,6 +87,19 @@ namespace sml {
         /// This run's holdings and cash (what `account.buy`/`sell` change).
         Book &book() { return book_; }
 
+        /// The machine's own variables, saved with the processes (generated per strategy).
+        virtual void __save_members(snapshot::Writer &) {}
+        virtual void __load_members(const snapshot::Reader &) {}
+        /// What the process `key` had saved, to be loaded before its first wake. The first
+        /// process to ask also restores the machine's variables.
+        snapshot::Reader restored(const std::string &key);
+        /// Called after a wake: keeps the process's state together with the machine's
+        /// variables, cash and positions as they are now.
+        void commit(const std::string &key, const snapshot::Writer &process);
+        /// The state as text, and how many wakes it includes (unchanged: nothing new to save).
+        std::string snapshot_text() const;
+        unsigned long long snapshot_version() const { return snap_version_.load(); }
+
         /// The run whose process is running on this thread (null outside a process).
         static machine *current();
         static void bind(machine *m);
@@ -99,6 +121,13 @@ void ezt_machine_set_bar_seconds(sml::machine *m, double seconds);
 /// position (the price is NaN before the first bar) and returns the cash. -1 if the bot has no
 /// tracked account.
 double ezt_machine_book(sml::machine *m, void (*held)(void *ctx, const char *sym, double shares, double price), void *ctx);
+/// The saved state of the next machine built on this thread (from `ezt_machine_snapshot`).
+void ezt_next_snapshot(const char *text);
+/// A bot's state as text, given to `write`; returns how many wakes it includes.
+unsigned long long ezt_machine_snapshot(sml::machine *m, void (*write)(void *ctx, const char *s, size_t n), void *ctx);
+/// The price history indicators read, to carry over to a new build.
+void ezt_history_save(void (*write)(void *ctx, const char *s, size_t n), void *ctx);
+void ezt_history_load(const char *text);
 /// The starting capital of the next machine built on this thread (see `ezt_next_run_id`).
 void ezt_next_capital(double capital);
 /// Called for every fill of a tracked bot: (ctx, bot number, symbol, shares (negative: sold), price, bar time).

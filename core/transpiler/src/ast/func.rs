@@ -301,13 +301,26 @@ impl Compile for ProcFn {
             << "*/" << NewLine;
 
 
-        lines = lines << "char __cache_filepath[128];" << NewLine
-            << "snprintf(__cache_filepath, 128, \"" << ns.replace("::", "_") << &self.func.ident << "_%u\", __run_id);" << NewLine
-            << "__load_state(__cache_filepath);" << NewLine
+        // The process's variables: what a snapshot keeps besides its state.
+        let vars: Vec<Token> = match &self.func.block {
+            Block::Block(statements) => statements.iter().filter_map(|s| match s {
+                Statement::Def(v) if !v.is_directive && !v.ty.is_static() && !v.val_is_signal => Some(v.ident.clone()),
+                _ => None,
+            }).collect(),
+            _ => vec![],
+        };
+        let states: Vec<Token> = self.func.block.states().iter().map(|s| s.ident.clone()).collect();
+        let args: String = self.func.args[1..].iter().map(|(a, _)| format!(", {}", a.as_str())).collect();
+        let load: String = vars.iter().map(|v| format!("__in.var(\"{0}\", {0});\n", v.as_str())).collect();
+        let go: String = states.iter().map(|s| format!("if (__in.state() == \"{0}\") __current_process__->state = __{1}_process_t::{0};\n", s.as_str(), self.func.ident.as_str())).collect();
+        lines = lines << format!("const std::string __key = sml::snapshot::key(\"{}\"{args});\nbool __restored = false;\n", self.func.ident.as_str()).as_str()
             << "while (__current_process__->is_running()) {" << NewLine
+
             <<    "__current_process__->acquire();" << NewLine
             // another process stopped the run while this one waited: hand back and exit
             <<    "if (!__current_process__->is_running()) { __current_process__->notify(); break; }" << NewLine;
+        // Loaded at the first wake, when the machine has been built.
+        lines = lines << format!("if (!__restored) {{\n__restored = true;\nif (auto __in = this->restored(__key)) {{\n{load}{go}}}\n}}\n").as_str();
 
         if let Some(int) = &self.func.interval {
             if !int.is_continual() {
@@ -321,19 +334,23 @@ impl Compile for ProcFn {
         for state in self.func.block.states() {
             lines += state.source(self.func.ident.as_str());
         }
+        let named: String = states.iter().map(|s| format!("case __{1}_process_t::{0}: __out.state(\"{0}\"); break;\n", s.as_str(), self.func.ident.as_str())).collect();
+        let keep: String = vars.iter().map(|v| format!("__out.var(\"{0}\", {0});\n", v.as_str())).collect();
+        let commit = format!("{{\nsml::snapshot::Writer __out;\nswitch (__current_process__->state) {{\n{named}}}\n{keep}this->commit(__key, __out);\n}}\n");
         let catch = format!(
             "}} catch (const sml::NoHistory &) {{\n}} catch (const std::exception &__e) {{\nsml::report(\"process {}\", __e.what());\n__current_process__->stop();\nthis->fail(__e.what());\n}}\n",
             self.func.ident.as_str()
         );
         if resubmit {
             lines << "}" << NewLine << catch.as_str()
+                << commit.as_str()
                 << "__current_process__->resubmit();" << NewLine
                 << "}" << NewLine
                 << catch.as_str()
                 << "}"
         } else {
             lines << "}" << NewLine << catch.as_str()
-                << "__save_state(__cache_filepath); // TODO: store all variables into a file" << NewLine
+                << commit.as_str()
                 << "__current_process__->notify();" << NewLine
                 << "}" << NewLine
                 << catch.as_str()

@@ -1,4 +1,6 @@
 use clap::Parser;
+use com::libc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use com::{net::Server, status::Status};
 
 mod jobsrv;
@@ -42,6 +44,7 @@ struct Args {
 
 fn main() -> Result<(), Status> {
     let args = Args::parse();
+    save_state_on_stop(args.db.config()?);
     let mut jobsrv = jobsrv::JobSrv::new(
         args.sch_lib,
         &args.datasrv,
@@ -55,4 +58,22 @@ fn main() -> Result<(), Status> {
     jobsrv.start();
 
     Ok(())
+}
+
+/// On `SIGTERM` or `SIGINT` (a stop or an upgrade): write every bot's state, then exit.
+fn save_state_on_stop(db: com::db::DbConfig) {
+    static STOP: AtomicBool = AtomicBool::new(false);
+    extern "C" fn ask_to_stop(_: libc::c_int) {
+        STOP.store(true, Ordering::SeqCst);
+    }
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        unsafe { libc::signal(signal, ask_to_stop as extern "C" fn(libc::c_int) as libc::sighandler_t) };
+    }
+    std::thread::spawn(move || {
+        while !STOP.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        jobsrv::state::flush(&db, true);
+        std::process::exit(0);
+    });
 }

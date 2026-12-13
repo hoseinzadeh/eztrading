@@ -14,6 +14,7 @@
 #include <shared_mutex>
 #include <tuple>
 #include <unordered_map>
+#include <sstream>
 
 namespace sml {
 
@@ -51,6 +52,7 @@ struct Pending {
 thread_local Pending pending;
 thread_local unsigned pending_run = 0;
 thread_local double pending_capital = 0;
+thread_local std::string pending_snapshot;
 thread_local machine *bound = nullptr;
 } // namespace
 
@@ -59,6 +61,10 @@ machine::machine() {
     pending_run = 0;
     if (pending_capital > 0) book_.open(pending_capital);
     pending_capital = 0;
+    if (!pending_snapshot.empty()) {
+        load_snapshot(pending_snapshot);
+        pending_snapshot.clear();
+    }
     if (pending.set) {
         ask_ = pending.ask;
         ask_ctx_ = pending.ctx;
@@ -66,6 +72,82 @@ machine::machine() {
         bar_secs_.store(pending.bar_secs > 0 ? pending.bar_secs : 0.0);
         pending = Pending{};
     }
+}
+
+// Lines of `proc <key>`, `state <name>`, `var <name> <value>` (tab separated), then the account.
+void machine::load_snapshot(const std::string &text) {
+    std::istringstream in(text);
+    std::string line, key;
+    while (std::getline(in, line)) {
+        const size_t a = line.find('\t');
+        if (a == std::string::npos) continue;
+        const std::string what = line.substr(0, a), rest = line.substr(a + 1);
+        const size_t b = rest.find('\t');
+        const std::string first = snapshot::unescape(rest.substr(0, b));
+        const std::string second = b == std::string::npos ? std::string() : snapshot::unescape(rest.substr(b + 1));
+        if (what == "proc") {
+            key = first;
+            restore_[key];
+        } else if (what == "state") {
+            restore_[key].state = first;
+        } else if (what == "var") {
+            restore_[key].vars[first] = second;
+        } else if (what == "cash") {
+            std::lock_guard<std::mutex> lock(book_.m);
+            book_.tracked = true;
+            book_.cash = cash_ = std::strtod(first.c_str(), nullptr);
+        } else if (what == "pos") {
+            std::lock_guard<std::mutex> lock(book_.m);
+            const double shares = std::strtod(second.c_str(), nullptr);
+            book_.positions[first].shares = (float)shares;
+            held_[first] = shares;
+        }
+    }
+    // A process that has not woken again keeps what it had.
+    snap_ = restore_;
+}
+
+snapshot::Reader machine::restored(const std::string &key) {
+    std::lock_guard<std::mutex> lock(snap_m_);
+    if (!members_restored_) {
+        members_restored_ = true;
+        auto members = restore_.find("");
+        if (members != restore_.end()) __load_members(snapshot::Reader{&members->second});
+    }
+    auto found = restore_.find(key);
+    return snapshot::Reader{found == restore_.end() ? nullptr : &found->second};
+}
+
+void machine::commit(const std::string &key, const snapshot::Writer &process) {
+    snapshot::Writer members;
+    __save_members(members);
+    std::map<std::string, double> held;
+    double cash = 0;
+    {
+        std::lock_guard<std::mutex> lock(book_.m);
+        cash = book_.cash;
+        for (auto &[sym, pos] : book_.positions)
+            if (pos.shares != 0) held[sym] = pos.shares;
+    }
+    std::lock_guard<std::mutex> lock(snap_m_);
+    snap_[key] = process.entry;
+    snap_[""] = std::move(members.entry);
+    held_ = std::move(held);
+    cash_ = cash;
+    snap_version_++;
+}
+
+std::string machine::snapshot_text() const {
+    std::lock_guard<std::mutex> lock(snap_m_);
+    std::string out = "ezt-snapshot\t1\n";
+    out += "cash\t" + snapshot::num_text(cash_) + "\n";
+    for (auto &[sym, shares] : held_) out += "pos\t" + snapshot::escape(sym) + "\t" + snapshot::num_text(shares) + "\n";
+    for (auto &[key, entry] : snap_) {
+        out += "proc\t" + snapshot::escape(key) + "\n";
+        if (!entry.state.empty()) out += "state\t" + snapshot::escape(entry.state) + "\n";
+        for (auto &[name, value] : entry.vars) out += "var\t" + snapshot::escape(name) + "\t" + snapshot::escape(value) + "\n";
+    }
+    return out;
 }
 
 machine *machine::current() { return bound; }
@@ -625,6 +707,49 @@ void record_bar(const std::string &sym, int64_t ts, double open, double high, do
         s.bars.push_back(bar);
     }
     mk.bar = std::max(mk.bar, (long long)s.bars.size() - 1);
+}
+
+/// The latest bars of every symbol: `symbol ts open high low close volume`, tab separated.
+std::string save_bars(size_t keep) {
+    auto &mk = market();
+    std::shared_lock lock(mk.m);
+    std::string out;
+    for (auto &[sym, s] : mk.series) {
+        for (size_t i = s.bars.size() > keep ? s.bars.size() - keep : 0; i < s.bars.size(); i++) {
+            const Bar &b = s.bars[i];
+            out += snapshot::escape(sym) + "\t" + std::to_string(b.ts);
+            for (double v : {b.open, b.high, b.low, b.close, b.volume}) out += "\t" + snapshot::num_text(v);
+            out += "\n";
+        }
+    }
+    return out;
+}
+
+/// Puts saved bars before whatever has arrived since.
+void load_bars(const std::string &text) {
+    std::unordered_map<std::string, std::vector<Bar>> saved;
+    std::istringstream in(text);
+    std::string line;
+    while (std::getline(in, line)) {
+        std::istringstream cells(line);
+        std::string sym, ts, v[5];
+        std::getline(cells, sym, '\t');
+        std::getline(cells, ts, '\t');
+        for (auto &x : v) std::getline(cells, x, '\t');
+        saved[snapshot::unescape(sym)].push_back(Bar{std::strtoll(ts.c_str(), nullptr, 10), std::strtod(v[0].c_str(), nullptr), std::strtod(v[1].c_str(), nullptr),
+                                                     std::strtod(v[2].c_str(), nullptr), std::strtod(v[3].c_str(), nullptr), std::strtod(v[4].c_str(), nullptr)});
+    }
+    auto &mk = market();
+    std::unique_lock lock(mk.m);
+    for (auto &[sym, bars] : saved) {
+        Series &s = mk.series[sym];
+        for (const Bar &b : s.bars)
+            if (bars.empty() || b.ts > bars.back().ts) bars.push_back(b);
+        if (bars.size() <= s.bars.size()) continue; // already holds as much
+        s.bars = std::move(bars);
+        s.memo.clear();
+        mk.bar = std::max(mk.bar, (long long)s.bars.size() - 1);
+    }
 }
 
 void reset_bars() {
@@ -1191,6 +1316,18 @@ TickerAt bars_ago(const Signal<Ticker> &ticker, long long offset) {
 
 extern "C" void ezt_next_capital(double capital) { sml::pending_capital = capital; }
 
+extern "C" void ezt_next_snapshot(const char *text) { sml::pending_snapshot = text ? text : ""; }
+
+extern "C" unsigned long long ezt_machine_snapshot(sml::machine *m, void (*write)(void *, const char *, size_t), void *ctx) {
+    if (!m) return 0;
+    const unsigned long long version = m->snapshot_version();
+    if (write) {
+        const std::string text = m->snapshot_text();
+        write(ctx, text.data(), text.size());
+    }
+    return version;
+}
+
 extern "C" void ezt_set_fill_hook(void (*fn)(void *, unsigned, const char *, double, double, long long), void *ctx) {
     auto &h = sml::hooks();
     std::lock_guard<std::mutex> lock(h.m);
@@ -1211,4 +1348,13 @@ extern "C" double ezt_machine_book(sml::machine *m, void (*held)(void *, const c
         if (held) held(ctx, sym.c_str(), pos.shares, price);
     }
     return b.cash;
+}
+
+extern "C" void ezt_history_save(void (*write)(void *, const char *, size_t), void *ctx) {
+    const std::string text = sml::save_bars(2000);
+    write(ctx, text.data(), text.size());
+}
+
+extern "C" void ezt_history_load(const char *text) {
+    if (text) sml::load_bars(text);
 }

@@ -17,6 +17,7 @@ use std::{collections::{HashMap, HashSet}, fs::OpenOptions, io::Write, net::Sock
 pub mod ai;
 mod logs;
 mod perf;
+pub mod state;
 pub mod sch;
 
 pub struct Plugin {
@@ -341,6 +342,12 @@ impl JobSrv {
                     plugin.hooks.prepare(&ai, options);
                     plugin.hooks.number(run_id);
                     plugin.hooks.capital(options.capital());
+                    let saving = plugin.hooks.state();
+                    match saving {
+                        Some(hooks) if state::restore(&self.db_config, run_id, hooks) => println!("Bot {run_id} carries on from its saved state"),
+                        Some(_) => {}
+                        None => println!("Bot {run_id}: built before state was saved, so it starts fresh after a restart (deploy it again to change that)"),
+                    }
                     let handle = unsafe {
                         self.api.launch_machine(
                             plugin.api.handle,
@@ -353,6 +360,9 @@ impl JobSrv {
                     if let Err(e) = sch.add_machine(handle) {
                         self.ai.retire(ai);
                         return Err(e);
+                    }
+                    if let Some(hooks) = saving {
+                        state::watch(&self.db_config, run_id, handle, hooks);
                     }
                     if let Some(book) = plugin.hooks.book().filter(|_| plugin.hooks.tracks_accounts()) {
                         perf::start(&self.db_config, run_id, user_id, &plugin.name, machine.name.as_str(), options.capital(), handle, book);
@@ -427,6 +437,7 @@ impl JobSrv {
     }
 
     pub fn stop(&mut self, run_id: u32) -> Result<(), Status> {
+        state::forget(&self.db_config, run_id, true);
         self.stop_running(run_id)?;
         self.db.remove_bot(run_id)?;
         BotOptions::remove(self.db.as_mut(), run_id)
@@ -455,6 +466,7 @@ impl JobSrv {
         let Some(run) = self.runs.remove(&run_id) else {
             return Err(failed!(format!("No bot {run_id} is running on this server")));
         };
+        state::forget(&self.db_config, run_id, false);
         perf::finish(&self.db_config, run_id);
         println!("Stopping bot {run_id} for user {} (machine {} from plugin {})", run.user_id, run.machine_name.trim_end_matches('\0'), run.plugin_id);
         unsafe { self.api.stop_machine(run.handle) };

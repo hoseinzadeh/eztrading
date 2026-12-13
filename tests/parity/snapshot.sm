@@ -1,0 +1,50 @@
+// A bot restarted from a snapshot must carry on exactly as if it had never stopped: states,
+// variables, cash, positions and the price history indicators read.
+use std::*;
+
+machine Keeper {
+    param sym: Symbol = "TEST" as "Symbol";
+    param account: Account = SandBox as "Brokerage Account";
+
+    init { launch (trade(sym), WAIT); }
+
+    process trade(sym: Symbol) {
+        let low: float = 0.0;
+        let high: float = 0.0;
+        let held: float = 0.0;
+        let trades: int = 0;
+        let spent: float = 0.0;
+
+        state WAIT: goto HOLD on held > 0 {
+            let price = Tickers[sym].close;
+            if low == 0 || price < low {
+                low = price;
+            } else if price >= low * 1.03 {
+                let shares = floor(account.cash() * 0.5 / price);
+                if shares > 0 {
+                    account.buy(sym, shares);
+                    held = shares;
+                    high = price;
+                    trades = trades + 1;
+                    spent = spent + shares * price;
+                    printf("buy %.0f at %.2f, trade %d, cash %.2f", shares, price, trades, account.cash());
+                }
+            }
+        }
+
+        state HOLD: goto WAIT on held == 0 {
+            let price = Tickers[sym].close;
+            if price > high {
+                high = price;
+            }
+            if price <= high * 0.97 {
+                account.sell(sym, held);
+                trades = trades + 1;
+                printf("sell %.0f at %.2f, spent %.2f, trade %d, equity %.2f", held, price, spent, trades, account.equity());
+                printf("highest of 20: %.2f, five back: %.2f", Tickers[sym].highest(20), Tickers[sym][-5].close);
+                held = 0.0;
+                low = price;
+            }
+        }
+    }
+}
