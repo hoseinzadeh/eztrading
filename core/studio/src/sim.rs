@@ -1780,6 +1780,9 @@ pub struct Engine {
     detail: Arc<Detail>,
     initial_cash: f64,
     clock: Clock,
+    /// Bars of past prices given with [`Engine::seed`] before the first real step: the strategy can
+    /// read them (averages, highs) but never woke on them, and returns are measured after them.
+    warmup: usize,
 }
 
 /// A quote's usable price: the last trade, else the middle of bid and ask.
@@ -1894,7 +1897,7 @@ impl Engine {
         }
         let rec = Recording { series: vec![vec![]; instances.len()], peak: f64::MIN, ..Default::default() };
         let primary = market.symbols()[0].clone();
-        Ok(Engine { strategy, machine_idx, market, st, instances, rec, primary, detail: cfg.detail.clone(), initial_cash: cfg.initial_cash, clock: Clock::Bars })
+        Ok(Engine { strategy, machine_idx, market, st, instances, rec, primary, detail: cfg.detail.clone(), initial_cash: cfg.initial_cash, clock: Clock::Bars, warmup: 0 })
     }
 
     fn machine(&self) -> &Machine {
@@ -1911,6 +1914,42 @@ impl Engine {
 
     pub fn bar_count(&self) -> usize {
         self.market.len()
+    }
+
+    /// How many of [`Engine::bar_count`]'s bars are past prices given with [`Engine::seed`].
+    pub fn warmup_bars(&self) -> usize {
+        self.warmup
+    }
+
+    /// Adds one bar of past prices before the first real step. The strategy can read it (a moving
+    /// average, a recent high) but no process wakes on it and nothing is traded, so a strategy that
+    /// needs 50 days of history can act on its first live bar instead of 50 days later. Its equity is
+    /// the starting cash, and returns (the strategy's and buy-and-hold's) are measured from the first
+    /// real bar.
+    pub fn seed(&mut self, bars: &BTreeMap<String, Bar>) -> Result<(), SimError> {
+        if self.market.len() > self.warmup {
+            return Err(plain("past prices can only be added before the first bar is processed"));
+        }
+        for sym in self.market.series.keys() {
+            match bars.get(sym) {
+                None => return Err(plain(format!("the past prices have no bar for {sym}"))),
+                Some(b) if !(b.close.is_finite() && b.close > 0.0) => return Err(plain(format!("{sym}: invalid close price {} in the past prices", b.close))),
+                _ => {}
+            }
+        }
+        for (sym, series) in self.market.series.iter_mut() {
+            series.push(bars[sym].clone());
+        }
+        for (k, inst) in self.instances.iter().enumerate() {
+            self.rec.series[k].push(inst.state);
+        }
+        let rec = &mut self.rec;
+        rec.peak = rec.peak.max(self.initial_cash);
+        rec.equity.push(self.initial_cash);
+        rec.drawdown_pct.push(0.0);
+        rec.position.push(0.0);
+        self.warmup += 1;
+        Ok(())
     }
 
     pub fn bar_secs(&self) -> f64 {
@@ -2156,20 +2195,21 @@ impl Engine {
         let each = self.initial_cash / self.market.series.len().max(1) as f64;
         let mut total = vec![0.0; self.market.len()];
         for bars in self.market.series.values() {
-            let first = bars.first().map_or(1.0, |b| b.close);
-            for (t, b) in total.iter_mut().zip(bars) {
-                *t += each / first * b.close;
+            // bought on the first real bar; past prices given with `seed` only count as cash
+            let first = bars.get(self.warmup).map_or(1.0, |b| b.close);
+            for (i, (t, b)) in total.iter_mut().zip(bars).enumerate() {
+                *t += if i < self.warmup { each } else { each / first * b.close };
             }
         }
         total
     }
 
     pub fn stats(&self) -> Stats {
-        let n = self.market.len().max(1);
+        let n = (self.market.len() - self.warmup).max(1);
         let equity = self.rec.equity.last().copied().unwrap_or(self.initial_cash);
         let buy_hold_final = self.buy_hold().last().copied().unwrap_or(self.initial_cash);
         Stats {
-            bars: self.market.len(),
+            bars: self.market.len() - self.warmup,
             initial_cash: self.initial_cash,
             final_equity: equity,
             total_return_pct: (equity / self.initial_cash - 1.0) * 100.0,

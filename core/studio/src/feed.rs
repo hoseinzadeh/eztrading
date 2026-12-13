@@ -246,6 +246,10 @@ pub trait Feed: Send {
     fn next(&mut self) -> Poll;
     /// Fast-forwards over `n` bars that were already delivered before a restart.
     fn skip(&mut self, n: usize);
+    /// Delivers only bars that start after `time` (Unix seconds): the newest bar the deployment
+    /// already has. Only feeds of finished bars from a market-data provider use it; this is
+    /// exact where [`Feed::skip`] has to guess that the newest bar was applied.
+    fn resume_after(&mut self, _time: i64) {}
 }
 
 /// One price pushed by a stream.
@@ -274,6 +278,12 @@ impl Opened {
     pub fn skip(&mut self, n: usize) {
         if let Opened::Polled(f) = self {
             f.skip(n);
+        }
+    }
+
+    pub fn resume_after(&mut self, time: i64) {
+        if let Opened::Polled(f) = self {
+            f.resume_after(time);
         }
     }
 }
@@ -486,6 +496,41 @@ impl DataFeed {
     }
 }
 
+/// The most past bars a deployment can start with ([`past_bars`]).
+pub const MAX_WARMUP_BARS: usize = 1000;
+
+/// The last `n` finished bars of `size` for each symbol from a market-data provider, oldest first,
+/// keeping only the times every symbol has. Used to give a new deployment the history its strategy
+/// needs (a 50-day average, say) so it can act on its first live bar.
+pub fn past_bars(reg: &Registry, provider: &str, symbols: &[String], size: BarSize, n: usize, now: i64) -> Result<Vec<BTreeMap<String, Bar>>, String> {
+    if n == 0 {
+        return Ok(vec![]);
+    }
+    if n > MAX_WARMUP_BARS {
+        return Err(format!("at most {MAX_WARMUP_BARS} past bars"));
+    }
+    let source = reg.open(provider).map_err(|e| e.message)?;
+    if source.spec().plan(&size).is_none() {
+        return Err(format!("{provider} cannot provide {size} bars"));
+    }
+    // Ask for a longer span than `n` bars: markets close at night and at weekends.
+    let ask = n * 2 + 10;
+    let mut by_time: BTreeMap<i64, BTreeMap<String, Bar>> = BTreeMap::new();
+    for sym in symbols {
+        let h = source.latest(sym, &size, ask, now).map_err(|e| format!("past prices of {sym}: {}", e.message))?;
+        for b in h.bars.iter().filter(|b| size.next(b.time) <= now && b.close.is_finite() && b.close > 0.0) {
+            by_time.entry(b.time).or_default().insert(sym.clone(), Bar { label: market::iso_timestamp(b.time), open: b.open, high: b.high, low: b.low, close: b.close, volume: b.volume });
+        }
+    }
+    let mut all: Vec<BTreeMap<String, Bar>> = by_time.into_values().filter(|m| m.len() == symbols.len()).collect();
+    if all.is_empty() {
+        return Err(format!("{provider} returned no past {size} bars that every symbol has"));
+    }
+    // Fewer than asked for is the caller's to report (a young listing, a short sandbox history).
+    let keep = all.len().min(n);
+    Ok(all.split_off(all.len() - keep))
+}
+
 fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
@@ -503,6 +548,13 @@ impl Feed for DataFeed {
         // mode, skip the bar that was newest at restart so it is not applied twice.
         if n > 0 {
             self.resumed = true;
+        }
+    }
+
+    fn resume_after(&mut self, time: i64) {
+        if self.bar_size.is_some() {
+            self.last = Some(time);
+            self.resumed = false;
         }
     }
 }
@@ -686,6 +738,11 @@ mod tests {
         let mut g = open_with(&spec, 60.0, None, Some(&reg)).unwrap();
         g.skip(4);
         assert!(matches!(g.next(), Poll::Wait));
+        // Resuming after a known bar delivers the next one, even if it finished in the meantime.
+        let mut h = open_with(&spec, 60.0, None, Some(&reg)).unwrap();
+        h.resume_after((now() - 86_400) / 60 * 60 - 60);
+        assert!(matches!(h.next(), Poll::Bars(_)), "the newer bar comes");
+        assert!(matches!(h.next(), Poll::Wait));
         // Sizes the provider can build from what it serves are fine; others are refused up front.
         assert!(open_with(&data(&["AAPL"], Some("3min")), 180.0, None, Some(&reg)).is_ok());
         let e = open_with(&data(&["AAPL"], Some("90s")), 90.0, None, Some(&reg)).err().unwrap();

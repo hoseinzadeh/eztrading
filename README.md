@@ -78,6 +78,9 @@ cargo run -p studio          # then open http://127.0.0.1:8787
 *Synthetic data, for illustration.* Details: [docs/studio.md](docs/studio.md) and
 [docs/live.md](docs/live.md).
 
+To try a strategy on real (delayed) prices with practice money only, in Tradier's sandbox, and
+follow its results for weeks, see [docs/paper-trading.md](docs/paper-trading.md).
+
 ## What is in the repository
 
 | Path | What it is |

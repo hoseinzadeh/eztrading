@@ -84,6 +84,16 @@ rate limits and missed polls are not handled specially: a failed poll is logged
 and retried on the next interval, and after 10 failures in a row the deployment
 pauses itself.
 
+### Paper runs
+
+A deployment with `"paper": true` only trades practice money: the simulated account or a
+sandbox (paper) brokerage connection; a real-money connection is refused for orders and prices.
+`"warmup_bars": n` starts it with the last `n` finished bars from its market-data feed, so a
+strategy that needs history acts on its first live bar. Every bar's results are saved in the
+database and shown in the Paper tab (`GET /api/paper`, `GET /api/paper/{id}`,
+`DELETE /api/paper/{id}`). Start Studio with `--paper-only` to make every deployment a paper
+run. See [paper-trading.md](paper-trading.md).
+
 ## Monitor
 
 Select a deployment in the list (status, return, equity, sparkline and the state

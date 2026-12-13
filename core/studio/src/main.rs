@@ -72,8 +72,14 @@ struct Args {
 
     /// Allow deployments to trade through brokerage connections that use real money (environment "live").
     /// Each such deployment additionally needs typed confirmation and order/position value limits.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "paper_only")]
     allow_live: bool,
+
+    /// Paper trading only: every deployment is a paper run, which trades only on the simulated
+    /// account or through a sandbox (paper) connection, never through one whose hosts take real money,
+    /// and saves its results in the database day by day (see docs/paper-trading.md).
+    #[arg(long)]
+    paper_only: bool,
 
     /// Import brokerage mappings and connections from a JSON file (`eztrading-config` format), or
     /// from every .json file in a folder, before starting: into the database with --db-url, into
@@ -206,10 +212,18 @@ async fn main() -> std::io::Result<()> {
     };
     let data = Arc::new(studio::data_store::database(&data_db).map_err(other)?);
     println!("Market-data providers are kept in {}", data.config().describe());
+    // Paper runs keep their results next to the providers: the platform database, or the workspace's own.
+    let results = Arc::new(studio::paper::PaperResults::open(&data_db).map_err(other)?);
+    println!("Paper-trading results are kept in {}", results.describe());
     let live_manager = web::block(move || studio::live::Manager::open_full(&dir, brokers, inference, limits, data))
         .await
         .map_err(other)?
         .map_err(other)?;
+    live_manager.set_results(results);
+    if args.paper_only {
+        live_manager.set_paper_only(true);
+        println!("Paper trading only: every deployment trades on the simulated account or a sandbox connection.");
+    }
     let restored = live_manager.list();
     if !restored.is_empty() {
         let running = restored.iter().filter(|d| d.status == studio::live::Status::Running).count();

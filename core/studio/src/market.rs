@@ -335,6 +335,27 @@ pub fn iso_timestamp(unix_secs: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, (rem % 3600) / 60, rem % 60)
 }
 
+/// The Unix time of a `YYYY-MM-DDTHH:MM:SSZ` label (as [`iso_timestamp`] writes it).
+pub fn parse_iso_timestamp(label: &str) -> Option<i64> {
+    let b = label.as_bytes();
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' || b[19] != b'Z' {
+        return None;
+    }
+    let n = |r: std::ops::Range<usize>| label.get(r)?.parse::<i64>().ok();
+    let (y, m, d, hh, mm, ss) = (n(0..4)?, n(5..7)?, n(8..10)?, n(11..13)?, n(14..16)?, n(17..19)?);
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 60 {
+        return None;
+    }
+    // Days from the civil date (Howard Hinnant's algorithm), the inverse of `civil_from_days`.
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hh * 3600 + mm * 60 + ss)
+}
+
 /// Like `iso_timestamp`, with milliseconds (`2026-12-09T07:00:04.123Z`): labels for steps that
 /// run on each price as it arrives.
 pub fn iso_timestamp_ms(unix_ms: i64) -> String {
@@ -345,6 +366,15 @@ pub fn iso_timestamp_ms(unix_ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn iso_labels_read_back_to_the_same_time() {
+        for t in [0, 951_782_400, 1_797_120_000, 1_797_206_399, 4_102_444_800] {
+            assert_eq!(parse_iso_timestamp(&iso_timestamp(t)), Some(t));
+        }
+        assert_eq!(parse_iso_timestamp("2026-12-11"), None);
+        assert_eq!(parse_iso_timestamp("2026-13-11T00:00:00Z"), None);
+    }
 
     #[test]
     fn aligned_keeps_only_shared_times() {

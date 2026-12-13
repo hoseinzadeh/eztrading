@@ -12,6 +12,7 @@
   <nav class="views" role="tablist" aria-label="Views">
     <button id="view-editor" class="view active" role="tab">Editor</button>
     <button id="view-compare" class="view" role="tab" title="Backtest several strategies side by side">Compare</button>
+    <button id="view-paper" class="view" role="tab" title="Paper trading: practice runs with no real money, tracked over weeks">Paper</button>
     <button id="view-live" class="view" role="tab">Live <span id="live-pill" class="pill" hidden></span></button>
     <button id="view-cluster" class="view" role="tab" hidden>Cluster <span id="cluster-pill" class="pill" hidden></span></button>
     <button id="view-settings" class="view" role="tab" title="Connections, servers, limits and the AI assistant">Settings <span id="settings-pill" class="pill" hidden></span></button>
@@ -283,6 +284,47 @@
   </section>
 </main>
 
+<main id="paper-view" class="compare" hidden>
+  <aside class="cmp-side">
+    <h3>Paper runs</h3>
+    <ul id="pp-runs" class="pp-list"></ul>
+  </aside>
+  <section class="cmp-main">
+    <div class="card">
+      <p class="hint">A paper run trades with practice money only: on Studio's simulated account, or through a sandbox (paper) brokerage connection. Real-money connections are refused. Each day's results are saved, so you can watch it for weeks.</p>
+      <div class="grid">
+        <label>Strategy <select id="pp-strategy"><option value="default">Trend rider (default)</option></select></label>
+        <label class="cmp-wide" title="Separated by commas">Symbols <input id="pp-symbols" value="SPY" spellcheck="false"></label>
+        <label title="Sandbox (paper) connections only">Orders go to <select id="pp-conn"></select></label>
+        <label title="A provider with daily price history">Prices from <select id="pp-provider"></select></label>
+        <label>Starting cash <input id="pp-cash" type="number" min="1" step="any" value="100000"></label>
+        <label title="Past days given to the strategy before it starts, so its averages are ready on day one">Warm-up days <input id="pp-warmup" type="number" min="0" max="1000" value="120"></label>
+        <label title="How often Studio checks for a newly finished day">Check every (seconds) <input id="pp-interval" type="number" min="10" value="300"></label>
+        <label title="Sell everything and pause when the account falls this far from its peak (optional)">Stop at drop (%) <input id="pp-maxdd" type="number" min="0" max="100" step="any" placeholder="none"></label>
+        <label class="cmp-wide">Name <input id="pp-name" placeholder="Optional"></label>
+      </div>
+      <p id="pp-noprov" class="warn-box" hidden>No data provider with daily history is set up. Add one in Settings (for example Tradier with your sandbox token), then come back.</p>
+      <p id="pp-refused" class="hint" hidden></p>
+      <div class="row"><button id="pp-start" class="btn primary">▶ Start paper run</button><span id="pp-msg" class="muted" role="status"></span></div>
+    </div>
+    <div id="pp-detail" hidden>
+      <h2 id="pp-title"></h2>
+      <p id="pp-sub" class="muted"></p>
+      <div id="pp-kpis" class="pp-kpis"></div>
+      <div id="pp-charts">
+        <div class="chart-box cmp-tall"><canvas id="pp-equity"></canvas></div>
+        <div class="chart-box short"><canvas id="pp-dd"></canvas></div>
+      </div>
+      <h3 class="side-h">Open positions</h3>
+      <div class="table-wrap cmp-table-wrap"><table id="pp-positions"><thead><tr><th>Symbol</th><th>Shares</th><th>Average cost</th><th>Value</th></tr></thead><tbody></tbody></table></div>
+      <h3 class="side-h">Trades</h3>
+      <div class="table-wrap cmp-table-wrap"><table id="pp-fills"><thead><tr><th>Day</th><th>Symbol</th><th>Side</th><th>Shares</th><th>Price</th><th>Profit</th></tr></thead><tbody></tbody></table></div>
+      <div class="row"><button id="pp-delete" class="btn" hidden>Delete these results</button></div>
+      <p class="hint">Stop or delete the deployment itself in the Live view; its results stay here. Past and paper results don't predict real-money results.</p>
+    </div>
+  </section>
+</main>
+
 <main id="cluster-view" class="cluster" hidden>
   <div id="cluster-offline" class="warn-box" hidden></div>
   <section class="cluster-grid">
@@ -493,5 +535,6 @@
 <script src="/sml-language.js"></script>
 <script src="/app.js"></script>
 <script src="/compare.js"></script>
+<script src="/paper.js"></script>
 </body>
 </html>

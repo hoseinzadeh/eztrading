@@ -534,6 +534,11 @@ impl Mapping {
         }
     }
 
+    /// Every host of the live (real-money) environment, including any the paper environment shares.
+    pub fn live_hosts(&self) -> Vec<String> {
+        self.environments.live.as_ref().map(|u| std::iter::once(&u.base_url).chain(u.urls.values()).map(|x| host(x)).collect()).unwrap_or_default()
+    }
+
     /// Hosts of the live environment that the paper environment does not also use.
     pub fn live_only_hosts(&self) -> Vec<String> {
         let urls = |e: Option<&EnvUrls>| e.map(|u| std::iter::once(&u.base_url).chain(u.urls.values()).map(|x| host(x)).collect::<Vec<_>>()).unwrap_or_default();

@@ -1153,6 +1153,8 @@ function setView(view) {
   $('live-view').hidden = view !== 'live';
   $('compare-view').hidden = view !== 'compare';
   $('view-compare').classList.toggle('active', view === 'compare');
+  $('paper-view').hidden = view !== 'paper';
+  $('view-paper').classList.toggle('active', view === 'paper');
   $('cluster-view').hidden = view !== 'cluster';
   $('view-cluster').classList.toggle('active', view === 'cluster');
   $('settings-view').hidden = view !== 'settings';
@@ -1161,6 +1163,8 @@ function setView(view) {
   clearTimeout(cluster.timer);
   if (view === 'live') liveLoop(true);
   if (view === 'compare') openCompare();
+  if (view === 'paper') openPaper();
+  else if (typeof paper !== 'undefined') clearTimeout(paper.timer);
   if (view === 'cluster') clusterLoop(true);
   if (view === 'settings') openSettings();
 }
