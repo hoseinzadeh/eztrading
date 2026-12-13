@@ -511,7 +511,7 @@ impl Source {
 const RESERVED: &[&str] = &[
     "if", "else", "for", "in", "machine", "static", "process", "param", "init", "signal", "let", "state", "goto", "on",
     "event", "return", "ref", "top", "fn", "const", "launch", "emit", "attach", "listen", "every", "class", "pub",
-    "use", "mut", "break", "continue", "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "int",
+    "use", "transient", "mut", "break", "continue", "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "int",
     "float", "bool",
 ];
 

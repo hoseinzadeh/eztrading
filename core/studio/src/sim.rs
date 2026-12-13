@@ -2475,6 +2475,26 @@ mod tests {
     }
 
     #[test]
+    fn transient_variables_run_like_any_other() {
+        // `transient` only says what a restarted cluster bot need not keep.
+        let src = r#"
+machine M {
+    param sym: Symbol;
+    transient let bars: int = 0;
+    init { launch (p, A); }
+    process p every 1 day {
+        transient static seen = 0;
+        transient let step: int = 2;
+        listen Tickers[sym];
+        state A: goto A { bars = bars + 1; seen = seen + step; printf("%d %d", bars, seen); }
+    }
+}
+"#;
+        let b = run(src, &[10.0, 11.0, 12.0], Config::default()).unwrap();
+        assert!(b.logs.last().unwrap().ends_with("3 6"), "{:?}", b.logs);
+    }
+
+    #[test]
     fn events_history_indexing_and_statics() {
         let src = r#"
 event rising(const signal ticker: Ticker) {

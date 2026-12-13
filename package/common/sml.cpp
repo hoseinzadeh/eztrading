@@ -31,6 +31,8 @@ struct Hooks {
     std::atomic<double> bar_secs{0.0};
     void (*fill)(void *, unsigned, const char *, double, double, long long) = nullptr;
     void *fill_ctx = nullptr;
+    void (*saved)(void *, unsigned, const char *) = nullptr;
+    void *saved_ctx = nullptr;
 };
 Hooks &hooks() {
     static Hooks h;
@@ -53,6 +55,13 @@ thread_local Pending pending;
 thread_local unsigned pending_run = 0;
 thread_local double pending_capital = 0;
 thread_local std::string pending_snapshot;
+/// What orders did to accounts during the wake running on this thread.
+struct Change {
+    const Book *book;
+    std::string sym;
+    double shares, cash;
+};
+thread_local std::vector<Change> changes;
 thread_local machine *bound = nullptr;
 } // namespace
 
@@ -111,6 +120,14 @@ snapshot::Reader machine::restored(const std::string &key) {
     std::lock_guard<std::mutex> lock(snap_m_);
     if (!members_restored_) {
         members_restored_ = true;
+        {
+            // What is committed starts as the account now, before any process has acted.
+            std::lock_guard<std::mutex> book(book_.m);
+            cash_ = book_.cash;
+            held_.clear();
+            for (auto &[sym, pos] : book_.positions)
+                if (pos.shares != 0) held_[sym] = pos.shares;
+        }
         auto members = restore_.find("");
         if (members != restore_.end()) __load_members(snapshot::Reader{&members->second});
     }
@@ -118,23 +135,43 @@ snapshot::Reader machine::restored(const std::string &key) {
     return snapshot::Reader{found == restore_.end() ? nullptr : &found->second};
 }
 
+// Only this process's own orders go into the committed account: another process of the bot may be
+// part way through a wake, and its orders belong with its variables, at its own commit.
 void machine::commit(const std::string &key, const snapshot::Writer &process) {
+    std::lock_guard<std::mutex> committing(commit_m_);
     snapshot::Writer members;
     __save_members(members);
-    std::map<std::string, double> held;
-    double cash = 0;
+    bool durable = false;
     {
-        std::lock_guard<std::mutex> lock(book_.m);
-        cash = book_.cash;
-        for (auto &[sym, pos] : book_.positions)
-            if (pos.shares != 0) held[sym] = pos.shares;
+        std::lock_guard<std::mutex> lock(snap_m_);
+        auto before = snap_.find(key);
+        durable = process.entry.state != (before == snap_.end() ? std::string() : before->second.state);
+        snap_[key] = process.entry;
+        snap_[""] = std::move(members.entry);
+        for (auto it = changes.begin(); it != changes.end();) {
+            if (it->book != &book_) {
+                ++it;
+                continue;
+            }
+            durable = true;
+            cash_ += it->cash;
+            double &shares = held_[it->sym];
+            shares += it->shares;
+            if (std::abs(shares) < 1e-9) held_.erase(it->sym);
+            it = changes.erase(it);
+        }
+        snap_version_++;
     }
-    std::lock_guard<std::mutex> lock(snap_m_);
-    snap_[key] = process.entry;
-    snap_[""] = std::move(members.entry);
-    held_ = std::move(held);
-    cash_ = cash;
-    snap_version_++;
+    if (!durable) return;
+    auto &h = hooks();
+    void (*fn)(void *, unsigned, const char *);
+    void *ctx;
+    {
+        std::lock_guard<std::mutex> lock(h.m);
+        fn = h.saved;
+        ctx = h.saved_ctx;
+    }
+    if (fn && run_id()) fn(ctx, run_id(), snapshot_text().c_str());
 }
 
 std::string machine::snapshot_text() const {
@@ -831,6 +868,10 @@ bool last_price(const std::string &sym, double &price, int64_t &ts) {
     return std::isfinite(price);
 }
 
+void note_change(const Book &book, const std::string &sym, double shares, double cash) {
+    changes.push_back({&book, sym, shares, cash});
+}
+
 void report_fill(unsigned run, const std::string &sym, double shares, double price, int64_t ts) {
     auto &h = hooks();
     void (*fn)(void *, unsigned, const char *, double, double, long long);
@@ -1320,12 +1361,21 @@ extern "C" void ezt_next_snapshot(const char *text) { sml::pending_snapshot = te
 
 extern "C" unsigned long long ezt_machine_snapshot(sml::machine *m, void (*write)(void *, const char *, size_t), void *ctx) {
     if (!m) return 0;
+    const auto between = m->between_commits();
+    if (!between) return 0; // a commit is under way: it keeps what matters itself
     const unsigned long long version = m->snapshot_version();
     if (write) {
         const std::string text = m->snapshot_text();
         write(ctx, text.data(), text.size());
     }
     return version;
+}
+
+extern "C" void ezt_set_saved_hook(void (*fn)(void *, unsigned, const char *), void *ctx) {
+    auto &h = sml::hooks();
+    std::lock_guard<std::mutex> lock(h.m);
+    h.saved = fn;
+    h.saved_ctx = ctx;
 }
 
 extern "C" void ezt_set_fill_hook(void (*fn)(void *, unsigned, const char *, double, double, long long), void *ctx) {

@@ -36,7 +36,7 @@ fn cxx() -> String {
 }
 
 /// The strategies in tests/parity. They are all built together, before the first test runs.
-const STRATEGIES: [&str; 8] = ["bars_back", "language", "indicators", "ai", "errors", "trend_rider", "per_run", "snapshot"];
+const STRATEGIES: [&str; 9] = ["bars_back", "language", "indicators", "ai", "errors", "trend_rider", "per_run", "snapshot", "snapshot_static"];
 
 /// Where a strategy's source lives: tests/parity, or examples/ for a shipped example.
 fn source(name: &str) -> PathBuf {
@@ -648,8 +648,20 @@ unsafe extern "C" fn keep(ctx: *mut c_void, s: *const c_char, n: usize) {
     (*(ctx as *mut String)).push_str(&String::from_utf8_lossy(text));
 }
 
+/// What the runtime hands the host when a bot's state must not be lost.
+unsafe extern "C" fn on_saved(ctx: *mut c_void, _run: u32, state: *const c_char) {
+    let saved = &*(ctx as *const Mutex<Vec<String>>);
+    saved.lock().unwrap().push(CStr::from_ptr(state).to_string_lossy().into_owned());
+}
+
 /// Runs `machine` on `closes[from..to]` in a fresh copy of the plugin, starting from `saved`.
 fn run_part(so: &Path, machine: &str, closes: &[f64], from: usize, to: usize, saved: Option<&Saved>) -> (Vec<String>, Saved) {
+    let (logs, state, _) = run_part_hooked(so, machine, closes, from, to, saved);
+    (logs, state)
+}
+
+/// [`run_part`], with the states the runtime handed the host along the way.
+fn run_part_hooked(so: &Path, machine: &str, closes: &[f64], from: usize, to: usize, saved: Option<&Saved>) -> (Vec<String>, Saved, Vec<String>) {
     static RUN: AtomicU64 = AtomicU64::new(1000);
     let run = RUN.fetch_add(1, Ordering::SeqCst);
     let copies = std::env::temp_dir().join(format!("ezt-parity-{}", std::process::id()));
@@ -658,15 +670,19 @@ fn run_part(so: &Path, machine: &str, closes: &[f64], from: usize, to: usize, sa
     std::fs::copy(so, &copy).unwrap();
     let lib = Box::leak(Box::new(dlopen::raw::Library::open(&copy).expect("the plugin loads")));
     let out: &'static Output = Box::leak(Box::default());
+    let handed: &'static Mutex<Vec<String>> = Box::leak(Box::default());
     unsafe {
         let set_log: unsafe extern "C" fn(unsafe extern "C" fn(*mut c_void, c_int, *const c_char), *mut c_void) = lib.symbol("ezt_set_log").unwrap();
         set_log(on_log, out as *const Output as *mut c_void);
+        let set_saved: unsafe extern "C" fn(unsafe extern "C" fn(*mut c_void, u32, *const c_char), *mut c_void) = lib.symbol("ezt_set_saved_hook").unwrap();
+        set_saved(on_saved, handed as *const Mutex<Vec<String>> as *mut c_void);
         let set_bar_secs: unsafe extern "C" fn(f64) = lib.symbol("ezt_set_bar_seconds").unwrap();
         set_bar_secs(BAR_SECS);
         let set_ticker: unsafe extern "C" fn(*const c_char, i64, f32, f32, f32, f32, c_int) = lib.symbol("ezt_set_ticker").unwrap();
         let step_new: unsafe extern "C" fn() -> *mut c_void = lib.symbol("ezt_step_new").unwrap();
         let step_bar: unsafe extern "C" fn(*mut c_void) = lib.symbol("ezt_step_bar").unwrap();
         let launch: unsafe extern "C" fn(u32, *mut c_void, *const c_char, *mut c_char) -> *mut c_void = lib.symbol("launch").unwrap();
+        let book: unsafe extern "C" fn(*mut c_void, Option<unsafe extern "C" fn(*mut c_void, *const c_char, f64, f64)>, *mut c_void) -> f64 = lib.symbol("ezt_machine_book").unwrap();
         let capital: unsafe extern "C" fn(f64) = lib.symbol("ezt_next_capital").unwrap();
         let next_snapshot: unsafe extern "C" fn(*const c_char) = lib.symbol("ezt_next_snapshot").unwrap();
         let snapshot: unsafe extern "C" fn(*mut c_void, unsafe extern "C" fn(*mut c_void, *const c_char, usize), *mut c_void) -> u64 = lib.symbol("ezt_machine_snapshot").unwrap();
@@ -677,6 +693,8 @@ fn run_part(so: &Path, machine: &str, closes: &[f64], from: usize, to: usize, sa
             history_load(CString::new(history.as_str()).unwrap().as_ptr());
             next_snapshot(CString::new(state.as_str()).unwrap().as_ptr());
         }
+        let number: unsafe extern "C" fn(u32) = lib.symbol("ezt_next_run_id").unwrap();
+        number(run as u32);
         capital(10_000.0);
         let sym = CString::new("TEST").unwrap();
         let bars = studio::market::bars_from_closes(closes, BAR_SECS);
@@ -696,7 +714,15 @@ fn run_part(so: &Path, machine: &str, closes: &[f64], from: usize, to: usize, sa
         snapshot(machine_ptr, keep, &mut state as *mut String as *mut c_void);
         history_save(keep, &mut history as *mut String as *mut c_void);
         assert!(out.errors.lock().unwrap().is_empty(), "{:?}", out.errors.lock().unwrap());
-        (std::mem::take(&mut *out.logs.lock().unwrap()), (state, history))
+        // What is committed adds up to the account itself.
+        let cash: f64 = state.lines().find_map(|l| l.strip_prefix("cash\t")).unwrap().parse().unwrap();
+        let real = book(machine_ptr, None, std::ptr::null_mut());
+        assert!((cash - real).abs() < 1e-6, "saved cash {cash}, account {real}");
+        let handed = std::mem::take(&mut *handed.lock().unwrap());
+        // (without the bot's number, which differs from run to run)
+        let tag = format!("[bot {run}] ");
+        let logs = std::mem::take(&mut *out.logs.lock().unwrap()).into_iter().map(|l| l.replace(&tag, "")).collect();
+        (logs, (state, history), handed)
     }
 }
 
@@ -718,5 +744,36 @@ fn a_bot_restarted_from_its_snapshot_carries_on_as_if_it_never_stopped() {
             from = to;
         }
         assert_eq!(logs, whole, "restarted at {cuts:?}; last state:\n{}", saved.map(|s| s.0).unwrap_or_default());
+    }
+}
+
+#[test]
+fn static_variables_are_per_process_and_outlive_a_restart() {
+    let Some(so) = plugin("snapshot_static") else { return };
+    let closes: Vec<f64> = (0..160).map(|i| 100.0 + 12.0 * (i as f64 / 7.0).sin() + (i % 5) as f64).collect();
+    // As Studio runs it: each process has its own variables.
+    let (whole, _, handed) = run_part_hooked(&so, "snapshot_static::Twins", &closes, 0, closes.len(), None);
+    let src = std::fs::read_to_string(source("snapshot_static")).unwrap();
+    let studio = backtest_with_ai(&studio::model::parse(&src).unwrap(), &market_from_closes("TEST", &closes, BAR_SECS), &Config { initial_cash: 10_000.0, ..Config::default() }, None).unwrap();
+    assert_same("snapshot_static.sm", &studio.logs, &whole);
+    let trades = whole.iter().filter(|l| l.contains(" buy ") || l.contains(" sell ")).count();
+    assert!(trades >= 8 && whole.iter().any(|l| l.contains("p1 sell")) && whole.iter().any(|l| l.contains("p3 sell")), "{whole:?}");
+    // The host is handed the state at every trade, the position already in it.
+    assert!(handed.len() >= trades, "{} states for {trades} trades", handed.len());
+    assert!(handed.iter().any(|s| s.contains("pos\tTEST\t20")), "both processes holding: {handed:?}");
+
+    let lasting = |logs: &[String]| logs.iter().filter(|l| !l.contains("uptime")).cloned().collect::<Vec<_>>();
+    let uptimes = |logs: &[String]| logs.iter().filter_map(|l| l.split("uptime ").nth(1)?.parse::<u32>().ok()).collect::<Vec<_>>();
+    for cuts in [vec![10], vec![25], vec![41], vec![90], vec![33, 34, 101]] {
+        let (mut logs, mut saved, mut from): (Vec<String>, Option<Saved>, usize) = (vec![], None, 0);
+        for to in cuts.iter().copied().chain([closes.len()]) {
+            let (part, state) = run_part(&so, "snapshot_static::Twins", &closes, from, to, saved.as_ref());
+            logs.extend(part);
+            saved = Some(state);
+            from = to;
+        }
+        assert_eq!(lasting(&logs), lasting(&whole), "restarted at {cuts:?}; last state:\n{}", saved.map(|s| s.0).unwrap_or_default());
+        // the `transient` counter started again
+        assert!(uptimes(&logs).last() < uptimes(&whole).last(), "restarted at {cuts:?}");
     }
 }

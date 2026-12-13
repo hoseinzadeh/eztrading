@@ -367,6 +367,7 @@ impl Compile for InlineFor {
             value: None,
             is_directive: false,
             val_is_signal: false,
+            transient: false,
             name: None,
             options: Vec::new()
         });
@@ -418,6 +419,7 @@ impl Compile for For {
             value: None,
             is_directive: false,
             val_is_signal: false,
+            transient: false,
             name: None,
             options: Vec::new()
         });
@@ -478,6 +480,7 @@ impl Range {
                                             value: None,
                                             is_directive: false,
                                             val_is_signal: false,
+                                            transient: false,
                                             name: None,
                                             options: Vec::new()
                                         }));
@@ -705,6 +708,7 @@ impl Compile for Launch {
                     value: None,
                     is_directive: false,
                     val_is_signal: false,
+                    transient: false,
                     name: None,
                     options: Vec::new()
                 });

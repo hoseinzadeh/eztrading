@@ -207,9 +207,19 @@ passes 20 ms (`EZT_MAX_TIMED_LATE_MS`, `EZT_MAX_EVENT_LATE_MS`; CI allows 50 ms)
 job server loads the plugins of its stored bots and starts them again; srvman numbers servers by the
 sorted names in `system.toml` so the ids are stable.
 
-A bot **carries on where it was**: after every wake-up its process states and variables, cash,
-positions and price history are kept, saved to the database about once a second, and loaded before
-the bot is launched again (`bot_state` records; stopping or replacing a bot removes its record). What
+A bot **carries on where it was**: its process states and variables (see
+[what a restarted bot keeps](sml-language.md#what-a-restarted-bot-keeps)), cash, positions and price
+history are saved in the database and loaded before the bot is launched again.
+
+* A wake that trades or changes a process's state does not end until the new state is written, in
+  one transaction with the trade's performance record (`bot_state`, `bot_perf`). This adds a
+  database write to that wake; it counts toward the job deadline.
+* Changes to variables alone are written about once a second, and only if something differs.
+* The price history (`bot_history`) is looked at once a minute and written if it changed, so up to
+  a minute of bars can be missing after a crash.
+
+Stopping or replacing a bot removes both records. Where states are kept is one interface
+(`StateStore` in `servers/jobsrv/src/jobsrv/state.rs`), so another store can be added. What
 is not saved, and other limits, are in [deploy.md](deploy.md#what-without-interrupting-means). Plugins are written to a new file on every load (a
 loaded library must never be overwritten).
 

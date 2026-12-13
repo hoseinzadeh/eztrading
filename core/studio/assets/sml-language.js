@@ -21,7 +21,7 @@ function registerSml(monaco) {
 
     monaco.languages.setMonarchTokensProvider('sml', {
         keywords: [
-            'machine', 'process', 'state', 'goto', 'on', 'init', 'launch', 'param', 'let', 'static', 'const',
+            'machine', 'process', 'state', 'goto', 'on', 'init', 'launch', 'param', 'let', 'static', 'const', 'transient',
             'event', 'fn', 'class', 'use', 'if', 'else', 'for', 'while', 'loop', 'in', 'return', 'emit', 'break', 'continue',
             'listen', 'record', 'every', 'from', 'at', 'as', 'options', 'signal', 'ref', 'pub', 'mut',
             'builtin', 'continuously', 'enum', 'index', 'top', 'attach',

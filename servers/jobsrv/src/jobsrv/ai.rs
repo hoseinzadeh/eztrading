@@ -127,9 +127,15 @@ impl EngineHooks {
         if let Some(p) = sym(b"ezt_set_log\0") {
             std::mem::transmute::<*mut c_void, SetLogFn>(p)(Some(super::logs::collect), std::ptr::null_mut());
         }
+        // Keep a bot's state the moment it trades or changes state.
+        let mut saves = std::ptr::null_mut();
+        if let Some(p) = sym(b"ezt_set_saved_hook\0") {
+            std::mem::transmute::<*mut c_void, super::state::SetSavedFn>(p)(Some(super::state::saved), std::ptr::null_mut());
+            saves = std::ptr::dangling_mut::<c_void>();
+        }
         // Collect the bots' fills, so their performance can be recorded.
         if let Some(p) = sym(b"ezt_set_fill_hook\0") {
-            std::mem::transmute::<*mut c_void, SetFillFn>(p)(Some(super::perf::collect_fill), std::ptr::null_mut());
+            std::mem::transmute::<*mut c_void, SetFillFn>(p)(Some(super::perf::collect_fill), saves);
         }
         let state = || {
             Some(super::state::StateHooks {

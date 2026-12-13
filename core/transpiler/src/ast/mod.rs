@@ -18,6 +18,7 @@ pub mod token;
 pub mod result;
 pub mod lines;
 pub mod def;
+pub mod statics;
 
 use r#struct::*;
 use r#type::*;

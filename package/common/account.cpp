@@ -50,11 +50,14 @@ Position &Account::buy(const Symbol &sym, float shares, float &purchased, Worker
                 q = affordable;
             }
         }
+        const float before = pos->shares;
+        const double cash_before = b.cash;
         pos->shares += purchased = q;
         if (priced && q > 0) {
             b.cash -= (double)q * price;
             fill = true;
         }
+        if (pos->shares != before) sml::note_change(b, sym, (double)pos->shares - before, b.cash - cash_before);
     }
     if (fill) sml::report_fill(sml::current_run(), sym, q, price, ts);
     return *pos;
@@ -72,11 +75,14 @@ Position &Account::sell(const Symbol &sym, float shares, Worker *job) {
         pos = &b.positions[sym];
         if (job->is_preprocessing) return *pos;
         val = std::min(pos->shares, shares);
+        const float before = pos->shares;
+        const double cash_before = b.cash;
         if (b.tracked && val > 0 && sml::last_price(sym, price, ts) && price > 0) {
             b.cash += (double)val * price;
             fill = true;
         }
         pos->shares -= val;
+        if (pos->shares != before) sml::note_change(b, sym, (double)pos->shares - before, b.cash - cash_before);
     }
     if (fill) sml::report_fill(sml::current_run(), sym, -val, price, ts);
     return *pos;

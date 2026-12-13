@@ -38,6 +38,9 @@ namespace sml {
         // What the bot's state was after each process's latest wake (see snapshot.h).
         mutable std::mutex snap_m_;
         std::map<std::string, snapshot::Entry> snap_, restore_;
+        /// One commit at a time, so that what the host is handed is never older than what
+        /// it has been handed before.
+        std::mutex commit_m_;
         std::map<std::string, double> held_;
         double cash_ = 0;
         bool members_restored_ = false;
@@ -99,6 +102,8 @@ namespace sml {
         /// The state as text, and how many wakes it includes (unchanged: nothing new to save).
         std::string snapshot_text() const;
         unsigned long long snapshot_version() const { return snap_version_.load(); }
+        /// Not locked while a commit is under way.
+        std::unique_lock<std::mutex> between_commits() { return std::unique_lock<std::mutex>(commit_m_, std::try_to_lock); }
 
         /// The run whose process is running on this thread (null outside a process).
         static machine *current();
@@ -121,6 +126,9 @@ void ezt_machine_set_bar_seconds(sml::machine *m, double seconds);
 /// position (the price is NaN before the first bar) and returns the cash. -1 if the bot has no
 /// tracked account.
 double ezt_machine_book(sml::machine *m, void (*held)(void *ctx, const char *sym, double shares, double price), void *ctx);
+/// Called during a commit that must not be lost (a trade, or a process changing state), with the
+/// bot's state; returns once the host has kept it.
+void ezt_set_saved_hook(void (*fn)(void *ctx, unsigned run, const char *state), void *ctx);
 /// The saved state of the next machine built on this thread (from `ezt_machine_snapshot`).
 void ezt_next_snapshot(const char *text);
 /// A bot's state as text, given to `write`; returns how many wakes it includes.

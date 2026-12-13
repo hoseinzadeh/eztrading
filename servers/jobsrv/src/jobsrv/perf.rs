@@ -9,6 +9,7 @@ use com::chrono::Utc;
 use com::db::{DbConfig, Store};
 use com::perf::{Holding, Perf, Point, Trade, KIND};
 use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -96,17 +97,56 @@ pub fn finish(db_config: &DbConfig, run: u32) {
     }
 }
 
-/// The runtime's fill hook.
+thread_local! {
+    /// Fills of the wake running on this thread, until the bot's state is kept with them.
+    static PENDING: RefCell<Vec<(u32, Trade)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The fills of bot `run`'s wake on this thread, which have not been recorded yet.
+pub fn take_pending(run: u32) -> Vec<Trade> {
+    PENDING.with(|p| {
+        let mut p = p.borrow_mut();
+        let (mine, others): (Vec<_>, Vec<_>) = p.drain(..).partition(|(r, _)| *r == run);
+        *p = others;
+        mine.into_iter().map(|(_, t)| t).collect()
+    })
+}
+
+/// Records `trades` of bot `run`, and hands its record (if there is one and it changed) to
+/// `write`, which returns whether it was saved. Nothing else saves the record meanwhile.
+pub fn record<F: FnOnce(Option<&Perf>) -> bool>(run: u32, trades: Vec<Trade>, write: F) {
+    let mut runs = runs();
+    let changed = !trades.is_empty();
+    let entry = runs.get_mut(&run).filter(|_| changed);
+    match entry {
+        Some(e) => {
+            for t in trades {
+                e.perf.push_trade(t);
+            }
+            // if it can't be written now, the thread below tries again
+            e.dirty = !write(Some(&e.perf));
+        }
+        None => {
+            write(None);
+        }
+    }
+}
+
+/// The runtime's fill hook. A non-null `ctx` says that the runtime also reports when the bot's
+/// state is to be kept (see `state::saved`), and the fill is recorded then.
 ///
 /// # Safety
 /// `sym` must be a NUL-terminated string.
-pub unsafe extern "C" fn collect_fill(_ctx: *mut c_void, run: u32, sym: *const c_char, shares: f64, price: f64, _bar: i64) {
+pub unsafe extern "C" fn collect_fill(ctx: *mut c_void, run: u32, sym: *const c_char, shares: f64, price: f64, _bar: i64) {
     if sym.is_null() {
         return;
     }
     let symbol = CStr::from_ptr(sym).to_string_lossy().into_owned();
-    if let Some(e) = runs().get_mut(&run) {
-        e.perf.push_trade(Trade { t: now(), symbol: symbol.clone(), shares, price });
+    let trade = Trade { t: now(), symbol: symbol.clone(), shares, price };
+    if !ctx.is_null() {
+        PENDING.with(|p| p.borrow_mut().push((run, trade)));
+    } else if let Some(e) = runs().get_mut(&run) {
+        e.perf.push_trade(trade);
         e.dirty = true;
     }
     super::logs::note(

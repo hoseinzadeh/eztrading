@@ -59,9 +59,11 @@ For cluster bots:
   start fresh; deploy them once from Studio.
 * A bot keeps running the code it was compiled with until you deploy it again, and **deploying it
   again replaces the bot, state included**.
-* State is saved by the names of variables and states. A map, an indicator or a `signal` variable
-  is not saved, and a process started with `launch` from inside a state is not started again.
-* After a crash, up to about a second of the latest wake-ups can be replayed.
+* State is saved by the names of variables and states
+  ([what is kept](sml-language.md#what-a-restarted-bot-keeps); `transient` ones are not). A process
+  started with `launch` from inside a state is not started again.
+* A trade or a change of process state is written before the wake ends. After a crash, up to about
+  a second of other variable changes and a minute of price history can be missing.
 * If a new Studio changes how it talks to the servers, upgrade the cluster in the same deploy.
 
 ## Notifications

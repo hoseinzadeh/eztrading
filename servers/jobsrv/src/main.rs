@@ -44,7 +44,7 @@ struct Args {
 
 fn main() -> Result<(), Status> {
     let args = Args::parse();
-    save_state_on_stop(args.db.config()?);
+    save_state_on_stop();
     let mut jobsrv = jobsrv::JobSrv::new(
         args.sch_lib,
         &args.datasrv,
@@ -61,7 +61,7 @@ fn main() -> Result<(), Status> {
 }
 
 /// On `SIGTERM` or `SIGINT` (a stop or an upgrade): write every bot's state, then exit.
-fn save_state_on_stop(db: com::db::DbConfig) {
+fn save_state_on_stop() {
     static STOP: AtomicBool = AtomicBool::new(false);
     extern "C" fn ask_to_stop(_: libc::c_int) {
         STOP.store(true, Ordering::SeqCst);
@@ -73,7 +73,7 @@ fn save_state_on_stop(db: com::db::DbConfig) {
         while !STOP.load(Ordering::SeqCst) {
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
-        jobsrv::state::flush(&db, true);
+        jobsrv::state::flush(true);
         std::process::exit(0);
     });
 }

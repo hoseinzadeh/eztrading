@@ -10,6 +10,8 @@ pub struct Var {
     pub(crate) value: Option<Expr>,
     pub(crate) is_directive: bool,
     pub(crate) val_is_signal: bool,
+    /// Declared `transient`: not kept when the bot's state is saved.
+    pub(crate) transient: bool,
     pub(crate) name: Option<Token>,
     pub(crate) options: Vec<(Expr, Option<Token>)>,
 }
@@ -32,8 +34,10 @@ impl Compile for Var {
         let mut tokens = token.into_inner();
         let mut name = None;
         let mut options = vec![];
+        let mut transient = false;
         while let Some(token) = tokens.next() {
             match token.as_rule() {
+                Rule::transient_kw => transient = true,
                 Rule::ident => {
                     if let Some(ident) = ident {
                         vars.push(Var {
@@ -61,6 +65,7 @@ impl Compile for Var {
                             value,
                             is_directive: false,
                             val_is_signal: false,
+                            transient,
                             name: name.clone(),
                             options: options.clone()
                         });
@@ -113,6 +118,7 @@ impl Compile for Var {
                 value,
                 is_directive: false,
                 val_is_signal: false,
+                transient,
                 name,
                 options
             });
@@ -163,6 +169,8 @@ impl Compile for Var {
     fn source(&self, ns: &str) -> Lines {
         if self.is_directive {
             Lines::new()
+        } else if let Some(kept) = self.process_static(ns) {
+            kept
         } else {
             let lines = self.def(ns);
             if let Some(value) = &self.value {
@@ -214,7 +222,38 @@ impl Var {
         }
     }
 
+    /// A `static` inside a process: kept by the process instance (see `sml::snapshot::Locals`),
+    /// so that each symbol has its own and a restarted bot gets it back.
+    fn process_static(&self, ns: &str) -> Option<Lines> {
+        if !self.ty.is_static() || self.ty.as_array().is_some() {
+            return None;
+        }
+        let slot = statics::slot(self.ident.as_str())?;
+        if self.val_is_signal {
+            // a reference to a signal: bound again wherever it is declared
+            let value = self.value.as_ref()?;
+            return Some(Lines::new() << "auto &" << &self.ident << " = " << value.source(ns) << ";");
+        }
+        let keep = if self.transient || self.ty.wrapped_in_signal() { "temp" } else { "keep" };
+        let mut ty = self.ty.clone().drop_static();
+        let returns = match &ty {
+            Type::None if matches!(self.value, Some(Expr::Vec(_))) => Lines::new() << "-> sml::List ",
+            Type::None => Lines::new(),
+            _ => {
+                if ty.wrapped_in_signal() {
+                    ty = ty.or("uint8_t");
+                }
+                Lines::new() << "-> " << ty.header() << " "
+            }
+        };
+        let value = match &self.value {
+            Some(v) => v.source(ns),
+            None => Lines::new() << "{}",
+        };
+        Some(Lines::new() << "auto &" << &self.ident << " = __locals." << keep << "(\"" << slot.as_str() << "\", [&]() " << returns << "{ return " << value << "; });")
+    }
+
     pub fn for_var(ident: Token) -> Self {
-        Self { ident, ty: Type::None, value: None, is_directive: false, val_is_signal: false, name: None, options: vec![] }
+        Self { ident, ty: Type::None, value: None, is_directive: false, val_is_signal: false, transient: false, name: None, options: vec![] }
     }
 }

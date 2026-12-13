@@ -172,7 +172,11 @@ impl Compile for Struct {
                     | Rule::typed_static
                     | Rule::static_signal => {
                         let vars = Var::compile(token, ns)?;
-                        for var in vars {
+                        for mut var in vars {
+                            // A machine's own `static` is one per bot, as in Studio: a plain member.
+                            if is_model && var.ty.is_static() {
+                                var.ty = var.ty.drop_static();
+                            }
                             let id = var.ident.clone();
                             scope.borrow_mut().defs.pop();
                             scope
@@ -411,7 +415,7 @@ impl Compile for Struct {
             // The machine's own variables, for snapshots (parameters come from the launch).
             let params: Vec<String> = self.extract_params().iter().map(|v| v.ident.as_str().to_owned()).collect();
             let members: Vec<String> = self.scope.defs.iter().filter_map(|(_, d)| match d {
-                Definition::Var(v) if !v.ty.is_static() && !v.ty.is_pub() && !v.val_is_signal && !v.is_directive && !params.iter().any(|p| p == v.ident.as_str()) => Some(v.ident.as_str().to_owned()),
+                Definition::Var(v) if !v.ty.is_static() && !v.ty.is_pub() && !v.val_is_signal && !v.is_directive && !v.transient && !params.iter().any(|p| p == v.ident.as_str()) => Some(v.ident.as_str().to_owned()),
                 _ => None,
             }).collect();
             for (name, ty, call) in [("__save_members", "sml::snapshot::Writer &__s", "__s"), ("__load_members", "const sml::snapshot::Reader &__s", "__s")] {

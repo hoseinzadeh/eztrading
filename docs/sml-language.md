@@ -31,7 +31,7 @@ event name(...) { ... }   // reusable conditions (top level)
 Statements end with `;`. Blocks use `{ }`. Identifiers are `[A-Za-z_][A-Za-z0-9_]*`
 and must not be keywords: `if else for in machine static process param init
 signal let state goto on event return ref top fn const launch emit attach
-listen every class pub use mut`, plus the primitive type names.
+listen every class pub use mut transient`, plus the primitive type names.
 
 ## Machines
 
@@ -63,7 +63,7 @@ machine Threshold {
 ```sml
 process watch(sym: Symbol) every 5 min {
     let pos: Position;        // local variable
-    static count = 0;         // survives between runs
+    static count = 0;         // kept from wake to wake; each symbol's process has its own
     listen Tickers[sym];      // subscribe to a signal (re-evaluates on updates)
 
     state WAIT: goto BUY on Tickers[sym] < floor;     // guarded transition
@@ -102,6 +102,28 @@ process watch(sym: Symbol) every 5 min {
   edge-triggered). `state NAME;` is a state with no actions and no transitions.
 * The first state passed to `launch` is where the process starts. The name
   `INIT` is just a convention; any identifier works.
+
+### What a restarted bot keeps
+
+A bot on the cluster that restarts (after a crash or an upgrade) gets back its cash and positions,
+each process's state, and every variable a process or the machine keeps from one wake to the next:
+the `let` and `static` ones declared directly in the process or the machine. Numbers, booleans,
+text, positions, bars, lists and maps of these can be saved.
+
+Mark a variable `transient` when it need not survive: it starts from its initial value again.
+
+```sml
+static entry_price = 0.0;            // saved
+transient static wakes = 0;          // 0 again after a restart
+transient let note: string = "";
+```
+
+A variable declared inside a `state` block with `let` is new on every wake and needs no mark.
+Signals, indicators, accounts and AI connections are worked out again, so they are never saved.
+Any other kind of value (an object of your own class, say) must be `transient`, or the strategy
+does not build for the cluster. A `static` array is still one for all processes; use a `Vec`.
+
+In Studio, `transient` changes nothing: a restarted live deployment replays its history.
 
 ## Expressions and statements
 

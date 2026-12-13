@@ -1,0 +1,56 @@
+// `static` variables belong to one process, as in Studio: two processes of one bot do not share
+// them, and a restarted bot gets them back. `transient` ones start again.
+use std::*;
+
+machine Twins {
+    param sym: Symbol = "TEST" as "Symbol";
+    param account: Account = SandBox as "Brokerage Account";
+
+    // the machine's own: one per bot
+    static buys: int = 0;
+
+    init {
+        launch (trade(sym, 1), WAIT);
+        launch (trade(sym, 3), WAIT);
+    }
+
+    process trade(sym: Symbol, pct: int) {
+        static low: float = 0.0;
+        static high = 0.0;
+        static held = 0.0;
+        static seen: Map<float> = Map();
+        transient static wakes = 0;
+
+        state WAIT: goto HOLD on held > 0 {
+            let price = Tickers[sym].close;
+            wakes = wakes + 1;
+            if low == 0 || price < low {
+                low = price;
+            } else if price >= low * (1 + pct / 100.0) {
+                static orders = 0;
+                orders = orders + 1;
+                buys = buys + 1;
+                account.buy(sym, 5 * pct);
+                held = 5 * pct;
+                high = price;
+                seen["bought"] = price;
+                printf("p%d buy at %.2f, its order %d, the bot's %d, cash %.2f", pct, price, orders, buys, account.cash());
+            }
+        }
+
+        state HOLD: goto WAIT on held == 0 {
+            let price = Tickers[sym].close;
+            wakes = wakes + 1;
+            if price > high {
+                high = price;
+            }
+            if price <= high * (1 - pct / 100.0) {
+                account.sell(sym, held);
+                printf("p%d sell at %.2f, bought at %.2f", pct, price, seen["bought"]);
+                printf("uptime %d", wakes);
+                held = 0.0;
+                low = price;
+            }
+        }
+    }
+}

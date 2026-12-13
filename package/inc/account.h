@@ -49,6 +49,8 @@ Book &current_book();
 unsigned current_run();
 /// The newest close and bar time of `sym` (false: no prices yet).
 bool last_price(const std::string &sym, double &price, int64_t &ts);
+/// Note what an order did to a bot's account during this wake, for its next saved state.
+void note_change(const Book &book, const std::string &sym, double shares, double cash);
 /// Tell the host about a fill (see `ezt_set_fill_hook`).
 void report_fill(unsigned run, const std::string &sym, double shares, double price, int64_t ts);
 void warn(const std::string &text);

@@ -22,7 +22,7 @@ char = { ASCII_ALPHA | "_" }
 keywords = ${ ("if" | "else" | "for" | "in" | "machine" | "static" | "process" |
               "param" | "init" | "signal" | "let" | "state" | "goto" | "on" |
               "event" | "return" | "ref" | "top" | "fn" | "const" | "launch" |
-              "emit" | "attach"  | "listen"| "every" | "class" | "pub" | "use" |
+              "emit" | "attach"  | "listen"| "every" | "class" | "pub" | "use" | "transient" |
               "mut" | "break" | "continue" | primary_types) ~ !char }
 primary_types = { "int8" | "int16" | "int32" | "int64" |
                  "uint8" |"uint16" |"uint32" |"uint64" |
@@ -154,11 +154,13 @@ param = { "param" ~ (typed_def ~ display? ~ ",")* ~ typed_def ~ display? }
 cnst = { "const" ~ (def ~ ",")* ~ def }
 typed_const = { "const" ~ (typed_def ~ ",")* ~ typed_def }
 pub_const = { "pub" ~ "const" ~ (typed_def ~ ",")* ~ typed_def }
-statc = { "static" ~ (def ~ ",")* ~ def }
-typed_static = { "static" ~ (typed_def ~ ",")* ~ typed_def }
-var = { "let" ~ (def ~ ",")* ~ def }
+statc = { transient_kw? ~ "static" ~ (def ~ ",")* ~ def }
+// `transient` marks a variable that a restarted bot need not keep.
+transient_kw = @{ "transient" ~ !(char | ASCII_DIGIT) }
+typed_static = { transient_kw? ~ "static" ~ (typed_def ~ ",")* ~ typed_def }
+var = { transient_kw? ~ "let" ~ (def ~ ",")* ~ def }
 mutable = { "mut" ~ (def_value ~ ",")* ~ def_value }
-typed_var = { "let" ~ (typed_def ~ ",")* ~ typed_def }
+typed_var = { transient_kw? ~ "let" ~ (typed_def ~ ",")* ~ typed_def }
 pub_var = { "pub" ~ (typed_def ~ ",")* ~ typed_def }
 signal = { "signal" ~ (def ~ ",")* ~ def }
 pub_signal = { "pub" ~ "signal" ~ (def ~ ",")* ~ def }
