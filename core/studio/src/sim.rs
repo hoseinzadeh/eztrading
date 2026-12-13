@@ -233,6 +233,9 @@ pub struct Backtest {
     /// Every symbol in the run; `bars` and `position` are those of `symbol`.
     pub symbols: Vec<String>,
     pub bars: Vec<Bar>,
+    /// Closing prices of the other symbols, bar for bar with `bars`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub closes: BTreeMap<String, Vec<f64>>,
     pub equity: Vec<f64>,
     /// The same cash split equally between the symbols on the first bar and held.
     pub buy_hold: Vec<f64>,
@@ -2321,6 +2324,7 @@ impl Engine {
             machine: self.machine().name.clone(),
             symbol: self.primary.clone(),
             symbols: self.market.symbols(),
+            closes: self.market.series.iter().filter(|(s, _)| **s != self.primary).map(|(s, v)| (s.clone(), v.iter().map(|b| b.close).collect())).collect(),
             bars: primary_bars,
             equity: self.rec.equity.clone(),
             buy_hold,

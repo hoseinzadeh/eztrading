@@ -36,6 +36,7 @@ pub const APP_JS: &str = include_str!("../assets/app.js");
 pub const APP_CSS: &str = include_str!("../assets/app.css");
 pub const SML_JS: &str = include_str!("../assets/sml-language.js");
 pub const COMPARE_JS: &str = include_str!("../assets/compare.js");
+pub const CHARTS_JS: &str = include_str!("../assets/charts.js");
 
 
 pub type SharedLlm = Arc<dyn Llm>;
@@ -139,6 +140,7 @@ pub fn configure(cfg: &mut web::ServiceConfig, state: web::Data<AppState>) {
                 .route("/", web::get().to(|| async { page("text/html; charset=utf-8", INDEX_HTML) }))
                 .route("/app.js", web::get().to(|| async { page("text/javascript; charset=utf-8", APP_JS) }))
                 .route("/app.css", web::get().to(|| async { page("text/css; charset=utf-8", APP_CSS) }))
+                .route("/charts.js", web::get().to(|| async { page("text/javascript; charset=utf-8", CHARTS_JS) }))
                 .route("/compare.js", web::get().to(|| async { page("text/javascript; charset=utf-8", COMPARE_JS) }))
                 .route("/sml-language.js", web::get().to(|| async { page("text/javascript; charset=utf-8", SML_JS) }))
                 .route("/favicon.ico", web::get().to(|| async { HttpResponse::NoContent().finish() }))

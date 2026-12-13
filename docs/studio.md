@@ -156,6 +156,28 @@ then tries the `goto`s in order, and the new state runs on the next wake-up.
 It is a preview, not the C++ engine: treat a good backtest as "the logic does
 what I meant", not as evidence of future performance.
 
+## Charts
+
+The charts of the Backtest, Compare, Live and Cluster views work the same way.
+
+| To | Do |
+|---|---|
+| Zoom | Pinch, or ⌘/Ctrl + scroll; in full window plain scrolling zooms too. **＋** / **－** |
+| Move along time | Drag with **Pan**, or scroll sideways when zoomed |
+| Stretch the value scale | Drag or scroll on the numbers at the left |
+| Show everything again | **Fit**, or double-click |
+| Fill the window | **Expand**; Esc goes back |
+| Compare points | **Compare**, then click: a table shows each line's value and the change between the points. Click a point again to remove it |
+| Draw | **Line**, **Level**, **Box**, **Note**; **Erase** one, **Undo** the last, **Clear** all |
+| Settings | Grid, crosshair, values under the pointer, buy/sell markers and their prices, logarithmic scale, which charts are shown |
+
+Every buy and sell is drawn: buys point up from below the price, sells down from
+above it, and trades close together are stacked. With several symbols, choose
+the price chart's symbol at the left of the toolbar. A click on a row of the
+trades table shows that trade. Trades that have no price chart (options, or the
+other symbols of a live run) are marked on the equity chart. Settings and
+drawings are kept in the browser.
+
 ## Tests
 
 The **Tests** tab edits `name.test.json`, the tests of `name.sm`:

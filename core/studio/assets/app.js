@@ -616,23 +616,34 @@ function renderBacktest(b) {
   warn.hidden = !b.warnings.length;
   warn.textContent = b.warnings.join('\n');
 
-  showCharts('bt', { price: 'chart-price', equity: 'chart-equity', dd: 'chart-dd' }, backtestChartData(b));
+  const shown = state.holders.bt && (b.symbols || []).includes(state.holders.bt.symbol) ? state.holders.bt.symbol : b.symbol;
+  showBacktestCharts(b, shown);
   drawStrips($('strip'), b.timelines, b.bars.map((x) => x.label));
 
   const body = document.querySelector('#trades tbody');
   body.textContent = '';
-  for (const t of b.trades.slice(0, 500)) {
-    const tr = el('tr');
+  const addTrade = (t) => {
+    const tr = el('tr', { className: 'ck-row', title: 'Show on the chart' });
+    tr.onclick = () => {
+      if (state.holders.bt.symbol !== t.symbol && (b.symbols || []).includes(t.symbol)) showBacktestCharts(b, t.symbol);
+      state.holders.bt.kit.focus(t.bar);
+      $('bt-charts').scrollIntoView({ block: 'nearest' });
+    };
     const cells = [
       [String(t.bar)], [t.label], [b.symbols && b.symbols.length > 1 ? t.side + ' ' + t.symbol : t.side, t.side], [fmtNum(t.shares, 4)], [fmtNum(t.price, 4)], [t.process], [t.state],
       [t.pnl === null ? '' : fmtNum(t.pnl), t.pnl > 0 ? 'buy' : t.pnl < 0 ? 'sell' : ''],
     ];
     for (const [text, cls] of cells) tr.append(el('td', { textContent: text, className: cls || '' }));
     body.append(tr);
-  }
+  };
+  b.trades.slice(0, 500).forEach(addTrade);
   if (b.trades.length > 500) {
     const tr = el('tr');
-    tr.append(el('td', { colSpan: 8, textContent: `… ${b.trades.length - 500} more` }));
+    const all = el('button', { type: 'button', className: 'btn', textContent: `Show the other ${b.trades.length - 500} trades` });
+    all.onclick = () => { tr.remove(); b.trades.slice(500).forEach(addTrade); };
+    const cell = el('td', { colSpan: 8 });
+    cell.append(all);
+    tr.append(cell);
     body.append(tr);
   }
   $('logs-wrap').hidden = !b.logs.length;
@@ -658,19 +669,20 @@ function baseChartOptions(holder, title) {
         grid: { color: GRID },
       },
       y: {
-        ticks: { color: MUTED }, grid: { color: GRID },
+        ticks: { color: MUTED, callback: (v) => v.toLocaleString(undefined, { maximumFractionDigits: 2 }) }, grid: { color: GRID },
         afterFit: (scale) => { scale.width = Y_AXIS_WIDTH; },
       },
     },
     plugins: {
       title: { display: !!title, text: title, color: '#cfc6be', align: 'start', font: { weight: '600', size: 12 } },
       legend: { align: 'end', labels: { color: MUTED, boxWidth: 12 } },
-      decimation: { enabled: true, algorithm: 'lttb', samples: 700 },
+      decimation: { enabled: true, algorithm: 'lttb', samples: 900 },
     },
   };
 }
 
 function destroyCharts(prefix) {
+  if (state.holders[prefix] && state.holders[prefix].kit) state.holders[prefix].kit.destroy();
   for (const name of ['price', 'equity', 'dd']) {
     const key = prefix + name;
     if (state.charts[key]) { state.charts[key].destroy(); delete state.charts[key]; }
@@ -701,8 +713,9 @@ function createCharts(prefix, ids, data) {
     data: {
       datasets: [
         { label: 'Close', data: [], borderColor: '#e8914d', borderWidth: 1.4, pointRadius: 0, order: 3 },
-        { label: 'Buy', type: 'scatter', data: [], pointStyle: 'triangle', pointRadius: 7, backgroundColor: '#2fcf7a', borderColor: '#0b3a22', order: 1 },
-        { label: 'Sell', type: 'scatter', data: [], pointStyle: 'triangle', rotation: 180, pointRadius: 7, backgroundColor: '#ff5c5c', borderColor: '#4a1010', order: 2 },
+        // Legend entries only: charts.js draws the markers so that none hides another.
+        { label: 'Buy', marks: 'buy', data: [], backgroundColor: '#2fcf7a', borderColor: '#2fcf7a' },
+        { label: 'Sell', marks: 'sell', data: [], backgroundColor: '#ff5c5c', borderColor: '#ff5c5c' },
       ],
     },
     options: priceOpts,
@@ -730,6 +743,29 @@ function createCharts(prefix, ids, data) {
     data: { datasets: [{ label: 'Drawdown', data: [], borderColor: '#ff5c5c', backgroundColor: 'rgba(255,92,92,.22)', fill: 'origin', borderWidth: 1, pointRadius: 0 }] },
     options: ddOpts,
   });
+
+  const chart = (name) => state.charts[prefix + name];
+  const stripId = prefix === 'bt' ? 'strip' : 'lv-strip';
+  holder.kit = ChartKit.create({
+    key: prefix,
+    identity: data.identity || data.symbol,
+    box: $(prefix === 'bt' ? 'bt-charts' : 'lv-charts'),
+    bars: true,
+    labelOf: (x) => holder.labels[Math.round(x)] || '',
+    xOf: (label) => { const i = holder.labels.indexOf(label); return i < 0 ? undefined : i; },
+    onRange: (min, max) => { const box = $(stripId); box.ckRange = [min, max]; if (box.ckDraw) box.ckDraw(); },
+    charts: [
+      { chart: chart('price'), name: 'price', log: true, compare: true },
+      { chart: chart('equity'), name: 'equity', log: true, compare: true, hideable: 'equity' },
+      { chart: chart('dd'), name: 'drawdown', hideable: 'drawdown', fixedMax: 0 },
+    ],
+  });
+  if (data.symbols && data.symbols.length > 1 && data.onSymbol) {
+    const select = el('select', { className: 'ck-symbol', title: 'Which stock the price chart shows' });
+    for (const s of data.symbols) select.append(el('option', { value: s, textContent: s, selected: s === data.symbol }));
+    select.onchange = () => data.onSymbol(select.value);
+    holder.kit.extra.append(select);
+  }
 }
 
 /**
@@ -738,35 +774,48 @@ function createCharts(prefix, ids, data) {
  */
 function showCharts(prefix, ids, data) {
   const existing = state.charts[prefix + 'price'];
-  if (!existing || existing.canvas !== $(ids.price) || state.holders[prefix].symbol !== data.symbol) createCharts(prefix, ids, data);
+  const identity = data.identity || data.symbol;
+  if (!existing || existing.canvas !== $(ids.price) || state.holders[prefix].symbol !== data.symbol || state.holders[prefix].identity !== identity) createCharts(prefix, ids, data);
   const holder = state.holders[prefix];
   holder.labels = data.labels;
   holder.symbol = data.symbol;
+  holder.identity = identity;
   const xy = (values) => values.map((y, x) => ({ x, y }));
-  const pt = (t) => ({ x: t.bar - data.offset, y: t.price, t });
+  const many = data.symbols && data.symbols.length > 1;
+  const text = (t) => `${t.side} ${fmtNum(t.shares, 4)}${many || t.symbol !== data.symbol ? ' ' + t.symbol : ''} @ ${fmtNum(t.price, 4)}` + (t.pnl === null || t.pnl === undefined ? '' : `  P&L ${fmtNum(t.pnl)}`);
   const visible = data.trades.filter((t) => t.bar >= data.offset);
   const xmax = Math.max(data.labels.length - 1, 1);
 
   const price = state.charts[prefix + 'price'];
   price.data.datasets[0].data = xy(data.close);
-  price.data.datasets[1].data = visible.filter((t) => t.side === 'buy').map(pt);
-  price.data.datasets[2].data = visible.filter((t) => t.side === 'sell').map(pt);
   const eq = state.charts[prefix + 'equity'];
   eq.data.datasets[0].data = xy(data.equity);
   eq.data.datasets[1].data = xy(data.buyHold);
   const dd = state.charts[prefix + 'dd'];
   dd.data.datasets[0].data = xy(data.drawdown);
-  for (const c of [price, eq, dd]) {
-    c.options.scales.x.max = xmax;
-    c.update('none');
-  }
+  const mark = (t, y) => ({ x: t.bar - data.offset, y, side: t.side, text: text(t) });
+  // The price chart takes its stock's trades. Trades with no price chart here (options, or
+  // another stock of a live run) are marked on the equity chart, so every one can be seen.
+  holder.kit.setMarkers(price, visible.filter((t) => t.symbol === data.symbol).map((t) => mark(t, t.price)));
+  const elsewhere = visible.filter((t) => !(data.symbols || [data.symbol]).includes(t.symbol));
+  holder.kit.setMarkers(eq, elsewhere.map((t) => mark(t, data.equity[Math.min(t.bar - data.offset, data.equity.length - 1)])));
+  holder.kit.setData(0, xmax);
 }
 
-function backtestChartData(b) {
+function backtestChartData(b, symbol = b.symbol) {
+  const symbols = b.symbols && b.symbols.length ? b.symbols : [b.symbol];
+  const labels = b.bars.map((x) => x.label);
   return {
-    symbol: b.symbol, offset: 0, labels: b.bars.map((x) => x.label), close: b.bars.map((x) => x.close),
-    equity: b.equity, buyHold: b.buy_hold, drawdown: b.drawdown_pct, trades: b.trades.filter((t) => t.symbol === b.symbol),
+    symbol, symbols, offset: 0, labels, close: symbol === b.symbol ? b.bars.map((x) => x.close) : (b.closes || {})[symbol] || [],
+    equity: b.equity, buyHold: b.buy_hold, drawdown: b.drawdown_pct, trades: b.trades,
+    identity: `${symbols.join(',')}:${symbol}`,
+    onSymbol: (next) => showBacktestCharts(b, next),
   };
+}
+
+function showBacktestCharts(b, symbol) {
+  const data = backtestChartData(b, symbol);
+  showCharts('bt', { price: 'chart-price', equity: 'chart-equity', dd: 'chart-dd' }, data);
 }
 
 const stateColors = new Map();
@@ -806,6 +855,7 @@ function drawStrips(box, timelines, labels) {
   const draw = () => {
     const w = Math.max(20, box.clientWidth - Y_AXIS_WIDTH - PLOT_PAD_RIGHT);
     const dpr = window.devicePixelRatio || 1;
+    const [min, max] = box.ckRange || [0, n - 1];
     for (const { tl, canvas } of lanes) {
       canvas.width = Math.round(w * dpr);
       canvas.height = Math.round(15 * dpr);
@@ -814,24 +864,25 @@ function drawStrips(box, timelines, labels) {
       canvas.style.marginLeft = Y_AXIS_WIDTH + 'px';
       const ctx = canvas.getContext('2d');
       ctx.scale(dpr, dpr);
-      const x = (i) => (n > 1 ? (i / (n - 1)) * w : 0);
+      const x = (i) => (max > min ? ((i - min) / (max - min)) * w : 0);
       let start = 0;
       for (let i = 1; i <= n; i++) {
         if (i === n || tl.series[i] !== tl.series[start]) {
           ctx.fillStyle = colorFor(tl.states[tl.series[start]]);
-          const x0 = x(start);
-          const x1 = i === n ? w : x(i);
-          ctx.fillRect(x0, 0, Math.max(1, x1 - x0), 15);
+          const x0 = Math.max(0, x(start));
+          const x1 = Math.min(w, x(i === n ? n - 1 : i));
+          if (x1 >= 0 && x0 <= w) ctx.fillRect(x0, 0, Math.max(1, x1 - x0), 15);
           start = i;
         }
       }
       canvas.onmousemove = (ev) => {
-        const idx = Math.round((ev.offsetX / w) * (n - 1));
+        const idx = Math.round(min + (ev.offsetX / w) * (max - min));
         const bar = Math.min(Math.max(idx, 0), n - 1);
         canvas.title = `${labels[bar]}: ${tl.states[tl.series[bar]]}`;
       };
     }
   };
+  box.ckDraw = draw;
   draw();
   const old = stripObservers.get(box.id);
   if (old) old.disconnect();
@@ -1808,7 +1859,7 @@ async function refreshPerfDetail() {
     d.append(el('div', { className: 'muted', textContent: k }), el('div', { className: 'v ' + (cls || ''), textContent: v }));
     stats.append(d);
   }
-  drawEquity($('cluster-perf-chart'), p);
+  drawEquity(p);
   const hb = document.querySelector('#cluster-perf-holdings tbody');
   hb.textContent = '';
   for (const h of p.holdings) {
@@ -1829,37 +1880,49 @@ async function refreshPerfDetail() {
 }
 
 /** The account's value as a line, the starting capital dashed, buys and sells as triangles. */
-function drawEquity(svg, p) {
-  const ns = 'http://www.w3.org/2000/svg';
-  svg.textContent = '';
-  const pts = p.equity;
-  const W = 720, H = 240, L = 64, R = 12, T = 12, B = 26;
-  const add = (tag, attrs, text) => { const n = document.createElementNS(ns, tag); for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v); if (text != null) n.textContent = text; svg.append(n); return n; };
-  if (pts.length < 2) { add('text', { x: W / 2, y: H / 2, 'text-anchor': 'middle', fill: '#888' }, 'Waiting for the first values…'); return; }
-  const t0 = pts[0].t, t1 = pts[pts.length - 1].t || t0 + 1;
-  const vals = pts.map((x) => x.equity).concat([p.capital]);
-  let lo = Math.min(...vals), hi = Math.max(...vals);
-  const pad = (hi - lo || Math.abs(hi) * 0.01 || 1) * 0.08;
-  lo -= pad; hi += pad;
-  const X = (t) => L + ((t - t0) / (t1 - t0 || 1)) * (W - L - R);
-  const Y = (v) => T + (1 - (v - lo) / (hi - lo)) * (H - T - B);
-  for (let i = 0; i <= 4; i++) {
-    const v = lo + ((hi - lo) * i) / 4;
-    add('line', { x1: L, x2: W - R, y1: Y(v), y2: Y(v), stroke: '#8884', 'stroke-width': 1 });
-    add('text', { x: L - 6, y: Y(v) + 4, 'text-anchor': 'end', 'font-size': 11, fill: '#999' }, Math.abs(v) >= 1000 ? Math.round(v).toLocaleString() : v.toFixed(2));
+function drawEquity(p) {
+  const pts = p.equity.map((x) => ({ x: x.t, y: x.equity }));
+  const identity = `${p.run}-${p.started}`;
+  let perf = cluster.perfChart;
+  if (perf && perf.identity !== identity) {
+    perf.kit.destroy();
+    perf.chart.destroy();
+    perf = null;
   }
-  add('line', { x1: L, x2: W - R, y1: Y(p.capital), y2: Y(p.capital), stroke: '#ccc', 'stroke-dasharray': '5 4', 'stroke-width': 1 });
-  const up = pts[pts.length - 1].equity >= p.capital;
-  add('polyline', { points: pts.map((x) => `${X(x.t).toFixed(1)},${Y(x.equity).toFixed(1)}`).join(' '), fill: 'none', stroke: up ? '#2fcf7a' : '#ff5c5c', 'stroke-width': 2 });
-  const at = (t) => { let best = pts[0]; for (const x of pts) if (Math.abs(x.t - t) < Math.abs(best.t - t)) best = x; return best; };
-  for (const tr of p.trades) {
-    if (tr.t < t0 || tr.t > t1) continue;
-    const x = X(tr.t), y = Y(at(tr.t).equity), buy = tr.shares > 0;
-    add('polygon', { points: buy ? `${x - 5},${y + 9} ${x + 5},${y + 9} ${x},${y - 1}` : `${x - 5},${y - 9} ${x + 5},${y - 9} ${x},${y + 1}`, fill: buy ? '#1fb866' : '#ff4d4d' });
+  $('cluster-perf-wait').hidden = pts.length >= 2;
+  if (!window.Chart) return;
+  const time = (t) => new Date(t * 1000).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  if (!perf) {
+    const options = baseChartOptions({ labels: [] }, 'Account value');
+    options.scales.x.ticks.callback = time;
+    const line = { data: [], pointRadius: 0 };
+    const chart = new window.Chart($('cluster-perf-chart'), {
+      type: 'line',
+      data: { datasets: [
+        { ...line, label: 'Value', borderColor: '#5aa2ff', borderWidth: 1.8 },
+        { ...line, label: 'Started with', borderColor: '#8a8178', borderDash: [5, 4], borderWidth: 1.2 },
+        { label: 'Buy', marks: 'buy', data: [], backgroundColor: '#2fcf7a', borderColor: '#2fcf7a' },
+        { label: 'Sell', marks: 'sell', data: [], backgroundColor: '#ff5c5c', borderColor: '#ff5c5c' },
+      ] },
+      options,
+    });
+    const kit = ChartKit.create({ key: 'perf', identity, box: $('cluster-perf-charts'), labelOf: time, charts: [{ chart, name: 'value', log: true, compare: true }] });
+    perf = cluster.perfChart = { identity, chart, kit };
   }
-  const fmt = (t) => new Date(t * 1000).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-  add('text', { x: L, y: H - 8, 'font-size': 11, fill: '#999' }, fmt(t0));
-  add('text', { x: W - R, y: H - 8, 'font-size': 11, fill: '#999', 'text-anchor': 'end' }, fmt(t1));
+  // The axis covers the trades too: the first fill can come before the first recorded value.
+  const times = [...p.equity.map((x) => x.t), ...p.trades.map((t) => t.t)];
+  if (!times.length) times.push(Date.now() / 1000);
+  const from = Math.min(...times);
+  const to = Math.max(...times);
+  const at = (t) => {
+    let best = null;
+    for (const x of pts) if (!best || Math.abs(x.x - t) < Math.abs(best.x - t)) best = x;
+    return best ? best.y : p.capital;
+  };
+  perf.chart.data.datasets[0].data = pts;
+  perf.chart.data.datasets[1].data = [{ x: from, y: p.capital }, { x: to, y: p.capital }];
+  perf.kit.setMarkers(perf.chart, p.trades.map((t) => ({ x: t.t, y: at(t.t), side: t.shares > 0 ? 'buy' : 'sell', text: `${t.shares > 0 ? 'buy' : 'sell'} ${Math.abs(t.shares)} ${t.symbol} @ ${fmtNum(t.price, 4)}` })));
+  perf.kit.setData(from, to > from ? to : from + 1);
 }
 
 function perfCsv(p) {
@@ -2489,7 +2552,7 @@ function renderDetail(d, change) {
 
   if (change.first || change.newBars) {
     const data = {
-      symbol: s.symbols[0], offset: cur.offset, labels: cur.labels, close: cur.close, equity: cur.equity, drawdown: cur.drawdown,
+      symbol: s.symbols[0], identity: `${cur.id}:${s.symbols[0]}`, offset: cur.offset, labels: cur.labels, close: cur.close, equity: cur.equity, drawdown: cur.drawdown,
       buyHold: cur.firstClose ? cur.close.map((c) => (s.initial_cash / cur.firstClose) * c) : cur.close.map(() => s.initial_cash), trades: cur.trades,
     };
     showCharts('lv', { price: 'lv-price', equity: 'lv-equity', dd: 'lv-dd' }, data);
@@ -2498,7 +2561,7 @@ function renderDetail(d, change) {
     // a manual flatten can add trades without a new bar
     const price = state.charts.lvprice;
     if (price) showCharts('lv', { price: 'lv-price', equity: 'lv-equity', dd: 'lv-dd' }, {
-      symbol: s.symbols[0], offset: cur.offset, labels: cur.labels, close: cur.close, equity: cur.equity, drawdown: cur.drawdown,
+      symbol: s.symbols[0], identity: `${cur.id}:${s.symbols[0]}`, offset: cur.offset, labels: cur.labels, close: cur.close, equity: cur.equity, drawdown: cur.drawdown,
       buyHold: cur.firstClose ? cur.close.map((c) => (s.initial_cash / cur.firstClose) * c) : cur.close.map(() => s.initial_cash), trades: cur.trades,
     });
   }
@@ -2535,7 +2598,7 @@ function renderTrades() {
   const body = document.querySelector('#dep-trades tbody');
   body.textContent = '';
   const trades = live.cur.trades;
-  for (let i = trades.length - 1; i >= 0 && body.children.length < 300; i--) {
+  for (let i = trades.length - 1; i >= 0 && body.children.length < 2000; i--) {
     const t = trades[i];
     const tr = el('tr');
     for (const [text, cls] of [[String(t.bar)], [t.label], [t.side, t.side], [fmtNum(t.shares, 4)], [fmtNum(t.price, 4)], [t.process], [t.state], [t.pnl === null ? '' : fmtNum(t.pnl), t.pnl > 0 ? 'buy' : t.pnl < 0 ? 'sell' : '']]) tr.append(el('td', { textContent: text, className: cls || '' }));

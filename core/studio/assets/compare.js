@@ -2,7 +2,7 @@
 // Uses the helpers of app.js ($, el, api, fmtNum, baseChartOptions, PALETTE, state).
 'use strict';
 
-const compare = { builtins: null, charts: [], running: false };
+const compare = { builtins: null, charts: [], kit: null, running: false };
 const COMPARE_DEFAULTS = ['buy_and_hold', 'rebalance', 'trailing_stop', 'long_average'];
 
 async function openCompare() {
@@ -168,13 +168,14 @@ function renderCompare(results) {
   $('cmp-notes').hidden = !notes.length;
   $('cmp-notes').textContent = notes.slice(0, 8).join('\n');
 
+  if (compare.kit) compare.kit.destroy();
+  compare.kit = null;
   compare.charts.forEach((c) => c.destroy());
   compare.charts = [];
   if (!ran.length) return;
   const labels = ran[0].labels;
   const chart = (canvas, title, values, format) => {
     const options = baseChartOptions({ labels }, title);
-    options.scales.x.max = labels.length - 1;
     options.scales.y.ticks.callback = format;
     options.interaction = { mode: 'index', intersect: false };
     options.plugins.tooltip = {
@@ -186,6 +187,7 @@ function renderCompare(results) {
     else options.plugins.legend.onClick = (_, item) => {
       const show = !compare.charts[0].isDatasetVisible(item.datasetIndex);
       for (const c of compare.charts) { c.setDatasetVisibility(item.datasetIndex, show); c.update(); }
+      compare.kit.showPins();
     };
     compare.charts.push(new window.Chart($(canvas), {
       type: 'line',
@@ -195,6 +197,19 @@ function renderCompare(results) {
   };
   chart('cmp-value', 'Account value', (r) => r.equity, (v) => '$' + Math.round(v).toLocaleString());
   chart('cmp-drop', 'Drop from the highest point so far', (r) => r.stats.drops, (v) => v.toFixed(0) + '%');
+  compare.kit = ChartKit.create({
+    key: 'cmp',
+    identity: $('cmp-symbols').value.trim().toUpperCase(),
+    box: $('cmp-charts'),
+    bars: true,
+    labelOf: (x) => (labels[Math.round(x)] || '').slice(0, 10),
+    xOf: (day) => { const i = labels.findIndex((l) => l.slice(0, 10) === day); return i < 0 ? undefined : i; },
+    charts: [
+      { chart: compare.charts[0], name: 'value', log: true, compare: true },
+      { chart: compare.charts[1], name: 'drop', hideable: 'drawdown' },
+    ],
+  });
+  compare.kit.setData(0, Math.max(labels.length - 1, 1));
 }
 
 $('view-compare').addEventListener('click', () => setView('compare'));

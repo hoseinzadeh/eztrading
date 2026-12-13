@@ -134,10 +134,12 @@
       <div id="bt-results" hidden>
         <div id="stats" class="stats"></div>
         <div id="warnings" class="warn-box" hidden></div>
+        <div id="bt-charts" class="chart-group">
         <div class="chart-box"><canvas id="chart-price"></canvas></div>
         <div id="strip" class="strip"></div>
         <div class="chart-box short"><canvas id="chart-equity"></canvas></div>
         <div class="chart-box tiny"><canvas id="chart-dd"></canvas></div>
+        </div>
         <div class="row"><button id="btn-golden" class="btn">Save as test</button><span class="muted">pins these trades and the final state as a regression test</span></div>
         <h3>Trades</h3>
         <div class="table-wrap"><table id="trades"><thead><tr><th>Bar</th><th>Date</th><th>Side</th><th>Shares</th><th>Price</th><th>Process</th><th>State</th><th>P&amp;L</th></tr></thead><tbody></tbody></table></div>
@@ -229,7 +231,7 @@
       <div id="dep-kpis" class="stats"></div>
 
       <div class="live-grid">
-        <div class="live-charts">
+        <div id="lv-charts" class="live-charts chart-group">
           <div class="chart-box"><canvas id="lv-price"></canvas></div>
           <div id="lv-strip" class="strip"></div>
           <div class="chart-box short"><canvas id="lv-equity"></canvas></div>
@@ -275,8 +277,10 @@
     </div>
     <p id="cmp-empty" class="muted">Tick strategies on the left, then press Compare. Each one gets the same money, stocks and dates.</p>
     <div id="cmp-results" hidden>
+      <div id="cmp-charts" class="chart-group">
       <div class="chart-box cmp-tall"><canvas id="cmp-value"></canvas></div>
       <div class="chart-box short"><canvas id="cmp-drop"></canvas></div>
+      </div>
       <div class="table-wrap cmp-table-wrap"><table id="cmp-table"><thead><tr><th>Strategy</th><th>Ended with</th><th>Total return</th><th>Per year</th><th>Worst drop</th><th>Trades</th></tr></thead><tbody></tbody></table></div>
       <div id="cmp-notes" class="warn-box" hidden></div>
       <p class="hint">Past results don't predict future ones. Trying many strategies and keeping the best makes it look better than it is.</p>
@@ -305,7 +309,8 @@
       <div id="cluster-perf-wrap" class="perf-detail" hidden>
         <div class="row"><h3 class="side-h" id="cluster-perf-title"></h3><button type="button" id="cluster-perf-csv" class="btn">Download trades (CSV)</button><button type="button" id="cluster-perf-close" class="btn">Close</button></div>
         <div id="cluster-perf-stats" class="perf-stats"></div>
-        <svg id="cluster-perf-chart" class="perf-chart" viewBox="0 0 720 240" role="img" aria-label="Account value over time"></svg>
+        <p id="cluster-perf-wait" class="muted">Waiting for the first values…</p>
+        <div id="cluster-perf-charts" class="chart-group"><div class="chart-box cmp-tall"><canvas id="cluster-perf-chart" role="img" aria-label="Account value over time"></canvas></div></div>
         <h4 class="side-h">Holdings now</h4>
         <div class="table-wrap"><table id="cluster-perf-holdings"><thead><tr><th>Symbol</th><th>Shares</th><th>Price</th><th>Value</th></tr></thead><tbody></tbody></table></div>
         <h4 class="side-h">Trades</h4>
@@ -549,6 +554,7 @@
 <script src="https://cdn.jsdelivr.net/npm/dompurify@3.1.6/dist/purify.min.js" integrity="sha384-+VfUPEb0PdtChMwmBcBmykRMDd+v6D/oFmB3rZM/puCMDYcIvF968OimRh4KQY9a" crossorigin="anonymous"></script>
 <script src="https://cdn.jsdelivr.net/npm/monaco-editor@0.50.0/min/vs/loader.js" integrity="sha384-6dL6PzuB2Ah5xpeMPnVze1iuvqyP3DOLQwLqglKlj9vHFfC2k3hOLIU01CbLAtH+" crossorigin="anonymous"></script>
 <script src="/sml-language.js"></script>
+<script src="/charts.js"></script>
 <script src="/app.js"></script>
 <script src="/compare.js"></script>
 <script src="/account.js" onerror="this.remove()"></script>
