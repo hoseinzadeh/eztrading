@@ -38,7 +38,8 @@ Position &Account::buy(const Symbol &sym, float shares, float &purchased, Worker
     {
         std::lock_guard<std::mutex> lock(b.m);
         pos = &b.positions[sym];
-        if (job->is_preprocessing) return *pos;
+        purchased = 0;
+        if (job->is_preprocessing || !sml::begin_order()) return *pos;
         bool priced = b.tracked && sml::last_price(sym, price, ts) && price > 0;
         if (priced) {
             float affordable = (float)std::max(0.0, b.cash / price);
@@ -73,7 +74,7 @@ Position &Account::sell(const Symbol &sym, float shares, Worker *job) {
     {
         std::lock_guard<std::mutex> lock(b.m);
         pos = &b.positions[sym];
-        if (job->is_preprocessing) return *pos;
+        if (job->is_preprocessing || !sml::begin_order()) return *pos;
         val = std::min(pos->shares, shares);
         const float before = pos->shares;
         const double cash_before = b.cash;

@@ -648,20 +648,41 @@ unsafe extern "C" fn keep(ctx: *mut c_void, s: *const c_char, n: usize) {
     (*(ctx as *mut String)).push_str(&String::from_utf8_lossy(text));
 }
 
+type HaltFn = unsafe extern "C" fn(*mut c_void, u32) -> c_int;
+
 /// What the runtime hands the host when a bot's state must not be lost.
+#[derive(Default)]
+struct Handed {
+    states: Mutex<Vec<String>>,
+    /// Stop the bot (as the job server does) while its first trade is still being kept.
+    stop_at_first: std::sync::atomic::AtomicBool,
+    machine: std::sync::atomic::AtomicUsize,
+    halt: std::sync::OnceLock<HaltFn>,
+    /// Whether the stop had to wait, and whether it then succeeded.
+    stop: Mutex<Option<(bool, std::thread::JoinHandle<c_int>)>>,
+}
+
 unsafe extern "C" fn on_saved(ctx: *mut c_void, _run: u32, state: *const c_char) {
-    let saved = &*(ctx as *const Mutex<Vec<String>>);
-    saved.lock().unwrap().push(CStr::from_ptr(state).to_string_lossy().into_owned());
+    let handed = &*(ctx as *const Handed);
+    let state = CStr::from_ptr(state).to_string_lossy().into_owned();
+    let traded = state.contains("\npos\t");
+    handed.states.lock().unwrap().push(state);
+    if traded && handed.stop_at_first.swap(false, Ordering::SeqCst) {
+        let (machine, halt) = (handed.machine.load(Ordering::SeqCst), *handed.halt.get().unwrap());
+        let stopping = std::thread::spawn(move || halt(machine as *mut c_void, 5_000));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        *handed.stop.lock().unwrap() = Some((!stopping.is_finished(), stopping));
+    }
 }
 
 /// Runs `machine` on `closes[from..to]` in a fresh copy of the plugin, starting from `saved`.
 fn run_part(so: &Path, machine: &str, closes: &[f64], from: usize, to: usize, saved: Option<&Saved>) -> (Vec<String>, Saved) {
-    let (logs, state, _) = run_part_hooked(so, machine, closes, from, to, saved);
+    let (logs, state, _) = run_part_hooked(so, machine, closes, from, to, saved, Box::leak(Box::default()));
     (logs, state)
 }
 
 /// [`run_part`], with the states the runtime handed the host along the way.
-fn run_part_hooked(so: &Path, machine: &str, closes: &[f64], from: usize, to: usize, saved: Option<&Saved>) -> (Vec<String>, Saved, Vec<String>) {
+fn run_part_hooked(so: &Path, machine: &str, closes: &[f64], from: usize, to: usize, saved: Option<&Saved>, handed: &'static Handed) -> (Vec<String>, Saved, Vec<String>) {
     static RUN: AtomicU64 = AtomicU64::new(1000);
     let run = RUN.fetch_add(1, Ordering::SeqCst);
     let copies = std::env::temp_dir().join(format!("ezt-parity-{}", std::process::id()));
@@ -670,12 +691,12 @@ fn run_part_hooked(so: &Path, machine: &str, closes: &[f64], from: usize, to: us
     std::fs::copy(so, &copy).unwrap();
     let lib = Box::leak(Box::new(dlopen::raw::Library::open(&copy).expect("the plugin loads")));
     let out: &'static Output = Box::leak(Box::default());
-    let handed: &'static Mutex<Vec<String>> = Box::leak(Box::default());
     unsafe {
         let set_log: unsafe extern "C" fn(unsafe extern "C" fn(*mut c_void, c_int, *const c_char), *mut c_void) = lib.symbol("ezt_set_log").unwrap();
         set_log(on_log, out as *const Output as *mut c_void);
         let set_saved: unsafe extern "C" fn(unsafe extern "C" fn(*mut c_void, u32, *const c_char), *mut c_void) = lib.symbol("ezt_set_saved_hook").unwrap();
-        set_saved(on_saved, handed as *const Mutex<Vec<String>> as *mut c_void);
+        set_saved(on_saved, handed as *const Handed as *mut c_void);
+        handed.halt.get_or_init(|| lib.symbol("ezt_machine_halt").unwrap());
         let set_bar_secs: unsafe extern "C" fn(f64) = lib.symbol("ezt_set_bar_seconds").unwrap();
         set_bar_secs(BAR_SECS);
         let set_ticker: unsafe extern "C" fn(*const c_char, i64, f32, f32, f32, f32, c_int) = lib.symbol("ezt_set_ticker").unwrap();
@@ -707,6 +728,7 @@ fn run_part_hooked(so: &Path, machine: &str, closes: &[f64], from: usize, to: us
                 let name = CString::new(machine).unwrap();
                 machine_ptr = launch(run as u32, sch, name.as_ptr(), std::ptr::null_mut());
                 assert!(!machine_ptr.is_null(), "the plugin has no machine {machine}");
+                handed.machine.store(machine_ptr as usize, Ordering::SeqCst);
             }
             step_bar(sch);
         }
@@ -718,7 +740,7 @@ fn run_part_hooked(so: &Path, machine: &str, closes: &[f64], from: usize, to: us
         let cash: f64 = state.lines().find_map(|l| l.strip_prefix("cash\t")).unwrap().parse().unwrap();
         let real = book(machine_ptr, None, std::ptr::null_mut());
         assert!((cash - real).abs() < 1e-6, "saved cash {cash}, account {real}");
-        let handed = std::mem::take(&mut *handed.lock().unwrap());
+        let handed = std::mem::take(&mut *handed.states.lock().unwrap());
         // (without the bot's number, which differs from run to run)
         let tag = format!("[bot {run}] ");
         let logs = std::mem::take(&mut *out.logs.lock().unwrap()).into_iter().map(|l| l.replace(&tag, "")).collect();
@@ -752,7 +774,7 @@ fn static_variables_are_per_process_and_outlive_a_restart() {
     let Some(so) = plugin("snapshot_static") else { return };
     let closes: Vec<f64> = (0..160).map(|i| 100.0 + 12.0 * (i as f64 / 7.0).sin() + (i % 5) as f64).collect();
     // As Studio runs it: each process has its own variables.
-    let (whole, _, handed) = run_part_hooked(&so, "snapshot_static::Twins", &closes, 0, closes.len(), None);
+    let (whole, _, handed) = run_part_hooked(&so, "snapshot_static::Twins", &closes, 0, closes.len(), None, Box::leak(Box::default()));
     let src = std::fs::read_to_string(source("snapshot_static")).unwrap();
     let studio = backtest_with_ai(&studio::model::parse(&src).unwrap(), &market_from_closes("TEST", &closes, BAR_SECS), &Config { initial_cash: 10_000.0, ..Config::default() }, None).unwrap();
     assert_same("snapshot_static.sm", &studio.logs, &whole);
@@ -776,4 +798,18 @@ fn static_variables_are_per_process_and_outlive_a_restart() {
         // the `transient` counter started again
         assert!(uptimes(&logs).last() < uptimes(&whole).last(), "restarted at {cuts:?}");
     }
+}
+
+#[test]
+fn stopping_a_bot_waits_for_its_trade_and_allows_no_more() {
+    let Some(so) = plugin("snapshot_static") else { return };
+    let closes: Vec<f64> = (0..60).map(|i| 100.0 + 12.0 * (i as f64 / 7.0).sin() + (i % 5) as f64).collect();
+    let handed: &'static Handed = Box::leak(Box::default());
+    handed.stop_at_first.store(true, Ordering::SeqCst);
+    let (_, (state, _), _) = run_part_hooked(&so, "snapshot_static::Twins", &closes, 0, closes.len(), None, handed);
+    let (waited, stopping) = handed.stop.lock().unwrap().take().expect("the bot traded");
+    assert!(waited, "the stop did not wait for the trade to be kept");
+    assert_eq!(stopping.join().unwrap(), 1, "the stop timed out");
+    // Only the first order happened; the other process's buys, and the sells, were refused.
+    assert!(state.contains("pos\tTEST\t5\n"), "{state}");
 }

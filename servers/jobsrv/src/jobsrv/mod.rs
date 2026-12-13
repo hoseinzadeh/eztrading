@@ -28,11 +28,16 @@ pub struct Plugin {
     hooks: EngineHooks,
 }
 
+/// How long a stop waits for a trade under way.
+const HALT_WAIT_MS: std::ffi::c_uint = 10_000;
+
 pub struct Run {
     user_id: u32,
     plugin_id: u32,
     machine_name: String,
     machine_json: String,
+    /// Of the runtime this bot runs in (a reloaded plugin has another).
+    halt: Option<ai::HaltFn>,
     sch_idx: usize,
     handle: *mut std::ffi::c_void,
     options: BotOptions,
@@ -373,6 +378,7 @@ impl JobSrv {
                         Run {
                             user_id,
                             plugin_id: *plugin_id,
+                            halt: plugin.hooks.halt(),
                             machine_name,
                             machine_json,
                             sch_idx: self.sch_idx,
@@ -467,6 +473,12 @@ impl JobSrv {
         let Some(run) = self.runs.remove(&run_id) else {
             return Err(failed!(format!("No bot {run_id} is running on this server")));
         };
+        // No more orders, and one under way is recorded before the record is closed.
+        if let Some(halt) = run.halt {
+            if unsafe { halt(run.handle, HALT_WAIT_MS) } == 0 {
+                eprintln!("Bot {run_id} did not finish its trade in time; it may be missing from its history");
+            }
+        }
         state::forget(run_id, false);
         perf::finish(&self.db_config, run_id);
         println!("Stopping bot {run_id} for user {} (machine {} from plugin {})", run.user_id, run.machine_name.trim_end_matches('\0'), run.plugin_id);

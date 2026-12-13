@@ -218,6 +218,9 @@ history are saved in the database and loaded before the bot is launched again.
 * The price history (`bot_history`) is looked at once a minute and written if it changed, so up to
   a minute of bars can be missing after a crash.
 
+Stopping a bot first refuses further orders, then waits (up to 10 s) for a trade under way to be
+saved, so that it is in the bot's history.
+
 Stopping or replacing a bot removes both records. Where states are kept is one interface
 (`StateStore` in `servers/jobsrv/src/jobsrv/state.rs`), so another store can be added. What
 is not saved, and other limits, are in [deploy.md](deploy.md#what-without-interrupting-means). Plugins are written to a new file on every load (a

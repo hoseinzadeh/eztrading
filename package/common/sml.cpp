@@ -1,6 +1,7 @@
 // The SML standard library for compiled strategies. See package/inc/sml.h. Every rule here
 // mirrors Studio's interpreter (core/studio/src/sim*), so a strategy behaves the same in a
 // backtest and in a deployment; tests/parity checks that they agree.
+#include <pthread.h>
 #include <eztrading.h>
 #include <sml.h>
 
@@ -62,6 +63,11 @@ struct Change {
     double shares, cash;
 };
 thread_local std::vector<Change> changes;
+/// Whether the wake on this thread has ordered something, and whether the thread could be
+/// cancelled (by a stop, or the job deadline) before it did.
+thread_local bool wake_ordered = false;
+thread_local int cancel_before_order = 0;
+
 thread_local machine *bound = nullptr;
 } // namespace
 
@@ -138,6 +144,26 @@ snapshot::Reader machine::restored(const std::string &key) {
 // Only this process's own orders go into the committed account: another process of the bot may be
 // part way through a wake, and its orders belong with its variables, at its own commit.
 void machine::commit(const std::string &key, const snapshot::Writer &process) {
+    int state_before = 0;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &state_before);
+    // Runs when the commit is done, saved or not: a stop waiting for this order may go on.
+    struct OrderDone {
+        machine &m;
+        int state_before;
+        ~OrderDone() {
+            int restore = state_before;
+            if (wake_ordered) {
+                wake_ordered = false;
+                restore = cancel_before_order;
+                {
+                    std::lock_guard<std::mutex> lock(m.order_m_);
+                    m.ordering_--;
+                }
+                m.order_cv_.notify_all();
+            }
+            pthread_setcancelstate(restore, nullptr);
+        }
+    } done{*this, state_before};
     std::lock_guard<std::mutex> committing(commit_m_);
     snapshot::Writer members;
     __save_members(members);
@@ -185,6 +211,23 @@ std::string machine::snapshot_text() const {
         for (auto &[name, value] : entry.vars) out += "var\t" + snapshot::escape(name) + "\t" + snapshot::escape(value) + "\n";
     }
     return out;
+}
+
+bool machine::begin_order() {
+    std::lock_guard<std::mutex> lock(order_m_);
+    if (halted_) return false;
+    if (!wake_ordered) {
+        wake_ordered = true;
+        ordering_++;
+        pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_before_order);
+    }
+    return true;
+}
+
+bool machine::halt(std::chrono::milliseconds wait) {
+    std::unique_lock<std::mutex> lock(order_m_);
+    halted_ = true;
+    return order_cv_.wait_for(lock, wait, [this] { return ordering_ == 0; });
 }
 
 machine *machine::current() { return bound; }
@@ -868,6 +911,11 @@ bool last_price(const std::string &sym, double &price, int64_t &ts) {
     return std::isfinite(price);
 }
 
+bool begin_order() {
+    machine *m = machine::current();
+    return !m || m->begin_order();
+}
+
 void note_change(const Book &book, const std::string &sym, double shares, double cash) {
     changes.push_back({&book, sym, shares, cash});
 }
@@ -1369,6 +1417,10 @@ extern "C" unsigned long long ezt_machine_snapshot(sml::machine *m, void (*write
         write(ctx, text.data(), text.size());
     }
     return version;
+}
+
+extern "C" int ezt_machine_halt(sml::machine *m, unsigned wait_ms) {
+    return !m || m->halt(std::chrono::milliseconds(wait_ms));
 }
 
 extern "C" void ezt_set_saved_hook(void (*fn)(void *, unsigned, const char *), void *ctx) {

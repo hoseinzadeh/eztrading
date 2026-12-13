@@ -2,6 +2,8 @@
 
 #include <cstring>
 #include <cassert>
+#include <chrono>
+#include <condition_variable>
 #include <mutex>
 #include <utils.h>
 #include <sig.h>
@@ -41,6 +43,12 @@ namespace sml {
         /// One commit at a time, so that what the host is handed is never older than what
         /// it has been handed before.
         std::mutex commit_m_;
+        /// Wakes that have ordered something and not yet committed it, and whether the bot is
+        /// being stopped, after which it orders nothing more.
+        std::mutex order_m_;
+        std::condition_variable order_cv_;
+        int ordering_ = 0;
+        bool halted_ = false;
         std::map<std::string, double> held_;
         double cash_ = 0;
         bool members_restored_ = false;
@@ -102,6 +110,12 @@ namespace sml {
         /// The state as text, and how many wakes it includes (unchanged: nothing new to save).
         std::string snapshot_text() const;
         unsigned long long snapshot_version() const { return snap_version_.load(); }
+        /// Called before an order: false if the bot is being stopped. A wake that has ordered
+        /// cannot be cancelled until it has committed.
+        bool begin_order();
+        /// Refuses further orders and waits for those under way to be committed. False if one
+        /// is still not committed after `wait`.
+        bool halt(std::chrono::milliseconds wait);
         /// Not locked while a commit is under way.
         std::unique_lock<std::mutex> between_commits() { return std::unique_lock<std::mutex>(commit_m_, std::try_to_lock); }
 
@@ -129,6 +143,8 @@ double ezt_machine_book(sml::machine *m, void (*held)(void *ctx, const char *sym
 /// Called during a commit that must not be lost (a trade, or a process changing state), with the
 /// bot's state; returns once the host has kept it.
 void ezt_set_saved_hook(void (*fn)(void *ctx, unsigned run, const char *state), void *ctx);
+/// Before a bot is stopped: see `sml::machine::halt`.
+int ezt_machine_halt(sml::machine *m, unsigned wait_ms);
 /// The saved state of the next machine built on this thread (from `ezt_machine_snapshot`).
 void ezt_next_snapshot(const char *text);
 /// A bot's state as text, given to `write`; returns how many wakes it includes.

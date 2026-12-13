@@ -43,8 +43,15 @@ fn runs() -> MutexGuard<'static, HashMap<u32, Entry>> {
     RUNS.get_or_init(Default::default).lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// Trades of bots whose record is not there yet: a bot can trade in its first wake, before
+/// [`start`] has run.
+fn early() -> MutexGuard<'static, HashMap<u32, Vec<Trade>>> {
+    static EARLY: OnceLock<Mutex<HashMap<u32, Vec<Trade>>>> = OnceLock::new();
+    EARLY.get_or_init(Default::default).lock().unwrap_or_else(|p| p.into_inner())
+}
+
 enum Cmd {
-    Start(Box<Entry>),
+    Start(u32),
     Stop(u32, Sender<()>),
 }
 
@@ -85,7 +92,17 @@ pub fn start(
         equity: vec![Point { t, equity: capital, cash: capital }],
         ..Default::default()
     };
-    let _ = thread(db_config).send(Cmd::Start(Box::new(Entry { perf, machine, book, dirty: true })));
+    let tx = thread(db_config);
+    let mut entry = Entry { perf, machine, book, dirty: true };
+    // In place at once, so that no trade made from here on finds no record.
+    {
+        let mut runs = runs();
+        for t in early().remove(&run).unwrap_or_default() {
+            entry.perf.push_trade(t);
+        }
+        runs.insert(run, entry);
+    }
+    let _ = tx.send(Cmd::Start(run));
 }
 
 /// A bot is being stopped: take its last account value and close its record. Returns when that
@@ -127,6 +144,9 @@ pub fn record<F: FnOnce(Option<&Perf>) -> bool>(run: u32, trades: Vec<Trade>, wr
             e.dirty = !write(Some(&e.perf));
         }
         None => {
+            if changed {
+                early().entry(run).or_default().extend(trades);
+            }
             write(None);
         }
     }
@@ -206,11 +226,11 @@ fn save(db: &mut dyn Store, perf: &Perf) {
 }
 
 /// Runs of this bot number that never got an end (the server went down): close them.
-fn close_old(db: &mut dyn Store, run: u32) {
+fn close_old(db: &mut dyn Store, run: u32, current: i64) {
     let Ok(rows) = db.config_list(Some(KIND)) else { return };
     for r in rows {
         if let Ok(mut p) = serde_json::from_value::<Perf>(r.body) {
-            if p.run == run && p.ended.is_none() {
+            if p.run == run && p.ended.is_none() && p.started != current {
                 p.ended = Some(p.equity.last().map(|x| x.t).unwrap_or(p.started));
                 p.end_reason = Some("restarted".into());
                 save(db, &p);
@@ -240,11 +260,13 @@ fn run(cfg: DbConfig, rx: Receiver<Cmd>) {
     forget_old(db.as_mut());
     loop {
         match rx.recv_timeout(SAMPLE_EVERY) {
-            Ok(Cmd::Start(mut entry)) => {
-                close_old(db.as_mut(), entry.perf.run);
-                save(db.as_mut(), &entry.perf);
-                entry.dirty = false;
-                runs().insert(entry.perf.run, *entry);
+            Ok(Cmd::Start(run)) => {
+                let mut runs = runs();
+                if let Some(e) = runs.get_mut(&run) {
+                    close_old(db.as_mut(), run, e.perf.started);
+                    e.dirty = false;
+                    save(db.as_mut(), &e.perf);
+                }
             }
             Ok(Cmd::Stop(run, ack)) => {
                 let finished = runs().remove(&run);

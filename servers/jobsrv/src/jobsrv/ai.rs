@@ -97,6 +97,8 @@ type LogFn = unsafe extern "C" fn(ctx: *mut c_void, level: c_int, line: *const s
 type SetLogFn = unsafe extern "C" fn(f: Option<LogFn>, ctx: *mut c_void);
 type CapitalFn = unsafe extern "C" fn(capital: f64);
 type FillFn = unsafe extern "C" fn(ctx: *mut c_void, run: u32, sym: *const std::ffi::c_char, shares: f64, price: f64, ts: i64);
+/// The runtime's `ezt_machine_halt`.
+pub type HaltFn = unsafe extern "C" fn(machine: *mut c_void, wait_ms: std::ffi::c_uint) -> c_int;
 type SetFillFn = unsafe extern "C" fn(f: Option<FillFn>, ctx: *mut c_void);
 
 /// The per-run hooks of one loaded plugin's runtime.
@@ -108,6 +110,7 @@ pub struct EngineHooks {
     capital: Option<CapitalFn>,
     book: Option<super::perf::BookFn>,
     state: Option<super::state::StateHooks>,
+    halt: Option<HaltFn>,
 }
 
 impl EngineHooks {
@@ -147,6 +150,7 @@ impl EngineHooks {
         };
         EngineHooks {
             state: state(),
+            halt: sym(b"ezt_machine_halt\0").map(|p| std::mem::transmute::<*mut c_void, HaltFn>(p)),
             capital: sym(b"ezt_next_capital\0").map(|p| std::mem::transmute::<*mut c_void, CapitalFn>(p)),
             book: sym(b"ezt_machine_book\0").map(|p| std::mem::transmute::<*mut c_void, super::perf::BookFn>(p)),
             run_id: sym(b"ezt_next_run_id\0").map(|p| std::mem::transmute::<*mut c_void, RunIdFn>(p)),
@@ -185,6 +189,11 @@ impl EngineHooks {
     /// The runtime's reader of a bot's account.
     pub fn book(&self) -> Option<super::perf::BookFn> {
         self.book
+    }
+
+    /// How to stop a bot's trading before the bot is stopped.
+    pub fn halt(&self) -> Option<HaltFn> {
+        self.halt
     }
 
     /// The plugin can save and load a bot's state.
