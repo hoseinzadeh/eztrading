@@ -44,6 +44,8 @@ pub fn open(dir: &Path, shared: &Shared) -> Result<AppState, String> {
     let data = Arc::new(ezt_data::Registry::new(database, keys));
 
     let live = crate::live::Manager::open_full(dir, brokers, inference, config::live_limits(&settings), data)?;
+    // Another account can't make the server call its own network.
+    live.notifier().restrict();
     // The account's own cluster settings are not used: they are wired to a cluster that goes nowhere.
     config::wire(&settings, live.clone(), crate::cluster::Cluster::new(None));
     Ok(AppState {

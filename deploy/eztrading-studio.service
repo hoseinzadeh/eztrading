@@ -1,0 +1,24 @@
+[Unit]
+Description=EZTrading Strategy Studio
+After=network-online.target mysql.service
+Wants=network-online.target
+
+[Service]
+User=eztrading
+EnvironmentFile=/etc/eztrading/studio.env
+WorkingDirectory=/opt/eztrading/current
+# It listens on this machine only; nginx serves it over HTTPS.
+ExecStart=/opt/eztrading/current/bin/ezt-studio --dir /var/lib/eztrading/workspace --port 8787 --stdlib /opt/eztrading/current/package/libs $EZT_STUDIO_ARGS
+# SIGINT lets the deployments stop cleanly; they are rebuilt from their logs on the next start.
+KillSignal=SIGINT
+TimeoutStopSec=60
+Restart=always
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/eztrading
+
+[Install]
+WantedBy=multi-user.target

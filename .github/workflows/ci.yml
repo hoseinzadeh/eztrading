@@ -36,4 +36,7 @@ jobs:
       - name: Syntax-check the Studio front end
         run: |
           node --check core/studio/assets/app.js
+          node --check core/studio/assets/charts.js
+          node --check core/studio/assets/compare.js
+          node --check core/studio/assets/notify.js
           node --check core/studio/assets/sml-language.js

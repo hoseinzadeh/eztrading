@@ -159,6 +159,11 @@ gap.
 A lock file keeps two Studio servers from running the same workspace's
 deployments.
 
+## Notifications
+
+Each account can be told about its own deployments by email, SMS, push, chat or webhook
+(*Notifications* in the Live view): see [deploy.md](deploy.md#notifications).
+
 ## Limits
 
 At most 50 deployments (10 running at once), 20 symbols per feed, and 100,000

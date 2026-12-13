@@ -1,0 +1,26 @@
+{
+  "title": "Webhook (any service)",
+  "channel": "webhook",
+  "fields": [
+    {
+      "name": "url",
+      "label": "Address",
+      "help": "Receives a JSON POST with title and message"
+    },
+    {
+      "name": "TOKEN",
+      "label": "Bearer token",
+      "secret": true
+    }
+  ],
+  "request": {
+    "url": "{{url}}",
+    "headers": {
+      "Authorization": "Bearer {{TOKEN}}"
+    },
+    "body": {
+      "title": "{{title}}",
+      "message": "{{message}}"
+    }
+  }
+}

@@ -1,0 +1,39 @@
+{
+  "title": "SMS (Twilio)",
+  "channel": "sms",
+  "max_per_hour": 10,
+  "max_chars": 300,
+  "fields": [
+    {
+      "name": "ACCOUNT_SID",
+      "label": "Account SID"
+    },
+    {
+      "name": "from",
+      "label": "From number",
+      "help": "Your Twilio number, like +15550001111"
+    },
+    {
+      "name": "to",
+      "label": "To number"
+    },
+    {
+      "name": "AUTH_TOKEN",
+      "label": "Auth token",
+      "secret": true
+    }
+  ],
+  "request": {
+    "url": "https://api.twilio.com/2010-04-01/Accounts/{{ACCOUNT_SID}}/Messages.json",
+    "format": "form",
+    "basic": [
+      "{{ACCOUNT_SID}}",
+      "{{AUTH_TOKEN}}"
+    ],
+    "body": {
+      "From": "{{from}}",
+      "To": "{{to}}",
+      "Body": "{{title}}\n{{message}}"
+    }
+  }
+}

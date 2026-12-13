@@ -37,6 +37,7 @@ pub const APP_CSS: &str = include_str!("../assets/app.css");
 pub const SML_JS: &str = include_str!("../assets/sml-language.js");
 pub const COMPARE_JS: &str = include_str!("../assets/compare.js");
 pub const CHARTS_JS: &str = include_str!("../assets/charts.js");
+pub const NOTIFY_JS: &str = include_str!("../assets/notify.js");
 
 
 pub type SharedLlm = Arc<dyn Llm>;
@@ -140,6 +141,7 @@ pub fn configure(cfg: &mut web::ServiceConfig, state: web::Data<AppState>) {
                 .route("/", web::get().to(|| async { page("text/html; charset=utf-8", INDEX_HTML) }))
                 .route("/app.js", web::get().to(|| async { page("text/javascript; charset=utf-8", APP_JS) }))
                 .route("/app.css", web::get().to(|| async { page("text/css; charset=utf-8", APP_CSS) }))
+                .route("/notify.js", web::get().to(|| async { page("text/javascript; charset=utf-8", NOTIFY_JS) }))
                 .route("/charts.js", web::get().to(|| async { page("text/javascript; charset=utf-8", CHARTS_JS) }))
                 .route("/compare.js", web::get().to(|| async { page("text/javascript; charset=utf-8", COMPARE_JS) }))
                 .route("/sml-language.js", web::get().to(|| async { page("text/javascript; charset=utf-8", SML_JS) }))
@@ -174,6 +176,10 @@ pub fn configure(cfg: &mut web::ServiceConfig, state: web::Data<AppState>) {
                 .route("/api/brokers/connections/{name}", web::delete().to(broker_connection_delete))
                 .route("/api/brokers/{name}/settings", web::get().to(brokers_settings))
                 .route("/api/brokers/{name}/test", web::post().to(brokers_test))
+                .route("/api/notifications", web::get().to(notify_list))
+                .route("/api/notifications/{name}", web::put().to(notify_save))
+                .route("/api/notifications/{name}", web::delete().to(notify_delete))
+                .route("/api/notifications/{name}/test", web::post().to(notify_test))
                 .route("/api/data-providers", web::get().to(data_list))
                 .route("/api/data-providers/schema", web::get().to(data_schema))
                 .route("/api/data-providers/import", web::post().to(data_import))
@@ -1618,6 +1624,73 @@ async fn brokers_test(state: web::Data<AppState>, name: web::Path<String>, body:
     let symbol = body.into_inner().symbol;
     let steps = web::block(move || brokers.test(&name, symbol.as_deref())).await.map_err(|e| ApiError::internal(e.to_string()))?;
     Ok(HttpResponse::Ok().json(json!({ "ok": steps.iter().all(|s| s.ok), "steps": steps })))
+}
+
+// ---- notifications ---------------------------------------------------------
+
+/// The account's channels (secret values are never sent back) and what can be added.
+async fn notify_list(state: web::Data<AppState>) -> ApiResult {
+    let n = state.live.notifier().clone();
+    let channels = web::block(move || -> Result<Vec<Value>, String> {
+        let mut out = vec![];
+        for name in n.names()? {
+            let Some(c) = n.channel(&name)? else { continue };
+            let fields: Vec<Value> = c.fields.iter().map(|f| json!({ "name": f.name, "label": f.label, "help": f.help, "secret": f.secret, "value": c.values.get(&f.name), "set": f.secret && n.has_secret(&name, &c, &f.name) })).collect();
+            out.push(json!({ "name": name, "title": c.title, "channel": c.channel, "enabled": c.enabled, "events": c.events, "max_per_hour": c.max_per_hour, "fields": fields, "last": n.last(&name) }));
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?
+    .map_err(ApiError::internal)?;
+    let events: Vec<Value> = crate::notify::EVENTS.iter().map(|(id, label)| json!([id, label])).collect();
+    Ok(HttpResponse::Ok().json(json!({ "channels": channels, "presets": crate::notify::presets_view(), "events": events })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NotifyBody {
+    /// Starts a new channel from a preset.
+    preset: Option<String>,
+    #[serde(default)]
+    values: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    secrets: std::collections::BTreeMap<String, String>,
+    events: Option<Vec<String>>,
+    enabled: Option<bool>,
+    max_per_hour: Option<u32>,
+}
+
+async fn notify_save(state: web::Data<AppState>, name: web::Path<String>, body: web::Json<NotifyBody>) -> ApiResult {
+    let n = state.live.notifier().clone();
+    let b = body.into_inner();
+    web::block(move || -> Result<(), String> {
+        let mut c = match &b.preset {
+            Some(id) => crate::notify::preset(id).ok_or_else(|| format!("there is no preset `{id}`"))?,
+            None => n.channel(&name)?.ok_or("there is no such channel")?,
+        };
+        c.values.extend(b.values);
+        c.events = b.events.unwrap_or(c.events);
+        c.enabled = b.enabled.unwrap_or(c.enabled);
+        c.max_per_hour = b.max_per_hour.unwrap_or(c.max_per_hour);
+        n.save(&name, &c, &b.secrets)
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?
+    .map_err(ApiError::bad)?;
+    Ok(HttpResponse::Ok().json(json!({ "ok": true })))
+}
+
+async fn notify_delete(state: web::Data<AppState>, name: web::Path<String>) -> ApiResult {
+    let n = state.live.notifier().clone();
+    web::block(move || n.delete(&name)).await.map_err(|e| ApiError::internal(e.to_string()))?.map_err(ApiError::bad)?;
+    Ok(HttpResponse::Ok().json(json!({ "ok": true })))
+}
+
+async fn notify_test(state: web::Data<AppState>, name: web::Path<String>) -> ApiResult {
+    let n = state.live.notifier().clone();
+    web::block(move || n.test(&name)).await.map_err(|e| ApiError::internal(e.to_string()))?.map_err(ApiError::bad)?;
+    Ok(HttpResponse::Ok().json(json!({ "ok": true })))
 }
 
 // ---- market-data providers -------------------------------------------------

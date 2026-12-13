@@ -205,7 +205,12 @@ than the job deadline is stopped (`job_deadline_ms` per job server in `system.to
 scheduler on its own and prints how late timed and event wake-ups are; it fails if the 99th percentile
 passes 20 ms (`EZT_MAX_TIMED_LATE_MS`, `EZT_MAX_EVENT_LATE_MS`; CI allows 50 ms). After a restart a
 job server loads the plugins of its stored bots and starts them again; srvman numbers servers by the
-sorted names in `system.toml` so the ids are stable. Plugins are written to a new file on every load (a
+sorted names in `system.toml` so the ids are stable.
+
+A bot **carries on where it was**: after every wake-up its process states and variables, cash,
+positions and price history are kept, saved to the database about once a second, and loaded before
+the bot is launched again (`bot_state` records; stopping or replacing a bot removes its record). What
+is not saved, and other limits, are in [deploy.md](deploy.md#what-without-interrupting-means). Plugins are written to a new file on every load (a
 loaded library must never be overwritten).
 
 ## Limits

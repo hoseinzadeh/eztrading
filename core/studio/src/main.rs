@@ -18,6 +18,14 @@ use studio::settings::Settings;
 #[derive(Parser)]
 #[command(name = "ezt-studio", version, about = "A browser editor for SML strategies: live diagnostics, state diagrams, backtests, tests and AI assist", long_about = None)]
 struct Args {
+    /// Replay every saved deployment and print what each one holds, then exit. Writes and sends
+    /// nothing: run the old and the new version on a copy of the workspace and compare.
+    #[arg(long)]
+    replay_report: bool,
+    /// Create the first account (the owner) with this name, reading its password from standard
+    /// input, then exit. Use it on a server, so that no one else can create it first.
+    #[arg(long, value_name = "NAME")]
+    create_owner: Option<String>,
     /// Workspace directory holding your .sm strategies and .test.json files (created and filled with examples if new).
     /// Settings are kept in its .studio folder unless --db-url is given.
     #[arg(long, default_value = "strategies")]
@@ -93,6 +101,23 @@ fn is_loopback(host: &str) -> bool {
     host == "localhost" || host.parse::<std::net::IpAddr>().map_or(false, |ip| ip.is_loopback())
 }
 
+/// What this program makes of every account's saved deployments (see `live::replay_report`).
+fn replay_report(dir: &std::path::Path) -> serde_json::Value {
+    let env: studio::settings::EnvFn = Arc::new(|name: &str| std::env::var(name).ok());
+    let mut out = serde_json::Map::new();
+    out.insert("owner".into(), serde_json::json!(studio::live::replay_report(dir, env.clone())));
+    let mut others: Vec<_> = std::fs::read_dir(dir.join(".users")).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+    others.sort();
+    for user in others {
+        let name = user.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        // A removed account's folder starts with a dot: nothing of it runs.
+        if !name.starts_with('.') {
+            out.insert(name, serde_json::json!(studio::live::replay_report(&user, Arc::new(|_: &str| None))));
+        }
+    }
+    out.into()
+}
+
 fn other(e: impl ToString) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::Other, e.to_string())
 }
@@ -100,6 +125,20 @@ fn other(e: impl ToString) -> std::io::Error {
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     let args = Args::parse();
+    if args.replay_report {
+        println!("{}", serde_json::to_string_pretty(&replay_report(&args.dir)).map_err(other)?);
+        return Ok(());
+    }
+    if let Some(name) = &args.create_owner {
+        server::prepare_workspace(&args.dir)?;
+        let mut password = String::new();
+        std::io::stdin().read_line(&mut password)?;
+        let accounts = studio::accounts::Accounts::open(&args.dir).map_err(other)?;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        accounts.create_first(name, password.trim_end_matches(['\r', '\n']), now).map_err(other)?;
+        println!("Created the owner account {name}.");
+        return Ok(());
+    }
     server::prepare_workspace(&args.dir)?;
 
     let env: studio::settings::EnvFn = Arc::new(|name: &str| std::env::var(name).ok());

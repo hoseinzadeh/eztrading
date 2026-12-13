@@ -1,0 +1,69 @@
+# Test, build and install on the server. See docs/deploy.md for the secrets it needs.
+name: Deploy
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      cluster:
+        description: Also upgrade the cluster (bots save their state and carry on)
+        type: boolean
+        default: false
+      force:
+        description: Install even if the replay check finds a difference
+        type: boolean
+        default: false
+
+# One deploy at a time, and never cancel one half way.
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        run: |
+          cargo build --workspace
+          cargo test --workspace
+          scripts/check-cpp.sh
+      - name: Build the release
+        run: |
+          cargo build --release --workspace
+          deploy/bundle.sh target/release eztrading.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: eztrading.tar.gz
+          retention-days: 14
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    # Add required reviewers to this environment to approve each deploy by hand.
+    environment: production
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+      - name: Install on the server
+        env:
+          HOST: ${{ secrets.DEPLOY_HOST }}
+          KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          CLUSTER: ${{ inputs.cluster && '--cluster' || '' }}
+          FORCE: ${{ inputs.force && '--force' || '' }}
+        run: |
+          install -d -m 700 ~/.ssh
+          (umask 077; printf '%s\n' "$KEY" > ~/.ssh/deploy)
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          scp -i ~/.ssh/deploy -o BatchMode=yes eztrading.tar.gz "deploy@$HOST:eztrading.tar.gz"
+          ssh -i ~/.ssh/deploy -o BatchMode=yes "deploy@$HOST" "sudo /usr/local/sbin/eztrading-deploy /home/deploy/eztrading.tar.gz $CLUSTER $FORCE"

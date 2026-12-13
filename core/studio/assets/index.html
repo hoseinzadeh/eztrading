@@ -199,6 +199,10 @@
     <div class="row"><button id="data-add" class="btn">+ Add provider</button><button id="data-import" class="btn">Import JSON</button></div>
     <p class="hint">Where live prices come from. None are built in: each provider is a mapping of its API that you write here or import (examples in <code>examples/data-providers/</code>; see docs/data-providers.md). Providers are saved in the database. Keys you enter here are encrypted there with the master key and never shown again.</p>
     <p class="hint">Deployments run on this server, keep running when you close the browser, and are restored after a restart. They trade on a <strong>simulated account</strong> unless you pick a brokerage connection (add them by importing JSON or in the settings; see docs/brokers.md). Test a connection and use its paper environment first.</p>
+    <h3 class="side-h">Notifications</h3>
+    <p class="hint">Alerts about your deployments, by email, SMS, push, chat or a webhook. Only you see these.</p>
+    <ul id="notify-list" class="broker-list"></ul>
+    <div class="row"><select id="notify-preset" aria-label="Kind of notification"></select><button type="button" id="notify-add" class="btn">Add</button></div>
   </aside>
 
   <section class="live-main">
@@ -558,6 +562,7 @@
 <script src="/charts.js"></script>
 <script src="/app.js"></script>
 <script src="/compare.js"></script>
+<script src="/notify.js"></script>
 <script src="/account.js" onerror="this.remove()"></script>
 </body>
 </html>

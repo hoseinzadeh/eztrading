@@ -1,0 +1,17 @@
+[Unit]
+Description=EZTrading cluster (srvman and the servers it starts)
+After=network-online.target mysql.service ssh.service
+Wants=network-online.target
+
+[Service]
+User=eztrading
+WorkingDirectory=/var/lib/eztrading/cluster
+ExecStart=/opt/eztrading/cluster-current/bin/srvman /etc/eztrading/system.toml
+# The servers are started over SSH, outside this unit: stop them too, so bots save their state.
+ExecStopPost=/usr/local/sbin/eztrading-cluster-stop
+TimeoutStopSec=60
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

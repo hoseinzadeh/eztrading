@@ -1,0 +1,34 @@
+{
+  "title": "Email (Resend)",
+  "channel": "email",
+  "fields": [
+    {
+      "name": "from",
+      "label": "From",
+      "help": "An address on a domain you verified with Resend"
+    },
+    {
+      "name": "to",
+      "label": "To"
+    },
+    {
+      "name": "API_KEY",
+      "label": "API key",
+      "secret": true
+    }
+  ],
+  "request": {
+    "url": "https://api.resend.com/emails",
+    "headers": {
+      "Authorization": "Bearer {{API_KEY}}"
+    },
+    "body": {
+      "from": "{{from}}",
+      "to": [
+        "{{to}}"
+      ],
+      "subject": "{{title}}",
+      "text": "{{message}}"
+    }
+  }
+}

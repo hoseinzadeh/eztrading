@@ -168,3 +168,5 @@ Earlier versions stay MIT: everything up to and including commit
 was released under the [MIT License](https://github.com/hoseinzadeh/eztrading/blob/b1c5dd39343f89df8e52cb2193370111985a987e/LICENSE)
 and remains available under it. The Sustainable Use License applies to later
 versions.
+
+To run it on a server with accounts, HTTPS and automatic deploys, see [docs/deploy.md](docs/deploy.md).

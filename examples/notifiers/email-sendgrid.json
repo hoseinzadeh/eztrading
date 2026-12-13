@@ -1,0 +1,47 @@
+{
+  "title": "Email (SendGrid)",
+  "channel": "email",
+  "fields": [
+    {
+      "name": "from",
+      "label": "From",
+      "help": "A verified sender"
+    },
+    {
+      "name": "to",
+      "label": "To"
+    },
+    {
+      "name": "API_KEY",
+      "label": "API key",
+      "secret": true
+    }
+  ],
+  "request": {
+    "url": "https://api.sendgrid.com/v3/mail/send",
+    "headers": {
+      "Authorization": "Bearer {{API_KEY}}"
+    },
+    "body": {
+      "personalizations": [
+        {
+          "to": [
+            {
+              "email": "{{to}}"
+            }
+          ]
+        }
+      ],
+      "from": {
+        "email": "{{from}}"
+      },
+      "subject": "{{title}}",
+      "content": [
+        {
+          "type": "text/plain",
+          "value": "{{message}}"
+        }
+      ]
+    }
+  }
+}

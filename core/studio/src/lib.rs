@@ -1,3 +1,4 @@
+pub mod notify;
 pub mod accounts;
 pub mod analyze;
 pub mod brokers;

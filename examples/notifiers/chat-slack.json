@@ -1,0 +1,18 @@
+{
+  "title": "Chat (Slack)",
+  "channel": "chat",
+  "fields": [
+    {
+      "name": "WEBHOOK_PATH",
+      "label": "Webhook path",
+      "help": "What follows https://hooks.slack.com/services/ in the webhook's address",
+      "secret": true
+    }
+  ],
+  "request": {
+    "url": "https://hooks.slack.com/services/{{WEBHOOK_PATH}}",
+    "body": {
+      "text": "*{{title}}*\n{{message}}"
+    }
+  }
+}

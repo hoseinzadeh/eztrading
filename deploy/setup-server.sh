@@ -1,0 +1,108 @@
+#!/bin/bash
+# Prepare a fresh Ubuntu 24.04 server for EZTrading. Run once, as root, from this folder:
+#
+#   sudo ./setup-server.sh --domain trade.example.com --deploy-key deploy_key.pub [--with-cluster]
+#
+# Makes: the users `eztrading` (runs the programs) and `deploy` (what CI signs in as), a MySQL
+# database, a master key, the systemd services and an nginx site for the domain (not switched on
+# until the first account exists: see eztrading-owner). Running it again keeps the secrets.
+set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+DOMAIN=""; KEY=""; CLUSTER=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --domain) DOMAIN="${2:?}"; shift 2 ;;
+        --deploy-key) KEY="${2:?}"; shift 2 ;;
+        --with-cluster) CLUSTER=1; shift ;;
+        *) echo "unknown option $1" >&2; exit 2 ;;
+    esac
+done
+[ "$(id -u)" = 0 ] || { echo "run it as root" >&2; exit 1; }
+[[ "$DOMAIN" =~ ^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || { echo "--domain needs a host name that points at this server" >&2; exit 2; }
+[ -f "$KEY" ] || { echo "--deploy-key needs the public key CI will sign in with" >&2; exit 2; }
+
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -q
+packages=(curl ca-certificates openssl python3 mysql-server nginx certbot python3-certbot-nginx libsqlite3-0)
+[ "$CLUSTER" = 1 ] && packages+=(g++ make openssh-server)
+apt-get install -yq "${packages[@]}"
+
+id eztrading >/dev/null 2>&1 || useradd --system --create-home --home-dir /var/lib/eztrading --shell /bin/bash eztrading
+id deploy >/dev/null 2>&1 || useradd --create-home --shell /bin/bash deploy
+install -d -m 755 /opt/eztrading /opt/eztrading/releases
+install -d -m 700 -o eztrading -g eztrading /var/lib/eztrading/workspace
+install -d -m 750 -o root -g eztrading /etc/eztrading
+
+# Secrets are made once and kept. Losing the master key loses every saved API key.
+secret() { [ -s "$1" ] || (umask 027; openssl rand -base64 "$2" > "$1"); chgrp eztrading "$1"; chmod 640 "$1"; }
+secret /etc/eztrading/master.key 32
+secret /etc/eztrading/db.password 24
+DBPASS="$(cat /etc/eztrading/db.password)"
+
+systemctl enable --now mysql
+mysql <<SQL
+CREATE DATABASE IF NOT EXISTS eztrading CHARACTER SET utf8mb4;
+CREATE USER IF NOT EXISTS 'eztrading'@'localhost' IDENTIFIED BY '$DBPASS';
+CREATE USER IF NOT EXISTS 'eztrading'@'127.0.0.1' IDENTIFIED BY '$DBPASS';
+GRANT ALL PRIVILEGES ON eztrading.* TO 'eztrading'@'localhost';
+GRANT ALL PRIVILEGES ON eztrading.* TO 'eztrading'@'127.0.0.1';
+SQL
+
+args="--allow-host $DOMAIN"
+[ "$CLUSTER" = 1 ] && args="$args --srvman 127.0.0.1:2022"
+(umask 077; cat > /etc/eztrading/studio.env <<ENV
+EZTRADING_DB_URL=mysql://eztrading@127.0.0.1:3306/eztrading?init_schema=true
+EZTRADING_DB_PASSWORD=$DBPASS
+EZTRADING_MASTER_KEY=$(cat /etc/eztrading/master.key)
+EZT_DOMAIN=$DOMAIN
+EZT_STUDIO_ARGS=$args
+ENV
+)
+
+install -m 755 "$HERE/eztrading-deploy" /usr/local/sbin/eztrading-deploy
+install -m 755 "$HERE/eztrading-owner" /usr/local/sbin/eztrading-owner
+install -m 644 "$HERE/eztrading-studio.service" /etc/systemd/system/
+echo 'deploy ALL=(root) NOPASSWD: /usr/local/sbin/eztrading-deploy' > /etc/sudoers.d/eztrading-deploy
+chmod 440 /etc/sudoers.d/eztrading-deploy
+visudo -cf /etc/sudoers.d/eztrading-deploy
+install -d -m 700 -o deploy -g deploy /home/deploy/.ssh
+grep -qxFf "$KEY" /home/deploy/.ssh/authorized_keys 2>/dev/null || cat "$KEY" >> /home/deploy/.ssh/authorized_keys
+chown deploy:deploy /home/deploy/.ssh/authorized_keys
+chmod 600 /home/deploy/.ssh/authorized_keys
+
+sed "s/__DOMAIN__/$DOMAIN/g" "$HERE/nginx.conf" > /etc/nginx/sites-available/eztrading
+
+if [ "$CLUSTER" = 1 ]; then
+    install -m 644 "$HERE/eztrading-cluster.service" /etc/systemd/system/
+    install -m 755 "$HERE/eztrading-cluster-stop" /usr/local/sbin/eztrading-cluster-stop
+    # srvman starts the other servers over SSH, here on the same machine.
+    home=/var/lib/eztrading
+    install -d -m 700 -o eztrading -g eztrading "$home/.ssh" "$home/cluster"
+    [ -f "$home/.ssh/id_ed25519" ] || runuser -u eztrading -- ssh-keygen -q -t ed25519 -N '' -f "$home/.ssh/id_ed25519"
+    install -m 600 -o eztrading -g eztrading "$home/.ssh/id_ed25519.pub" "$home/.ssh/authorized_keys"
+    ssh-keyscan -t ed25519 127.0.0.1 > "$home/.ssh/known_hosts" 2>/dev/null
+    chown eztrading:eztrading "$home/.ssh/known_hosts"
+    # srvman's own HTTPS certificate (local only).
+    [ -f /etc/eztrading/srvman.pem ] || openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj /CN=localhost \
+        -keyout /etc/eztrading/srvman.key -out /etc/eztrading/srvman.pem 2>/dev/null
+    chgrp eztrading /etc/eztrading/srvman.key /etc/eztrading/srvman.pem
+    chmod 640 /etc/eztrading/srvman.key
+    [ -f /etc/eztrading/system.toml ] || install -m 640 -g eztrading "$HERE/system.server.toml" /etc/eztrading/system.toml
+fi
+
+systemctl daemon-reload
+systemctl enable eztrading-studio
+cat <<DONE
+
+Ready. Next:
+  1. Deploy a release from GitHub (Actions -> Deploy), or copy a bundle here and run
+       sudo eztrading-deploy eztrading.tar.gz
+  2. Make the first account and switch the website on:
+       sudo eztrading-owner <your name>
+DONE
+if [ "$CLUSTER" = 1 ]; then
+    cat <<DONE
+  3. For the cluster: edit /etc/eztrading/system.toml (symbols), put the price provider's API key
+     in /etc/eztrading/provider.key, then: sudo systemctl enable --now eztrading-cluster
+DONE
+fi

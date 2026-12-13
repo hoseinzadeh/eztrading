@@ -204,6 +204,97 @@ fn yes() -> bool {
     true
 }
 
+fn engine_config(stored: &Stored) -> Config {
+    Config { slippage_bps: 0.0, detail: Default::default(), news: None, financials: None,
+        machine: stored.machine.clone(),
+        params: stored.params.clone(),
+        initial_cash: stored.initial_cash,
+        fee_bps: stored.fee_bps,
+        risk: stored.initial_risk.clone(),
+        options: stored.options.clone(),
+        client_prefix: Some(stored.id.clone()),
+    }
+}
+
+fn read_log(dir: &Path) -> Vec<Entry> {
+    let Ok(f) = File::open(dir.join("log.jsonl")) else { return vec![] };
+    // An unreadable (torn) line is skipped.
+    BufReader::new(f).lines().map_while(Result::ok).filter_map(|line| serde_json::from_str(&line).ok()).collect()
+}
+
+/// Steps `engine` through a deployment's log. Brokerage calls are answered from the recorded
+/// ones, nothing is sent again.
+fn replay(engine: &mut Engine, entries: Vec<Entry>) -> Option<String> {
+    for entry in entries {
+        let r = match entry {
+            Entry::Bar { bars } => engine.step(&bars).map(|_| ()),
+            Entry::Tick { bars, at_ms, fresh } => engine.step_at(&bars, at_ms, fresh).map(|_| ()),
+            Entry::Flatten => engine.flatten().map(|_| ()),
+            Entry::Limits { max_position_value } => engine.set_max_position_value(max_position_value),
+            Entry::CancelAll => engine.cancel_all_orders().map(|_| ()),
+            Entry::Call(_) | Entry::Ai(_) => continue,
+        };
+        if let Err(e) = r {
+            return Some(e.to_string());
+        }
+    }
+    None
+}
+
+/// What this program makes of the deployments saved under `workspace`: what each one holds after
+/// replaying its log. Nothing is written and nothing is sent. Two versions that report the same
+/// can replace one another without a running strategy noticing.
+pub fn replay_report(workspace: &Path, env: ezt_data::keys::EnvFn) -> Vec<serde_json::Value> {
+    let inference = Arc::new(ezt_inference::Registry::in_workspace(workspace, env));
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(workspace.join(".live")).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+    dirs.sort();
+    dirs.iter().filter(|d| d.join("deployment.json").is_file()).filter_map(|dir| report_one(dir, &inference).transpose()).map(|r| r.unwrap_or_else(|e| serde_json::json!({ "error": e }))).collect()
+}
+
+fn report_one(dir: &Path, inference: &Arc<ezt_inference::Registry>) -> Result<Option<serde_json::Value>, String> {
+    let at = |e: String| format!("{}: {e}", dir.display());
+    let text = std::fs::read_to_string(dir.join("deployment.json")).map_err(|e| at(e.to_string()))?;
+    let stored: Stored = serde_json::from_str(&text).map_err(|e| at(e.to_string()))?;
+    // A finished deployment is not running: its replay changes nothing that matters.
+    if stored.status.is_final() {
+        return Ok(None);
+    }
+    let strategy = Arc::new(model::parse(&stored.source).map_err(|d| at(d.message))?);
+    let cfg = engine_config(&stored);
+    let entries = read_log(dir);
+    let gate = bk::ReplayGate::closed();
+    let live_money = matches!(&stored.execution, Execution::Broker { .. });
+    let mut engine = match &stored.execution {
+        Execution::Simulated => Engine::new(strategy, &stored.feed.symbols(), stored.bar_seconds, &cfg),
+        Execution::Broker { broker, .. } => {
+            let calls = entries.iter().filter_map(|e| if let Entry::Call(c) = e { Some(c.clone()) } else { None }).collect();
+            let none = Disconnected { name: broker.clone(), environment: bk::Environment::Paper, why: "replaying".into() };
+            Engine::with_broker(strategy, &stored.feed.symbols(), stored.bar_seconds, &cfg, Box::new(bk::Replay::gated(none, calls, gate.clone())))
+        }
+    }
+    .map_err(|e| at(e.to_string()))?;
+    let recorded = entries.iter().filter_map(|e| if let Entry::Ai(c) = e { Some(c.clone()) } else { None }).collect();
+    engine.set_inference(Some(deployment_ai(dir, inference, bk::KillSwitch::default(), gate, recorded).map_err(at)?));
+    if stored.feed.is_pushed() {
+        engine.set_clock(Clock::Wall);
+    }
+    let error = replay(&mut engine, entries);
+    let stats = engine.stats();
+    Ok(Some(serde_json::json!({
+        "id": stored.id,
+        "name": stored.name,
+        "status": stored.status,
+        "brokerage": live_money,
+        "bars": engine.bar_count(),
+        "cash": engine.cash(),
+        "equity": stats.final_equity,
+        "fills": stats.fills,
+        "positions": engine.positions().iter().map(|p| serde_json::json!([p.symbol, p.shares, p.avg_cost])).collect::<Vec<_>>(),
+        "processes": engine.processes().iter().map(|p| serde_json::json!([p.name, p.state])).collect::<Vec<_>>(),
+        "error": error,
+    })))
+}
+
 /// What is stored in `deployment.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Stored {
@@ -278,6 +369,7 @@ struct Inner {
     /// Why the brokerage could not be reached after a restart (the deployment is paused).
     connect_error: Option<String>,
     limits: SharedLimits,
+    notifier: Arc<crate::notify::Notifier>,
     /// Streams: how long each price took from arrival to waking the strategy.
     latency: push::Latency,
 }
@@ -413,6 +505,8 @@ pub struct Manager {
     data: Arc<ezt_data::Registry>,
     inference: Arc<ezt_inference::Registry>,
     limits: SharedLimits,
+    /// The account's notification channels.
+    notifier: Arc<crate::notify::Notifier>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -495,6 +589,7 @@ impl Manager {
             shutdown: Arc::new(AtomicBool::new(false)),
             counter: AtomicU64::new(0),
             brokers,
+            notifier: crate::notify::Notifier::new(data.config().clone()),
             data,
             inference,
             limits: Arc::new(std::sync::RwLock::new(limits)),
@@ -527,6 +622,10 @@ impl Manager {
 
     pub fn data(&self) -> &Arc<ezt_data::Registry> {
         &self.data
+    }
+
+    pub fn notifier(&self) -> &Arc<crate::notify::Notifier> {
+        &self.notifier
     }
 
     pub fn brokers(&self) -> &Arc<Brokers> {
@@ -718,6 +817,7 @@ impl Manager {
             dir: dir.to_path_buf(),
             connect_error: None,
             limits: self.limits.clone(),
+            notifier: self.notifier.clone(),
             latency: push::Latency::default(),
         };
         Ok(Arc::new(Deployment { id: stored.id, inner: Mutex::new(inner), kill: self.brokers.kill_switch(), shutdown: self.shutdown.clone() }))
@@ -738,24 +838,9 @@ impl Manager {
         let text = std::fs::read_to_string(dir.join("deployment.json")).map_err(|e| e.to_string())?;
         let mut stored: Stored = serde_json::from_str(&text).map_err(|e| format!("deployment.json: {e}"))?;
         let strategy = model::parse(&stored.source).map_err(|d| format!("stored strategy: {}", d.message))?;
-        let cfg = Config { slippage_bps: 0.0, detail: Default::default(), news: None, financials: None,
-            machine: stored.machine.clone(),
-            params: stored.params.clone(),
-            initial_cash: stored.initial_cash,
-            fee_bps: stored.fee_bps,
-            risk: stored.initial_risk.clone(),
-            options: stored.options.clone(),
-            client_prefix: Some(stored.id.clone()),
-        };
+        let cfg = engine_config(&stored);
 
-        let mut entries: Vec<Entry> = vec![];
-        if let Ok(f) = File::open(dir.join("log.jsonl")) {
-            for line in BufReader::new(f).lines().map_while(Result::ok) {
-                if let Ok(entry) = serde_json::from_str::<Entry>(&line) {
-                    entries.push(entry); // an unreadable (torn) line is skipped
-                }
-            }
-        }
+        let entries = read_log(dir);
 
         let mut connect_error = None;
         // Closed until the log has been replayed: re-running old bars must never reach the broker.
@@ -791,22 +876,7 @@ impl Manager {
         }
 
         // Replay the log: this restores positions, cash and every process state.
-        // Brokerage calls are answered from the recorded ones, nothing is sent again.
-        let mut replay_error = None;
-        for entry in entries {
-            let r = match entry {
-                Entry::Bar { bars } => engine.step(&bars).map(|_| ()),
-                Entry::Tick { bars, at_ms, fresh } => engine.step_at(&bars, at_ms, fresh).map(|_| ()),
-                Entry::Flatten => engine.flatten().map(|_| ()),
-                Entry::Limits { max_position_value } => engine.set_max_position_value(max_position_value),
-                Entry::CancelAll => engine.cancel_all_orders().map(|_| ()),
-                Entry::Call(_) | Entry::Ai(_) => continue,
-            };
-            if let Err(e) = r {
-                replay_error = Some(e.to_string());
-                break;
-            }
-        }
+        let replay_error = replay(&mut engine, entries);
         let mut events: VecDeque<Event> = VecDeque::new();
         let mut next_seq = 1;
         if let Ok(f) = File::open(dir.join("events.jsonl")) {
@@ -897,6 +967,7 @@ impl Manager {
 
 impl Inner {
     fn event(&mut self, kind: &str, message: String, data: Option<serde_json::Value>) {
+        self.notifier.publish(kind, &self.stored.name, &message);
         let ev = Event { seq: self.next_seq, ts_ms: now_ms(), kind: kind.to_owned(), message, data };
         self.next_seq += 1;
         if let Ok(line) = serde_json::to_string(&ev) {
@@ -1461,6 +1532,59 @@ mod tests {
         assert!(answers(&dep).len() > n);
         m.shutdown();
         brokers.kill_switch().reset();
+    }
+
+    #[test]
+    fn a_fill_of_a_running_deployment_reaches_a_notification_channel() {
+        use std::io::{Read, Write};
+        let service = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/alert", service.local_addr().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let m = Manager::open(dir.path()).unwrap();
+        let mut channel = crate::notify::preset("webhook").unwrap();
+        channel.values.insert("url".into(), url);
+        // No token: this workspace has no master key to keep one with.
+        channel.request.headers.clear();
+        channel.fields.retain(|f| !f.secret);
+        channel.events = vec!["trades".into()];
+        m.notifier().save("hook", &channel, &Default::default()).unwrap();
+        m.deploy(request(ALWAYS_BUY, sim_feed(20))).unwrap();
+        let (mut stream, _) = service.accept().unwrap();
+        let mut got = String::new();
+        let mut buf = [0u8; 4096];
+        while !got.contains("BUY") {
+            let n = stream.read(&mut buf).unwrap();
+            assert!(n > 0, "{got}");
+            got.push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        assert!(got.contains("test deployment"), "{got}");
+        m.shutdown();
+    }
+
+    #[test]
+    fn the_replay_report_matches_what_is_running_and_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = Manager::open(dir.path()).unwrap();
+        let s = m.deploy(request(ALWAYS_BUY, sim_feed(20))).unwrap();
+        let dep = m.get(&s.id).unwrap();
+        wait_until("a few bars", || bars(&dep) >= 5);
+        dep.pause().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let live = dep.summary();
+        let files = dir.path().join(".live").join(&s.id);
+        let read = || ["log.jsonl", "events.jsonl", "deployment.json"].map(|f| std::fs::read(files.join(f)).unwrap());
+        let before = read();
+        // While the server still runs (and holds its lock), as a deploy script does.
+        let report = replay_report(dir.path(), Arc::new(|_: &str| None));
+        assert_eq!(report.len(), 1, "{report:?}");
+        assert_eq!(report[0]["error"], serde_json::Value::Null, "{report:?}");
+        assert_eq!(report[0]["bars"], serde_json::json!(live.bars));
+        assert_eq!(report[0]["equity"], serde_json::json!(live.equity));
+        assert_eq!(report[0]["fills"], serde_json::json!(live.fills));
+        assert!(read() == before, "nothing was written");
+        assert_eq!(report, replay_report(dir.path(), Arc::new(|_: &str| None)));
+        m.shutdown();
     }
 
     #[test]

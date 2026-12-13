@@ -1,0 +1,20 @@
+{
+  "title": "Push (ntfy)",
+  "channel": "push",
+  "fields": [
+    {
+      "name": "TOPIC",
+      "label": "Topic",
+      "help": "A long, hard-to-guess name; subscribe to it in the ntfy app",
+      "secret": true
+    }
+  ],
+  "request": {
+    "url": "https://ntfy.sh/{{TOPIC}}",
+    "format": "text",
+    "headers": {
+      "Title": "{{title}}"
+    },
+    "body": "{{message}}"
+  }
+}

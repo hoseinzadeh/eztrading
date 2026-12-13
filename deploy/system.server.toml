@@ -1,0 +1,52 @@
+# One server running the whole cluster. See system.example.toml for every setting.
+name = "EZTrading"
+
+[system]
+host = "127.0.0.1"
+port = 2022
+hb_port = 2023
+http_port = 8080
+interval = 30
+# Don't set this much lower: a slow server would be started a second time, with its bots.
+timeout = 300
+log_dir = "/var/lib/eztrading/cluster/logs"
+ssh_options = ["-o", "BatchMode=yes"]
+tls_cert = "/etc/eztrading/srvman.pem"
+tls_key = "/etc/eztrading/srvman.key"
+
+[env]
+EZT_COMPILER = "/opt/eztrading/cluster-current/bin/compile"
+
+[database]
+url = "mysql://eztrading@127.0.0.1:3306/eztrading?init_schema=true"
+password_file = "/etc/eztrading/db.password"
+master_key_file = "/etc/eztrading/master.key"
+
+[servers.datasrv]
+host = "127.0.0.1"
+port = 2021
+user = "eztrading"
+exec = "/opt/eztrading/cluster-current/bin/datasrv"
+workspace = "/var/lib/eztrading/cluster/data"
+symbols = ["AAPL", "MSFT"]
+provider = "twelvedata"
+import = ["/opt/eztrading/cluster-current/examples/data-providers/twelvedata.json"]
+
+[servers.datasrv.keys]
+TWELVEDATA_API_KEY = { file = "/etc/eztrading/provider.key" }
+
+[servers.jobsrv.1]
+host = "127.0.0.1"
+cap = 8
+user = "eztrading"
+exec = "/opt/eztrading/cluster-current/bin/jobsrv"
+schlib = "/opt/eztrading/cluster-current/package/common/scheduler.so"
+
+[servers.codesrv.1]
+host = "127.0.0.1"
+port = 2024
+user = "eztrading"
+exec = "/opt/eztrading/cluster-current/bin/codesrv"
+workspace = "/var/lib/eztrading/cluster/codesrv"
+template = "/opt/eztrading/cluster-current/package"
+build_script = "/opt/eztrading/cluster-current/pack.sh"
