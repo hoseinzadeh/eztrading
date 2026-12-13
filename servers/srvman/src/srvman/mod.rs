@@ -800,7 +800,8 @@ impl SrvMan {
                 let mut js: Vec<_> = self.servers.jobsrv.iter().collect();
                 js.sort_by(|a, b| a.0.cmp(b.0));
                 for (id, j) in js {
-                    out.push(format!("jobsrv-{id} {} capacity {} {}", j.host, j.cap.unwrap_or(1), up(&j.conn)));
+                    let cap = j.cap.filter(|c| *c > 0).map_or("one per core".to_owned(), |c| c.to_string());
+                    out.push(format!("jobsrv-{id} {} threads {cap} {}", j.host, up(&j.conn)));
                 }
                 Ok(SrvManRep::Clients(out))
             }

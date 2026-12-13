@@ -24,6 +24,20 @@ namespace sml {
     using AskFn = int (*)(void *ctx, const char *conn, const char *system, const char *prompt, void *sink,
                           void (*write)(void *sink, const char *s, size_t n));
 
+    /// Throws if the wake under way has run longer than the scheduler allows. The compiler
+    /// calls it in every loop, so a loop that never ends stops its run instead of holding a thread.
+    void checkpoint();
+
+    /// What the runtime keeps per thread for the wake under way, carried over to the
+    /// process's next wake, which may run on another thread.
+    class Wake {
+        bool ai_failed_ = false;
+        std::string ai_error_;
+    public:
+        void begin(Worker *process);
+        void end();
+    };
+
     class machine {
         std::mutex failure_m;
         std::string failure_;
@@ -54,6 +68,8 @@ namespace sml {
         bool members_restored_ = false;
         std::atomic<unsigned long long> snap_version_{0};
     public:
+        /// The processes of this bot take turns: they share its variables.
+        Strand strand;
         /// Takes the settings the host prepared for the next run on this thread (`ezt_next_machine`).
         machine();
         void load_snapshot(const std::string &text);
@@ -110,8 +126,8 @@ namespace sml {
         /// The state as text, and how many wakes it includes (unchanged: nothing new to save).
         std::string snapshot_text() const;
         unsigned long long snapshot_version() const { return snap_version_.load(); }
-        /// Called before an order: false if the bot is being stopped. A wake that has ordered
-        /// cannot be cancelled until it has committed.
+        /// Called before an order: false if the bot is being stopped, or the wake has run too
+        /// long. A stop waits for a wake that has ordered to commit.
         bool begin_order();
         /// Refuses further orders and waits for those under way to be committed. False if one
         /// is still not committed after `wait`.

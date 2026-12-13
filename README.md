@@ -91,7 +91,7 @@ cargo run -p studio          # then open http://127.0.0.1:8787
 | `servers/srvman` | Service manager: reads `system.toml`, starts and monitors the other servers, serves the HTTPS API. |
 | `core/data` | Generic market-data engine: any data API described by a JSON mapping (Twelve Data and Tradier ship). [docs/data-providers.md](docs/data-providers.md) |
 | `servers/datasrv` | Market-data server: streams prices and keeps bars from a provider mapping. |
-| `servers/jobsrv` | Runs compiled strategies for users, within a capacity limit. |
+| `servers/jobsrv` | Runs compiled strategies for users on a pool of threads. |
 | `servers/codesrv` | Builds uploaded SML source into loadable plugins. |
 | `servers/cli` | Interactive command-line client for the servers. |
 | `package/` | C++ runtime headers/sources and the SML standard library (`libs/std.sm`) that generated code links against. |

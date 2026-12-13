@@ -66,7 +66,8 @@ thread_local std::vector<Change> changes;
 /// Whether the wake on this thread has ordered something, and whether the thread could be
 /// cancelled (by a stop, or the job deadline) before it did.
 thread_local bool wake_ordered = false;
-thread_local int cancel_before_order = 0;
+/// The process whose wake is running on this thread.
+thread_local Worker *current_wake = nullptr;
 
 thread_local machine *bound = nullptr;
 } // namespace
@@ -144,26 +145,20 @@ snapshot::Reader machine::restored(const std::string &key) {
 // Only this process's own orders go into the committed account: another process of the bot may be
 // part way through a wake, and its orders belong with its variables, at its own commit.
 void machine::commit(const std::string &key, const snapshot::Writer &process) {
-    int state_before = 0;
-    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &state_before);
     // Runs when the commit is done, saved or not: a stop waiting for this order may go on.
     struct OrderDone {
         machine &m;
-        int state_before;
         ~OrderDone() {
-            int restore = state_before;
             if (wake_ordered) {
                 wake_ordered = false;
-                restore = cancel_before_order;
                 {
                     std::lock_guard<std::mutex> lock(m.order_m_);
                     m.ordering_--;
                 }
                 m.order_cv_.notify_all();
             }
-            pthread_setcancelstate(restore, nullptr);
         }
-    } done{*this, state_before};
+    } done{*this};
     std::lock_guard<std::mutex> committing(commit_m_);
     snapshot::Writer members;
     __save_members(members);
@@ -214,12 +209,12 @@ std::string machine::snapshot_text() const {
 }
 
 bool machine::begin_order() {
+    if (current_wake && current_wake->expired.load()) return false;
     std::lock_guard<std::mutex> lock(order_m_);
     if (halted_) return false;
     if (!wake_ordered) {
         wake_ordered = true;
         ordering_++;
-        pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_before_order);
     }
     return true;
 }
@@ -1348,6 +1343,23 @@ Map<Value> AI::json(const Value &prompt, const List &fields, const Value &fallba
         if (obj.has(Value(name))) out.set(Value(name), obj.get(Value(name)));
     if (out.len() == 0 && !names.empty()) return fall_back("the JSON answer had none of the fields", fallback).map();
     return out;
+}
+
+void checkpoint() {
+    if (current_wake && current_wake->expired.load(std::memory_order_relaxed))
+        throw std::runtime_error("one wake ran longer than the scheduler allows");
+}
+
+void Wake::begin(Worker *process) {
+    current_wake = process;
+    ai_failed = ai_failed_;
+    ai_last_error = ai_error_;
+}
+
+void Wake::end() {
+    ai_failed_ = ai_failed;
+    ai_error_ = ai_last_error;
+    current_wake = nullptr;
 }
 
 bool AI::ok() const { return !ai_failed; }

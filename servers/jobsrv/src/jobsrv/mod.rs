@@ -496,13 +496,12 @@ impl JobSrv {
         Ok(())
     }
 
-    /// Starts `count` schedulers; a process that runs longer than `job_deadline_ms` in one
-    /// wake-up is stopped (0: no limit).
-    pub fn setup(&mut self, count: usize, job_deadline_ms: u64) {
-        for _ in 0..count {
-            self.schedulers
-                .push(Scheduler::new(unsafe { self.api.new_scheduler_with(job_deadline_ms) }));
-        }
+    /// Starts the scheduler with a pool of `threads` threads (0: one for each core). A wake-up
+    /// that runs longer than `job_deadline_ms` stops its bot (0: no limit).
+    pub fn setup(&mut self, threads: usize, job_deadline_ms: u64) {
+        // One pool for every bot, so that no thread sits idle while another has work queued.
+        self.schedulers
+            .push(Scheduler::new(unsafe { self.api.new_scheduler_pool(job_deadline_ms, threads as u32) }));
     }
 
     pub fn plugins(&self) -> HashMap<PluginId, (PluginName, Vec<Machine>)> {

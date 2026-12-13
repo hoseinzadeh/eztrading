@@ -33,3 +33,8 @@ pub fn slot(name: &str) -> Option<String> {
         Some(if *count == 1 { name.to_owned() } else { format!("{name}#{count}") })
     })
 }
+
+/// Whether code is being generated for a process, which is a C++ coroutine.
+pub fn in_process() -> bool {
+    NAMES.with(|n| n.borrow().is_some())
+}

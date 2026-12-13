@@ -16,8 +16,8 @@ struct Args {
     #[command(flatten)]
     db: com::db::DbArgs,
 
-    /// Number of schedulers
-    #[arg(short, long, default_value_t = 1)]
+    /// Number of threads that run the bots (0: one for each core)
+    #[arg(short, long, default_value_t = 0)]
     capacity: usize,
 
     /// The workspace directory

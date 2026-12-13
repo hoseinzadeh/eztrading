@@ -1,213 +1,208 @@
 #include <scheduler.h>
 #include <sig.h>
 
+#include <algorithm>
+
+using std::chrono::steady_clock;
 using std::chrono::system_clock;
 
-void Scheduler::run() {
-    while(working.load()) {
-        acquire();
-        if (!working.load()) break;
-        Worker *job = next_job();
-        if (job) {
-            #ifdef DEBUG
-            auto time = std::chrono::system_clock::now();
-            auto c_t = system_clock::to_time_t(time);
-            char mbstr[100];
-            if (std::strftime(mbstr, sizeof(mbstr), "%A %c", std::localtime(&c_t))) {
-                printf("\033[1;33m%s Firing %p ...\033[0m\n", mbstr, job);
-            }
-            #endif
-            {
-                // the timer thread starts watching this job's deadline
-                std::lock_guard<std::mutex> lock(timer_m);
-                current_worker = WorkerCandidate(job, job->version);
-                epoch = system_clock::now();
-                schedule_epoch++;
-            }
-            timer_cv.notify_one();
-            job->release();
-        } else {
-            std::lock_guard<std::mutex> lock(timer_m);
-            current_worker = WorkerCandidate(nullptr, 0);
-        }
-    }
+// A wake that holds its thread this long (an AI call, `sleep`) no longer counts as one of the
+// pool's threads: a spare takes its place while other work waits.
+static constexpr auto BLOCKED_AFTER = std::chrono::milliseconds(20);
+static constexpr auto SPARE_IDLE = std::chrono::seconds(2);
+
+Scheduler::Scheduler(uint64_t deadline_ms, unsigned threads): deadline(deadline_ms) {
+    base = threads ? threads : std::max(1u, std::thread::hardware_concurrency());
+    std::lock_guard<std::mutex> lock(m);
+    for (unsigned i = 0; i < base; i++) spawn(false);
+    timer_thread = std::thread([this] { watch(); });
 }
 
-void Scheduler::worker(Scheduler *sch) {
-    sch->run();
+void Scheduler::spawn(bool spare) {
+    live++;
+    std::thread([this, spare] { serve(spare); }).detach();
 }
 
-inline Worker *Scheduler::next_job() {
-    schedule_jobs_mutex.lock();
-    if (earliest_signal_time <= system_clock::now()) {
-        #ifdef DEBUG
-        auto c_t = system_clock::to_time_t(earliest_signal_time);
-        char mbstr[100];
-        if (std::strftime(mbstr, sizeof(mbstr), "%A %c", std::localtime(&c_t))) {
-            printf("\033[1;36mearliest_signal_time = %s\033[0m\n", mbstr);
-        }
-        #endif
-        bool not_empty = true;
-        if (has_schedule_job.compare_exchange_strong(not_empty, false)) {
-
-            Worker *job = nullptr;
-            ScheduledWorker worker = scheduled_jobs.top();
-            for (; !scheduled_jobs.empty(); worker = scheduled_jobs.top()) {
-                if (worker.job->version == worker.version) {
-                    job = worker.job;
-                    break;
-                }
-                scheduled_jobs.pop();
-            }
-
-            if (job && worker.scheduled_time >= earliest_signal_time) {
-                scheduled_jobs.pop();
-                if (!scheduled_jobs.empty()) {
-                    ScheduledWorker top = scheduled_jobs.top();
-                    earliest_signal_time = top.scheduled_time;
-                    has_schedule_job.store(true);
-                } else {
-                    earliest_signal_time = system_clock::time_point::max();
-                }
-            } else if (!job) {
-                earliest_signal_time = system_clock::time_point::max();
-            } else {
-                job = nullptr;
-            }
-
-            schedule_jobs_mutex.unlock();
-            wake_timer(); // the earliest due time changed
-            if (job) {
-                #ifdef DEBUG
-                printf("\033[1;36mcurrent job is %p (ver=%d, curr=%d, scheduled)\033[0m\n", worker.job, worker.version, worker.job->version);
-                #endif
-                return job;
-            }
-        }
-    }
-    schedule_jobs_mutex.unlock();
-
-    const std::lock_guard<std::mutex> lock(queue_m);
-    WorkerCandidate worker;
-    while (!event_queue.empty()) {
-        worker = event_queue.front();
-        event_queue.pop();
-        #ifdef DEBUG
-        printf("\033[1;36mcurrent job is %p (ver=%d, curr=%d)\033[0m\n", worker.job, worker.version, worker.job->version);
-        #endif
-        if (worker.job->version == worker.version) {
-            return worker.job;
-        }
-    }
-
-    #ifdef DEBUG
-    printf("\033[1;36mNo job is popped\033[0m\n");
-    #endif
-    return nullptr;
+void Scheduler::add(Worker *job) {
+    std::lock_guard<std::mutex> lock(m);
+    processes.insert(job);
+    job->wait = Worker::Wait::queued;
+    enqueue(job);
 }
 
-void Scheduler::submit(Worker* job) {
+void Scheduler::enqueue(Worker *job) {
+    ready.push_back(job);
+    work_cv.notify_one();
+}
+
+void Scheduler::submit(Worker *job) {
+    std::lock_guard<std::mutex> lock(m);
     if (!job->is_running()) return;
-    const std::lock_guard<std::mutex> lock(queue_m);
-    #ifdef DEBUG
-    printf("Job %p is submitted (ver = %d)\n", job, job->version);
-    #endif
-    event_queue.push(WorkerCandidate {job, job->version});
-    if (event_queue.size() == 1) release();
+    if (job->wait == Worker::Wait::idle) {
+        job->wait = Worker::Wait::queued;
+        enqueue(job);
+    } else if (job->wait == Worker::Wait::running) {
+        job->wait = Worker::Wait::again;
+    }
 }
 
-void Scheduler::schedule(Worker* job, system_clock::time_point time) {
+void Scheduler::schedule(Worker *job, system_clock::time_point time) {
+    std::lock_guard<std::mutex> lock(m);
     if (!job->is_running()) return;
-    #ifdef DEBUG
-    auto c_t = system_clock::to_time_t(time);
-    char mbstr[100];
-    if (std::strftime(mbstr, sizeof(mbstr), "%A %c", std::localtime(&c_t))) {
-        printf("Job %p is scheduled for %s\n", job, mbstr);
-    }
-    #endif
-    schedule_jobs_mutex.lock();
-    scheduled_jobs.push(ScheduledWorker{ WorkerCandidate {job, job->version}, time});
-    if (time < earliest_signal_time) earliest_signal_time = time;
-    has_schedule_job.store(true);
-    schedule_jobs_mutex.unlock();
-    wake_timer();
-}
-
-/// Sleeps until the earliest timed job is due or the running job's deadline passes, whichever
-/// comes first, and wakes early whenever either changes. There is no polling interval: a job
-/// scheduled for a time is signalled at that time (within the operating system's wake-up delay).
-void Scheduler::start_timer() {
-    uint64_t released_epoch = UINT64_MAX;
-    while (working.load()) {
-        uint64_t seen;
-        Worker *job;
-        system_clock::time_point started;
-        {
-            std::lock_guard<std::mutex> lock(timer_m);
-            seen = schedule_epoch;
-            job = current_worker.job;
-            started = epoch;
-        }
-        auto now = system_clock::now();
-        auto wake = system_clock::time_point::max();
-        {
-            std::lock_guard<std::mutex> lock(schedule_jobs_mutex);
-            if (earliest_signal_time <= now) {
-                // signal once per change; the scheduler wakes the timer again once it pops the job
-                if (released_epoch != seen) {
-                    released_epoch = seen;
-                    release();
-                }
-            } else {
-                wake = earliest_signal_time;
-            }
-        }
-        if (job && deadline.count() > 0) {
-            auto limit = started + deadline;
-            if (now >= limit) {
-                kill(job);
-                reset_timer();
-                continue;
-            }
-            if (limit < wake) wake = limit;
-        }
-        std::unique_lock<std::mutex> lock(timer_m);
-        auto changed = [&] { return schedule_epoch != seen || !working.load(); };
-        if (wake == system_clock::time_point::max()) {
-            timer_cv.wait(lock, changed);
-        } else {
-            timer_cv.wait_until(lock, wake, changed);
-        }
-    }
-}
-
-void Scheduler::timer(Scheduler *sch) {
-    sch->start_timer();
-}
-
-inline void Scheduler::reset_timer() {
-    std::lock_guard<std::mutex> lock(timer_m);
-    epoch = system_clock::now();
+    const bool earliest = timed.empty() || time < timed.top().time;
+    timed.push(Timed{time, job, job->version});
+    if (earliest) timer_cv.notify_one();
 }
 
 void Scheduler::kill(Worker *job) {
-    WorkerCandidate current;
-    {
-        std::lock_guard<std::mutex> lock(timer_m);
-        current = current_worker;
+    std::lock_guard<std::mutex> lock(m);
+    job->running.store(false);
+    job->version++;
+    // one that is waiting is queued so that a thread releases it
+    if (job->wait == Worker::Wait::idle && processes.contains(job)) {
+        job->wait = Worker::Wait::queued;
+        enqueue(job);
     }
-    if (job && job == current.job && job->version == current.version) {
-        pool_m.lock(); // pause scheduling other jobs
-        job->die();
+}
 
-        auto j = std::lower_bound(jobs.begin(), jobs.end(), job->id, WorkerComp{});
-        if (j != jobs.end()) {
-            // The job may be already killed
-            jobs.erase(j);
+void Scheduler::retire(Worker *job, std::unique_lock<std::mutex> &lock) {
+    job->wait = Worker::Wait::done;
+    job->running.store(false);
+    processes.erase(job);
+    lock.unlock();
+    job->task.destroy();
+    lock.lock();
+}
+
+void Scheduler::serve(bool spare) {
+    Slot slot;
+    std::unique_lock<std::mutex> lock(m);
+    slots.push_back(&slot);
+    while (!stopping) {
+        // nothing has been blocked for a while: a spare is no longer needed
+        if (spare && steady_clock::now() - last_blocked > SPARE_IDLE) break;
+        if (ready.empty()) {
+            idle++;
+            const auto due = [this] { return stopping || !ready.empty(); };
+            if (spare) work_cv.wait_for(lock, SPARE_IDLE, due);
+            else work_cv.wait(lock, due);
+            idle--;
+            continue;
         }
-        pool_m.unlock();
-        release();
+        Worker *job = ready.front();
+        ready.pop_front();
+        Strand *strand = job->strand;
+        if (strand && strand->busy) {
+            strand->waiting.push_back(job); // still queued
+            continue;
+        }
+        if (strand) strand->busy = true;
+        if (job->is_running()) {
+            job->wait = Worker::Wait::running;
+            job->expired.store(false);
+            slot = Slot{job, steady_clock::now()};
+            // the timer thread has to be looking again in time to see how long this takes
+            const auto look = system_clock::now() + BLOCKED_AFTER;
+            if (timer_wake > look) {
+                timer_wake = look;
+                timer_cv.notify_one();
+            }
+            lock.unlock();
+            job->resume();
+            lock.lock();
+            if (steady_clock::now() - slot.since >= BLOCKED_AFTER) last_blocked = steady_clock::now();
+            slot.job = nullptr;
+        }
+        if (strand) {
+            strand->busy = false;
+            if (!strand->waiting.empty()) {
+                Worker *next = strand->waiting.front();
+                strand->waiting.pop_front();
+                ready.push_front(next);
+                work_cv.notify_one();
+            }
+        }
+        if (!job->is_running() || job->task.done()) {
+            retire(job, lock);
+        } else if (job->wait == Worker::Wait::again) {
+            job->wait = Worker::Wait::queued;
+            enqueue(job);
+        } else {
+            job->wait = Worker::Wait::idle;
+        }
     }
+    slots.erase(std::find(slots.begin(), slots.end(), &slot));
+    live--;
+    exit_cv.notify_all();
+}
+
+/// Queues timed processes when they are due, marks wakes that run too long, and stands spares
+/// in for blocked threads. It sleeps until the next of these can happen.
+void Scheduler::watch() {
+    std::unique_lock<std::mutex> lock(m);
+    while (!stopping) {
+        const auto now = system_clock::now();
+        while (!timed.empty() && timed.top().time <= now) {
+            const Timed t = timed.top();
+            timed.pop();
+            if (t.job->version != t.version || !t.job->is_running()) continue;
+            if (t.job->wait == Worker::Wait::idle) {
+                t.job->wait = Worker::Wait::queued;
+                enqueue(t.job);
+            } else if (t.job->wait == Worker::Wait::running) {
+                t.job->wait = Worker::Wait::again;
+            }
+        }
+        const auto started = steady_clock::now();
+        auto check = steady_clock::duration::max();
+        unsigned blocked = 0;
+        for (Slot *slot : slots) {
+            if (!slot->job) continue;
+            const auto took = started - slot->since;
+            if (deadline.count() > 0 && !slot->job->expired.load()) {
+                if (took >= deadline) slot->job->expired.store(true);
+                else check = std::min<steady_clock::duration>(check, deadline - took);
+            }
+            if (took >= BLOCKED_AFTER) blocked++;
+            else check = std::min<steady_clock::duration>(check, BLOCKED_AFTER - took);
+        }
+        if (blocked) last_blocked = started;
+        if (!ready.empty() && idle == 0 && live < base + blocked && live < base * 4 + 16) spawn(true);
+        if (!ready.empty()) check = std::min<steady_clock::duration>(check, BLOCKED_AFTER);
+
+        auto wake = system_clock::time_point::max();
+        if (!timed.empty()) wake = timed.top().time;
+        if (check != steady_clock::duration::max())
+            wake = std::min(wake, system_clock::now() + std::chrono::duration_cast<system_clock::duration>(check));
+        timer_wake = wake;
+        if (wake == system_clock::time_point::max()) timer_cv.wait(lock);
+        else timer_cv.wait_until(lock, wake);
+    }
+}
+
+void Scheduler::stop() {
+    std::lock_guard<std::mutex> lock(m);
+    stopping = true;
+    work_cv.notify_all();
+    timer_cv.notify_all();
+}
+
+void Scheduler::join() {
+    {
+        std::unique_lock<std::mutex> lock(m);
+        exit_cv.wait(lock, [this] { return live == 0; });
+    }
+    if (timer_thread.joinable()) timer_thread.join();
+}
+
+size_t Scheduler::job_count() {
+    std::lock_guard<std::mutex> lock(m);
+    return processes.size();
+}
+
+size_t Scheduler::thread_count() {
+    std::lock_guard<std::mutex> lock(m);
+    return live;
 }
 
 void Worker::emit_signals() {
@@ -216,6 +211,10 @@ void Worker::emit_signals() {
     }
     emit_list.clear();
 }
+
+/// Which form of `Worker` and `Scheduler` this code was built with. A plugin carries its own
+/// copy, which must match the job server's: change the number when their layout changes.
+extern "C" unsigned ezt_runtime_abi() { return 2; }
 
 /*********** Scheduler Interface ************/
 
@@ -257,6 +256,12 @@ extern "C" void *new_scheduler_with(uint64_t job_deadline_ms) {
     return new Scheduler(job_deadline_ms);
 }
 
+/// A scheduler with a pool of `threads` threads (0: one for each core).
+extern "C" void *new_scheduler_pool(uint64_t job_deadline_ms, unsigned threads) {
+    setvbuf(stdout, nullptr, _IOLBF, 0);
+    return new Scheduler(job_deadline_ms, threads);
+}
+
 extern "C" bool load(void *handle, Plugin **pluginp) {
     char *error;
     if (!*pluginp) *pluginp = new Plugin;
@@ -266,6 +271,14 @@ extern "C" bool load(void *handle, Plugin **pluginp) {
     if (!handle) {
         /* fail to load the library */
         fprintf(stderr, "%s\n", dlerror());
+        return false;
+    }
+
+    unsigned (*abi)() = nullptr;
+    *(void**)(&abi) = dlsym(handle, "ezt_runtime_abi");
+    if (!abi || abi() != ezt_runtime_abi()) {
+        fprintf(stderr, "This plugin was built for another version of the runtime: build the strategy again\n");
+        dlclose(handle);
         return false;
     }
 

@@ -270,19 +270,26 @@ impl Compile for ProcFn {
     }
 
     fn header(&self) -> Lines {
-        self.func.header()
+        // a coroutine: it gives the thread back between wakes (see package/inc/scheduler.h)
+        Lines::new() << "sml::Task " << &self.func.ident << "("
+            << self.func.args.iter()
+            .map(|(name, ty)| ty.header() << " " << name)
+            .collect::<Lines>().join(", ") << ")"
     }
 
     fn source(&self, ns: &str) -> Lines {
         let mut lines = Lines::new();
         let mut resubmit = false;
         let _statics = statics::enter();
-        lines = lines << "void " << ns << &self.func.ident << "("
+        lines = lines << "sml::Task " << ns << &self.func.ident << "("
             << self.func.args.iter()
             .map(|(name, ty)| ty.header() << " " << name)
             .collect::<Lines>().join(", ") << ") {" << NewLine
             << "auto *__current_process__ = __" << &self.func.ident << "_process;" << NewLine
             << "sml::bind_machine(this);" << NewLine
+            // what the runtime keeps per thread, while this process is not running
+            << "sml::Wake __wake;" << NewLine
+            << "__wake.begin(__current_process__);" << NewLine
             << "try {" << NewLine
             // the process's `static` variables
             << "sml::snapshot::Locals __locals;" << NewLine
@@ -319,7 +326,10 @@ impl Compile for ProcFn {
         lines = lines << format!("const std::string __key = sml::snapshot::key(\"{}\"{args});\nbool __restored = false;\n", self.func.ident.as_str()).as_str()
             << "while (__current_process__->is_running()) {" << NewLine
 
-            <<    "__current_process__->acquire();" << NewLine
+            <<    "__wake.end();" << NewLine
+            <<    "co_await __current_process__->next_wake();" << NewLine
+            <<    "sml::bind_machine(this);" << NewLine
+            <<    "__wake.begin(__current_process__);" << NewLine
             // another process stopped the run while this one waited: hand back and exit
             <<    "if (!__current_process__->is_running()) { __current_process__->notify(); break; }" << NewLine;
         // Loaded at the first wake, when the machine has been built.
@@ -350,6 +360,8 @@ impl Compile for ProcFn {
                 << "__current_process__->resubmit();" << NewLine
                 << "}" << NewLine
                 << catch.as_str()
+                << "__wake.end();" << NewLine
+                << "co_return;" << NewLine
                 << "}"
         } else {
             lines << "}" << NewLine << catch.as_str()
@@ -357,6 +369,8 @@ impl Compile for ProcFn {
                 << "__current_process__->notify();" << NewLine
                 << "}" << NewLine
                 << catch.as_str()
+                << "__wake.end();" << NewLine
+                << "co_return;" << NewLine
                 << "}"
         }
     }

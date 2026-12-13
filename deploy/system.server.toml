@@ -37,7 +37,7 @@ TWELVEDATA_API_KEY = { file = "/etc/eztrading/provider.key" }
 
 [servers.jobsrv.1]
 host = "127.0.0.1"
-cap = 8
+# `cap` is how many threads run the bots; without it, one for each core.
 user = "eztrading"
 exec = "/opt/eztrading/cluster-current/bin/jobsrv"
 schlib = "/opt/eztrading/cluster-current/package/common/scheduler.so"

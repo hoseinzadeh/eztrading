@@ -49,7 +49,7 @@ binary protocol (`servers/com`), plus a compiler for the strategy language.
 * **`servers/codesrv`** — receives SML source, runs the build script (`pack.sh`)
   and stores the resulting plugin; can publish it with a price.
 * **`servers/jobsrv`** — loads plugins, launches *machines* for users with their
-  parameters, feeds them price updates and enforces a per-instance capacity.
+  parameters, feeds them price updates and runs them on one pool of threads.
 * **`servers/cli`** — an interactive terminal (rustyline) that connects to any
   of the servers.
 * **`core/agent` (`ezt-agent`)** — the AI strategy agent; see [agent.md](agent.md).

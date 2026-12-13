@@ -379,32 +379,17 @@ impl Compile for Struct {
                 lines = lines << ") {" << NewLine
                         << "__" << fname << "_process_t *__" << fname << "_process = new __" << fname << "_process_t(run_id);" << NewLine
                         << "__" << fname << "_process->setup(scheduler);" << NewLine
-                        << "__" << fname << "_process->running.store(true);" << NewLine
                         << "__" << fname << "_process->state = state;" << NewLine
-                        << "__" << fname << "_process->thread = new std::thread(__" << fname << "_process_t::work, machine";
-                for (arg, ty) in &func.args {
-                    if ty.is_ref() {
-                        lines = lines << ", std::cref(" << arg << ")";
-                    } else {
-                        lines = lines << ", " << arg;
-                    }
-                }
-                lines = lines << ");" << NewLine
-                        << "{ std::lock_guard<std::mutex> __lock(machine->workers_m); machine->workers.push_back(__" << fname << "_process); }" << NewLine
-                        // a process launched after the run failed stops at once
-                        << "if (machine->failed()) __" << fname << "_process->stop();" << NewLine
-                        << "}" << NewLine
-                        << "static void work(" << &self.ident << " *process";
-                for (arg, ty) in &func.args {
-                    lines = lines << ", " << ty.header() << " " << arg;
-                }
-                lines = lines << ") {" << NewLine
-                        << "process->" << fname << "(" << func
+                        // it waits to be run by the scheduler; running takes turns with the bot's others
+                        << "__" << fname << "_process->start(machine->" << fname << "(" << func
                         .args
                         .iter()
                         .map(|(a, _)| a.clone())
                         .collect::<Vec<Token>>()
-                        .join(", ") << ");" << NewLine
+                        .join(", ") << "), &machine->strand);" << NewLine
+                        << "{ std::lock_guard<std::mutex> __lock(machine->workers_m); machine->workers.push_back(__" << fname << "_process); }" << NewLine
+                        // a process launched after the run failed stops at once
+                        << "if (machine->failed()) __" << fname << "_process->stop();" << NewLine
                         << "}" << NewLine
                         << "};" << NewLine
             }

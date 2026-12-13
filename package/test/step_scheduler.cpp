@@ -5,27 +5,21 @@
 #include <scheduler.h>
 #include <sig.h>
 
-void Scheduler::worker(Scheduler *) {}
-void Scheduler::timer(Scheduler *) {}
-void Scheduler::start_timer() {}
+Scheduler::Scheduler(uint64_t deadline_ms, unsigned): deadline(deadline_ms) {}
+void Scheduler::add(Worker *job) { jobs.push_back(job); }
 void Scheduler::submit(Worker *) {}
 void Scheduler::schedule(Worker *, system_clock::time_point) {}
-void Scheduler::kill(Worker *) {}
+void Scheduler::kill(Worker *job) { job->stop(); }
 
 void Worker::emit_signals() { emit_list.clear(); }
 
-/// Wake each running process once and wait until it has finished its state.
+/// Wake each running process once: each runs one state, on this thread.
 void Scheduler::run() {
-    std::vector<Worker *> snapshot;
-    pool_m.lock();
-    snapshot = jobs;
-    pool_m.unlock();
-    // `sig` is a binary semaphore that starts closed (live-ticks): each process signals it when
-    // it hands back with notify(), so wait for exactly one signal per process woken.
+    const std::vector<Worker *> snapshot = jobs;
     for (Worker *job : snapshot) {
-        if (!job->is_running()) continue;
-        job->release(); // the process runs one state ...
-        acquire();      // ... and hands back with notify()
+        if (!job->is_running() || job->task.done()) continue;
+        if (!job->primed) job->resume(); // up to its first wait
+        job->resume();
     }
 }
 

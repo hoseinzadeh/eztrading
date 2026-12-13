@@ -198,12 +198,28 @@ A bot is a launched machine. Launching stores a row in `bots` (with the job serv
 machine on a scheduler thread; the job server asks the data server for the symbols in the machine's
 `Vec<Symbol>` parameters, and every price update wakes the processes that `listen` to it.
 
-The scheduler wakes a timed process (`every 10 ms`, `every 5 min`) at its due time, to well under a
-millisecond on an idle machine, and a price wakes its listeners straight away. A job that runs longer
-than the job deadline is stopped (`job_deadline_ms` per job server in `system.toml`, or
-`--job-deadline-ms`; default 5000, 0 for no limit). `scripts/test-scheduler.sh` builds the runtime's
-scheduler on its own and prints how late timed and event wake-ups are; it fails if the 99th percentile
-passes 20 ms (`EZT_MAX_TIMED_LATE_MS`, `EZT_MAX_EVENT_LATE_MS`; CI allows 50 ms). After a restart a
+Bots do not have threads of their own. A process is a C++ coroutine that holds only its variables
+between wakes, and each job server runs the wakes that are due on one pool of threads: `cap` in
+`system.toml` (`--capacity`), or one for each core. The processes of one bot never run at the same
+time, since they share its variables; different bots run in parallel.
+
+The scheduler wakes a timed process (`every 10 ms`, `every 5 min`) at its due time and a price wakes
+its listeners straight away. A process that is due again while it is still waiting or running is run
+once more, not once for every time it was asked, so a slow bot does not build up a backlog.
+
+A wake that runs longer than the job deadline stops its bot with an error (`job_deadline_ms` per job
+server in `system.toml`, or `--job-deadline-ms`; default 5000, 0 for no limit). The compiler puts a
+check for this in every loop, and it refuses that wake's later orders. A call that blocks, such as an
+AI question or `sleep`, cannot be interrupted: a spare thread takes its place while other work waits.
+
+`scripts/test-scheduler.sh` builds the runtime's scheduler on its own, checks these limits and prints
+wakes per second with one thread and with every core. It fails if the 99th percentile of timed or
+event wake-ups passes 20 ms (`EZT_MAX_TIMED_LATE_MS`, `EZT_MAX_EVENT_LATE_MS`; CI allows 50 ms).
+
+A plugin built for an older version of the runtime is refused when the job server loads it. After an
+upgrade that changes the runtime, deploy those strategies again; a bot deployed again starts fresh.
+
+After a restart a
 job server loads the plugins of its stored bots and starts them again; srvman numbers servers by the
 sorted names in `system.toml` so the ids are stable.
 

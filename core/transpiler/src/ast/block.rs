@@ -181,7 +181,12 @@ impl Compile for Statement {
             Match(_) => todo!(),
             Launch(l) => l.source(""),
             Block(b) => b.source(""),
-            Ret(e) => Lines::new() << "return " << e.source("") << ";",
+            Ret(e) => {
+                // a process is a coroutine: a bare `return` ends it with `co_return`
+                let value = e.source("");
+                let keyword = if super::statics::in_process() && value.clone().print("").trim().is_empty() { "co_return " } else { "return " };
+                Lines::new() << keyword << value << ";"
+            }
             Emit(e) => e.source("") << ".emit(__scheduler);",
             Listen(e) => e.source("") << ".add_listener(__current_process__);",
             Record(e, f) => e.source("") << ".attach_history(__current_process__, " << f.header() << ");",
@@ -289,6 +294,7 @@ impl Compile for Loop {
 
     fn source(&self, _ns: &str) -> Lines {
         Lines::new() << "while (true) {" << NewLine
+            << "sml::checkpoint();" << NewLine
             << self.block.source("") << NewLine
             << "}"
     }
@@ -432,6 +438,7 @@ impl Compile for For {
 
     fn source(&self, _ns: &str) -> Lines {
         Lines::new() << self.stmt.source("") << " {" << NewLine
+            << "sml::checkpoint();" << NewLine
             << self.block.source("") << NewLine
             << "}"
     }
@@ -554,6 +561,7 @@ impl Compile for While {
 
     fn source(&self, _ns: &str) -> Lines {
         Lines::new() << "while (" << self.cond.source("") << ") {" << NewLine
+            << "sml::checkpoint();" << NewLine
             << self.block.source("") << NewLine
             << "}"
     }
