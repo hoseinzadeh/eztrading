@@ -173,7 +173,7 @@ impl Keys {
         if let Some(store) = &self.store {
             match store.get(&spec.name, name) {
                 Some(saved) if hosts.iter().all(|h| saved.host.split(',').any(|s| s == h) || user_hosts.contains(h)) => match store.source(&saved) {
-                    Err(e) => return ((None, Some(e)), None),
+                    Err(e) => return ((None, Some(format!("{e}. Or enter the key again to replace it"))), None),
                     Ok(KeySource::Store(v)) => return ((Some((v, KeyOrigin::Settings)), None), None),
                     Ok(KeySource::Env(var)) => {
                         let src = Some(format!("environment variable {var}"));

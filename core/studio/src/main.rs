@@ -245,11 +245,13 @@ async fn main() -> std::io::Result<()> {
     let limits = config::live_limits(&settings);
     // Market-data providers are records in the database: the platform's with --db-url, otherwise
     // a SQLite database in the workspace. Nothing is built in.
-    let data_db = match &args.db_url {
-        Some(url) => com::db::DbConfig::from_url(url).and_then(|c| c.normalized()).map_err(other)?,
-        None => studio::data_store::workspace_db(&args.dir).map_err(other)?,
-    };
-    let data = Arc::new(studio::data_store::database(&data_db).map_err(other)?);
+    let data = Arc::new(match &args.db_url {
+        Some(url) => {
+            let db = com::db::DbConfig::from_url(url).and_then(|c| c.normalized()).map_err(other)?;
+            studio::data_store::database(&db).map_err(other)?
+        }
+        None => studio::data_store::workspace(&args.dir).map_err(other)?,
+    });
     println!("Market-data providers are kept in {}", data.config().describe());
     let live_manager = web::block(move || studio::live::Manager::open_full(&dir, brokers, inference, limits, data))
         .await

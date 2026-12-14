@@ -39,7 +39,7 @@ pub fn open(dir: &Path, shared: &Shared) -> Result<AppState, String> {
     let mappings = Arc::new(crate::config_store::FileConfig::in_workspace(dir));
     let brokers = Arc::new(crate::brokers::Brokers::new(mappings, settings.clone(), false, env.clone()));
     let inference = Arc::new(ezt_inference::Registry::in_workspace(dir, env.clone()));
-    let database: ezt_data::Config = com::db::DataConfig::open(&crate::data_store::workspace_db(dir)?).map_err(|e| format!("cannot open the market-data database: {e}"))?;
+    let database: ezt_data::Config = crate::data_store::workspace_config(dir)?;
     let keys = ezt_data::Keys::new(env).with_store(ezt_data::SecretStore::new(database.clone()));
     let data = Arc::new(ezt_data::Registry::new(database, keys));
 

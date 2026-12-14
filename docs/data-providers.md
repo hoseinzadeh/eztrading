@@ -36,10 +36,14 @@ imported (`ezt-db kinds` lists them):
 
 A key value typed in Studio is not kept in the key record. It is a database
 secret named `data_provider/<provider>/<KEY>`, encrypted with the master key
-(AES-256-GCM), and the record only refers to it (`{"$secret": "..."}`). Saving a
-value needs the master key (`EZTRADING_MASTER_KEY`, `master_key_file` or
-`master_key_command`); keys read from an environment variable or a file work
-without one.
+(AES-256-GCM), and the record only refers to it (`{"$secret": "..."}`). With a
+shared database, saving a value needs the master key (`EZTRADING_MASTER_KEY`,
+`master_key_file` or `master_key_command`); keys read from an environment variable
+or a file work without one. For its own database (no `--db-url`) Studio needs no
+setup: if no master key is set it makes one and keeps it in
+`<workspace>/.studio/master.key`, readable only by its user. That key sits beside
+the database, so it protects no more than the file permissions do; set
+`EZTRADING_MASTER_KEY` to keep it elsewhere.
 
 Studio uses the database given with `--db-url`. Without one it keeps a SQLite
 database in the workspace (`<workspace>/.studio/data.db`, folder owner-only).
