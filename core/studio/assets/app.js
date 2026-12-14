@@ -1703,6 +1703,19 @@ async function removeConnection(s, c) {
 // ---- server cluster (srvman) ------------------------------------------------------------
 const cluster = { configured: false, data: null, timer: 0, task: null, logBot: null, perf: [], perfOpen: null };
 
+/**
+ * Redraws without a blink: the new rows are built off the page, and only those that differ
+ * replace the ones shown. What did not change keeps its scroll, selection and focus.
+ */
+function patch(parent, next) {
+  const shown = parent.children;
+  next.forEach((n, i) => {
+    if (!shown[i]) parent.append(n);
+    else if (!shown[i].isEqualNode(n)) shown[i].replaceWith(n);
+  });
+  while (shown.length > next.length) shown[shown.length - 1].remove();
+}
+
 function clusterLoop(immediate) {
   clearTimeout(cluster.timer);
   const run = async () => {
@@ -1734,14 +1747,11 @@ async function refreshCluster() {
   $('cluster-servers-h').hidden = !admin;
   $('cluster-servers').hidden = !admin;
   $('cluster-bots-h').textContent = admin ? 'Running bots (everyone)' : 'Your bots';
-  const servers = $('cluster-servers');
-  servers.textContent = '';
-  for (const s of d.servers || []) {
+  patch($('cluster-servers'), (d.servers || []).map((s) => {
     const down = /down$/.test(s);
-    servers.append(el('li', { className: down ? 'down' : 'up', textContent: (down ? '✖ ' : '● ') + s }));
-  }
-  const bots = document.querySelector('#cluster-bots tbody');
-  bots.textContent = '';
+    return el('li', { className: down ? 'down' : 'up', textContent: (down ? '✖ ' : '● ') + s });
+  }));
+  const bots = [];
   const users = new Map((d.users || []).map((u) => [u.id, `${u.name} ${u.lastname || ''}`.trim()]));
   let runs = [];
   try { runs = (await api('GET', '/api/cluster/performance')).runs || []; } catch (_) { /* the bots still show */ }
@@ -1778,27 +1788,28 @@ async function refreshCluster() {
     ai.hidden = !admin && b.ai_stopped;
     const act = el('td'); act.append(log, ' ', ai, ' ', stop);
     tr.append(el('td', { textContent: String(b.id) }), el('td', { textContent: b.plugin_name }), el('td', { textContent: b.machine.replace(/^.*::/, '') }), el('td', { textContent: users.get(b.user_id) || String(b.user_id) }), el('td', { textContent: b.server == null ? '–' : String(b.server) }), el('td', { textContent: barLabel(b.bar_seconds) }), el('td', { className: b.ai_stopped ? 'muted' : '', textContent: b.ai_stopped ? 'stopped' : 'on' }), ...perfCells(running.get(b.id)), act);
-    bots.append(tr);
+    bots.push(tr);
   }
-  if (!(d.bots || []).length) { const tr = el('tr'); tr.append(el('td', { colSpan: 10, className: 'muted', textContent: 'No bots are running.' })); bots.append(tr); }
-  const plugins = document.querySelector('#cluster-plugins tbody');
-  plugins.textContent = '';
+  if (!(d.bots || []).length) { const tr = el('tr'); tr.append(el('td', { colSpan: 10, className: 'muted', textContent: 'No bots are running.' })); bots.push(tr); }
+  patch(document.querySelector('#cluster-bots tbody'), bots);
+  const plugins = [];
   for (const p of d.plugins || []) {
     const tr = el('tr');
     tr.append(el('td', { textContent: String(p.id) }), el('td', { textContent: p.name }), el('td', { textContent: p.owner }), el('td', { textContent: p.machines.map((m) => m.name).join(', ') }), el('td', { textContent: p.version }));
-    plugins.append(tr);
+    plugins.push(tr);
   }
-  if (!(d.plugins || []).length) { const tr = el('tr'); tr.append(el('td', { colSpan: 5, className: 'muted', textContent: 'No plugins yet.' })); plugins.append(tr); }
+  if (!(d.plugins || []).length) { const tr = el('tr'); tr.append(el('td', { colSpan: 5, className: 'muted', textContent: 'No plugins yet.' })); plugins.push(tr); }
+  patch(document.querySelector('#cluster-plugins tbody'), plugins);
   const tasks = await api('GET', '/api/cluster/tasks');
-  const tl = $('cluster-tasks');
-  tl.textContent = '';
+  const tl = [];
   for (const t of tasks.tasks) {
     const li = el('li');
     li.append(el('div', { className: 'bn', textContent: t.name + (t.done ? (t.error ? ' — failed' : ' — done') : ' — running…') }));
     for (const s of t.steps) li.append(el('div', { className: 'bd step-' + s.status, textContent: `${s.status === 'ok' ? '✓' : s.status === 'failed' ? '✖' : '…'} ${s.label}${s.detail ? ': ' + s.detail : ''}` }));
-    tl.append(li);
+    tl.push(li);
   }
-  if (!tasks.tasks.length) tl.append(el('li', { className: 'muted', textContent: 'Nothing deployed from here yet.' }));
+  if (!tasks.tasks.length) tl.push(el('li', { className: 'muted', textContent: 'Nothing deployed from here yet.' }));
+  patch($('cluster-tasks'), tl);
   if (cluster.logBot !== null) {
     if (d.connected !== false && !(d.bots || []).some((b) => b.id === cluster.logBot)) cluster.logBot = null;
     await refreshBotLog();
@@ -1823,8 +1834,7 @@ function perfCells(r) {
 /** Every recorded run, running or finished: the history that is kept. */
 function renderPerfHistory(runs, users, admin) {
   $('perf-user-h').hidden = !admin;
-  const body = document.querySelector('#cluster-perf tbody');
-  body.textContent = '';
+  const body = [];
   for (const r of runs) {
     const tr = el('tr');
     const up = r.stats.return_pct >= 0;
@@ -1836,9 +1846,10 @@ function renderPerfHistory(runs, users, admin) {
     const ended = r.ended ? `${when(r.ended)}${r.end_reason === 'restarted' ? ' (restart)' : ''}` : 'running';
     const act = el('td'); act.append(open);
     tr.append(el('td', { textContent: String(r.run) }), el('td', { textContent: `${r.plugin} / ${r.machine.replace(/^.*::/, '')}` }), user, el('td', { textContent: when(r.started) }), el('td', { className: r.ended ? '' : 'up', textContent: ended }), el('td', { textContent: money(r.stats.equity) }), el('td', { className: up ? 'gain' : 'loss', textContent: pct(r.stats.return_pct) }), el('td', { textContent: r.stats.max_drawdown_pct.toFixed(1) + '%' }), el('td', { textContent: String(r.stats.trades) }), el('td', { textContent: r.stats.win_rate == null ? '–' : r.stats.win_rate.toFixed(0) + '%' }), spark, act);
-    body.append(tr);
+    body.push(tr);
   }
-  if (!runs.length) { const tr = el('tr'); tr.append(el('td', { colSpan: 12, className: 'muted', textContent: 'Nothing recorded yet. A bot is recorded from the moment it starts (a bot built before this needs to be deployed again).' })); body.append(tr); }
+  if (!runs.length) { const tr = el('tr'); tr.append(el('td', { colSpan: 12, className: 'muted', textContent: 'Nothing recorded yet. A bot is recorded from the moment it starts (a bot built before this needs to be deployed again).' })); body.push(tr); }
+  patch(document.querySelector('#cluster-perf tbody'), body);
   if (cluster.perfOpen) refreshPerfDetail().catch(() => {});
 }
 
@@ -1850,32 +1861,32 @@ async function refreshPerfDetail() {
   const { run: p, stats: s } = await api('GET', `/api/cluster/performance/${open.run}?started=${open.started}`);
   if (!cluster.perfOpen || cluster.perfOpen.run !== open.run) return;
   $('cluster-perf-title').textContent = `Bot ${p.run}: ${p.plugin} / ${p.machine.replace(/^.*::/, '')}, started ${when(p.started)}${p.ended ? `, ended ${when(p.ended)}` : ', running'}`;
-  const stats = $('cluster-perf-stats');
-  stats.textContent = '';
+  const stats = [];
   const days = s.seconds / 86400;
   const dur = days >= 1 ? `${days.toFixed(1)} days` : s.seconds >= 3600 ? `${(s.seconds / 3600).toFixed(1)} hours` : `${Math.round(s.seconds / 60)} min`;
   for (const [k, v, cls] of [['Started with', money(p.capital)], ['Worth now', money(s.equity)], ['Profit / loss', money(s.pnl), s.pnl >= 0 ? 'gain' : 'loss'], ['Return', pct(s.return_pct), s.return_pct >= 0 ? 'gain' : 'loss'], ['Largest drop', s.max_drawdown_pct.toFixed(2) + '%'], ['Trades', String(s.trades)], ['Closed in profit', s.win_rate == null ? '–' : s.win_rate.toFixed(0) + '%'], ['Realized profit', money(s.realized), s.realized >= 0 ? 'gain' : 'loss'], ['Cash', money(p.cash)], ['Running for', dur]]) {
     const d = el('div', { className: 'stat' });
     d.append(el('div', { className: 'muted', textContent: k }), el('div', { className: 'v ' + (cls || ''), textContent: v }));
-    stats.append(d);
+    stats.push(d);
   }
+  patch($('cluster-perf-stats'), stats);
   drawEquity(p);
-  const hb = document.querySelector('#cluster-perf-holdings tbody');
-  hb.textContent = '';
+  const hb = [];
   for (const h of p.holdings) {
     const tr = el('tr');
     tr.append(el('td', { textContent: h.symbol }), el('td', { textContent: String(h.shares) }), el('td', { textContent: money(h.price) }), el('td', { textContent: money(h.price == null ? null : h.price * h.shares) }));
-    hb.append(tr);
+    hb.push(tr);
   }
-  if (!p.holdings.length) { const tr = el('tr'); tr.append(el('td', { colSpan: 4, className: 'muted', textContent: p.ended ? 'Nothing held when it ended.' : 'Nothing held.' })); hb.append(tr); }
-  const tb = document.querySelector('#cluster-perf-trades tbody');
-  tb.textContent = '';
+  if (!p.holdings.length) { const tr = el('tr'); tr.append(el('td', { colSpan: 4, className: 'muted', textContent: p.ended ? 'Nothing held when it ended.' : 'Nothing held.' })); hb.push(tr); }
+  patch(document.querySelector('#cluster-perf-holdings tbody'), hb);
+  const tb = [];
   for (const t of [...p.trades].reverse()) {
     const tr = el('tr');
     tr.append(el('td', { textContent: when(t.t) }), el('td', { className: t.shares > 0 ? 'gain' : 'loss', textContent: t.shares > 0 ? 'buy' : 'sell' }), el('td', { textContent: t.symbol }), el('td', { textContent: String(Math.abs(t.shares)) }), el('td', { textContent: money(t.price) }));
-    tb.append(tr);
+    tb.push(tr);
   }
-  if (!p.trades.length) { const tr = el('tr'); tr.append(el('td', { colSpan: 5, className: 'muted', textContent: 'No trades yet.' })); tb.append(tr); }
+  if (!p.trades.length) { const tr = el('tr'); tr.append(el('td', { colSpan: 5, className: 'muted', textContent: 'No trades yet.' })); tb.push(tr); }
+  patch(document.querySelector('#cluster-perf-trades tbody'), tb);
   cluster.perfCsv = p;
 }
 
@@ -1949,7 +1960,7 @@ async function refreshBotLog() {
     text = lines.length ? lines.join('\n') : 'Nothing yet. A bot logs what it prints with printf. (A bot built before logs existed needs to be deployed again.)';
   } catch (e) { text = e.message; }
   if (cluster.logBot !== id) return;
-  box.textContent = text;
+  if (box.textContent !== text) box.textContent = text;
   if (atEnd) box.scrollTop = box.scrollHeight;
 }
 
