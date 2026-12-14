@@ -218,11 +218,13 @@ A server set up with `deploy/setup-server.sh --with-cluster` has both already.
   (`ssh -L 2022:127.0.0.1:2022 you@server`) or a VPN.
 * Backtests and deployments on your computer use your computer's providers.
 
-The same things can be done from a command line, which asks srvman:
+The same things can be done from a command line, which asks srvman. Every command of `cli`
+can be typed in its shell or given after `cli -s HOST:PORT` to run once (the exit status says
+whether it worked). `provider` and `dataserver` need the token:
 
 ```sh
 export EZT_CLUSTER_TOKEN_FILE=/etc/eztrading/studio.token
-cli -s 127.0.0.1:2022 provider list
+cli -s 127.0.0.1:2022 list providers
 cli -s 127.0.0.1:2022 provider import my-provider.json
 cli -s 127.0.0.1:2022 provider set-key my-provider MY_PROVIDER_API_KEY   # asks for it
 cli -s 127.0.0.1:2022 provider test my-provider AAPL

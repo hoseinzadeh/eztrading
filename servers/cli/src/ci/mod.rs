@@ -29,6 +29,7 @@ macro_rules! errprintln {
         print!("\n")
     };
     ($($arg:tt)*) => {{
+        $crate::outcome::fail();
         println!("{}", colored::Colorize::truecolor(format!($($arg)*).as_str(), 128, 0, 0));
     }};
 }

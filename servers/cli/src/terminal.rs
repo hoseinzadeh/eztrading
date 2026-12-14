@@ -203,11 +203,11 @@ impl Terminal {
     pub fn request<T, R>(&self, data: T) -> Result<R, Status>
     where
         T: From<Packet> + Serialize,
-        R: From<Packet> + Serialize,
+        R: From<Packet> + Serialize + 'static,
     {
         let srv = self.server.lock().unwrap();
         if let Some(server) = &*srv {
-            server.request(data)
+            server.request(data).inspect(|reply| crate::outcome::check(reply))
         } else {
             Err(failed!("No connection", ErrorCode::Network))
         }
@@ -219,6 +219,22 @@ impl Terminal {
             server.recv()
         } else {
             Err(failed!("No connection", ErrorCode::Network))
+        }
+    }
+
+    /// Waits for srvman's next direct answer on another thread: `Ok(Some(error))` if it is an
+    /// error, `Err` once the connection is gone.
+    pub fn clone_link(&self) -> impl Fn() -> Result<Option<String>, ()> + Send + 'static {
+        let server = self.server.clone();
+        move || {
+            let packet = match &*server.lock().map_err(|_| ())? {
+                Some(s) => s.recv().map_err(|_| ())?,
+                None => return Err(()),
+            };
+            Ok(match com::net::SrvManRep::from(packet) {
+                com::net::SrvManRep::Error(e) => Some(e.to_string()),
+                _ => None,
+            })
         }
     }
 
@@ -776,7 +792,17 @@ pub fn execute(cmd: &str, cmd_list: &Terminal) -> Result<i32, Status> {
         res.into()
     }
 
-    let mut tokens = tokenize(cmd);
+    execute_words(tokenize(cmd), cmd_list)
+}
+
+/// Runs a command already split into words: a line of the shell, or the program's arguments.
+pub fn execute_words(mut tokens: VecDeque<String>, cmd_list: &Terminal) -> Result<i32, Status> {
+    if tokens.front().is_some_and(|c| crate::manage::is_command(c)) {
+        let prompt = cmd_list.prompt.to_string();
+        let server = prompt.strip_prefix("srvman@").map(|p| p.trim_end_matches("> ")).ok_or_else(|| failed!("connect to srvman first"))?;
+        crate::manage::run_words(server, tokens.make_contiguous());
+        return Ok(0);
+    }
     if !tokens.is_empty() {
         let cmd_name = tokens.pop_front().unwrap();
         let mut cmd_idx = usize::MAX;

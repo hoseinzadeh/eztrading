@@ -6,6 +6,7 @@ use rustyline::history::DefaultHistory;
 use rustyline::{Editor, Result};
 mod ci;
 mod manage;
+mod outcome;
 mod terminal;
 use terminal::Terminal;
 
@@ -18,18 +19,74 @@ struct Args {
     sever_ip: Option<String>,
     #[command(flatten)]
     access: manage::Access,
-    /// Run one command and exit; without one, start the interactive shell
-    #[command(subcommand)]
-    command: Option<manage::Command>,
+    /// A command to run and exit, written as in the shell (`help` lists them). Without one the
+    /// interactive shell starts
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    command: Vec<String>,
     //    /// Database connection (format: "ip:port,dbname,user,pass")
     //    #[arg(short, long)]
     //    database: String,
 }
 
+/// The arguments as the shell would have split the same words: `name=value` is two, except where
+/// the value is itself a list of them.
+fn words(args: &[String]) -> Vec<String> {
+    if manage::is_command(&args[0]) {
+        return args.to_vec();
+    }
+    let mut out: Vec<String> = vec![];
+    for a in args {
+        let whole = matches!(out.last().map(String::as_str), Some("--set" | "--broker")) || a.contains(char::is_whitespace);
+        match a.split_once('=').filter(|_| !whole) {
+            Some((name, value)) => out.extend([name, value].into_iter().filter(|s| !s.is_empty()).map(str::to_owned)),
+            None => out.push(a.clone()),
+        }
+    }
+    out
+}
+
+/// Connects, runs one command the way the shell would, and waits for what it started.
+fn run_once(server: Option<&str>, command: &[String]) -> bool {
+    let term = Terminal::new();
+    term.intake_commands(JobSrvCI::default_commands()).expect("the built-in commands");
+    let report = |result: std::result::Result<i32, Status>| {
+        if let Err(Status::Failed(e)) = result {
+            errprintln!("{}", e.what());
+        }
+    };
+    if let Some(server) = server {
+        report(terminal::execute(&format!("connect {server}"), &term));
+        if outcome::failed() {
+            return false;
+        }
+    }
+    report(terminal::execute_words(words(command).into(), &term));
+    if outcome::waiting() {
+        // A job that could not be run is answered without its number, outside the job reports.
+        let waiter = term.clone_link();
+        std::thread::spawn(move || loop {
+            match waiter() {
+                Ok(Some(error)) => errprintln!("{error}"),
+                Ok(None) => continue,
+                Err(()) => return,
+            }
+        });
+        let start = std::time::Instant::now();
+        while outcome::waiting() && !outcome::failed() {
+            if start.elapsed() > std::time::Duration::from_secs(600) {
+                errprintln!("no result after 10 minutes; the job may still be running");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    !outcome::failed()
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
-    if let Some(command) = &args.command {
-        std::process::exit(if manage::run(args.sever_ip.as_deref(), &args.access, command) { 0 } else { 1 });
+    manage::start_with(args.access.clone());
+    if !args.command.is_empty() {
+        std::process::exit(if run_once(args.sever_ip.as_deref(), &args.command) { 0 } else { 1 });
     }
 
     // EZT_HOME holds the command history (default ~/.eztrading).
@@ -52,7 +109,7 @@ fn main() -> Result<()> {
     
     term.intake_commands(JobSrvCI::default_commands()).unwrap();
 
-    if let Some(server_ip) = args.sever_ip {
+    if let Some(server_ip) = &args.sever_ip {
         match terminal::execute(format!("connect {}", server_ip).as_str(), &term) {
             Ok(_) => (),
             Err(Status::Failed(e)) => errprintln!("{}", e.what()),

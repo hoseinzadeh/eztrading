@@ -1,17 +1,17 @@
-//! One-shot commands for the cluster's settings, e.g. `cli provider list`. They ask srvman, with
-//! the cluster's Studio token, and print the answer.
+//! The commands for the cluster's settings, e.g. `provider test` (and `list providers`). They ask srvman, with the
+//! cluster's Studio token, and print the answer.
 
-use clap::{Args, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 use com::net::{ConnectionInternal, Handshake, Packet, RecordsReq, SrvManRep, SrvManReq};
 use ezt_data::remote::ProviderOp;
 use ezt_data::KeySource;
 use serde_json::Value;
 use std::io::{BufRead, IsTerminal, Write};
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
-#[derive(Args, Debug)]
+#[derive(Args, Clone, Debug)]
 pub struct Access {
     /// The file holding the cluster's Studio token (or set EZT_CLUSTER_TOKEN to the token)
     #[arg(long, global = true, env = "EZT_CLUSTER_TOKEN_FILE")]
@@ -33,8 +33,6 @@ pub enum Command {
 
 #[derive(Subcommand, Debug)]
 pub enum Provider {
-    /// The providers and whether each is ready
-    List,
     /// One provider's mapping
     Show { name: String },
     /// Add or replace providers from a mapping or an import file
@@ -76,6 +74,63 @@ pub enum Dataserver {
     Reset,
 }
 
+/// The same commands typed in the interactive shell.
+#[derive(Parser, Debug)]
+#[command(no_binary_name = true)]
+struct Line {
+    #[command(flatten)]
+    access: Access,
+    #[command(subcommand)]
+    command: Command,
+}
+
+/// The options the program was started with, used unless a command says otherwise.
+static STARTED: OnceLock<Access> = OnceLock::new();
+
+pub fn start_with(access: Access) {
+    let _ = STARTED.set(access);
+}
+
+/// Whether `word` starts one of these commands.
+pub fn is_command(word: &str) -> bool {
+    Line::command().get_subcommands().any(|c| c.get_name() == word)
+}
+
+/// Each command with what it does and its actions, for `help`: (name, about, actions).
+pub fn listing() -> Vec<(String, String, Vec<String>)> {
+    Line::command()
+        .get_subcommands()
+        .map(|c| {
+            let about = c.get_about().map(ToString::to_string).unwrap_or_default();
+            (c.get_name().to_owned(), format!("{about} (`{} help`)", c.get_name()), c.get_subcommands().map(|a| a.get_name().to_owned()).collect())
+        })
+        .collect()
+}
+
+/// Runs such a command against srvman.
+pub fn run_words(server: &str, words: &[String]) {
+    match Line::try_parse_from(words) {
+        Ok(mut l) => {
+            if let Some(started) = STARTED.get() {
+                l.access.token_file = l.access.token_file.or_else(|| started.token_file.clone());
+                if l.access.user == 0 {
+                    l.access.user = started.user;
+                }
+            }
+            if !run(server, &l.access, &l.command) {
+                crate::outcome::fail();
+            }
+        }
+        // Also how `provider help` is answered.
+        Err(e) => {
+            if e.use_stderr() {
+                crate::outcome::fail();
+            }
+            let _ = e.print();
+        }
+    }
+}
+
 /// A line from the input, without showing it when typed at a terminal.
 fn read_key(name: &str) -> Result<String, String> {
     let typed = std::io::stdin().is_terminal();
@@ -102,7 +157,6 @@ fn read_key(name: &str) -> Result<String, String> {
 
 fn op(command: &Command) -> Result<ProviderOp, String> {
     Ok(match command {
-        Command::Provider(Provider::List) => ProviderOp::List,
         Command::Provider(Provider::Show { name }) => ProviderOp::Get { name: name.clone() },
         Command::Provider(Provider::Import { file }) => {
             let text = std::fs::read_to_string(file).map_err(|e| format!("cannot read {file}: {e}"))?;
@@ -138,54 +192,73 @@ fn token(access: &Access) -> Result<String, String> {
 /// Sends one request and waits for its answer.
 fn ask(server: &str, request: RecordsReq) -> Result<Value, String> {
     let alive = Arc::new(AtomicBool::new(true));
-    let (_threads, conn) = ConnectionInternal::connect(server, None, alive, None).map_err(|e| format!("cannot reach srvman at {server}: {e}"))?;
+    let (_threads, mut conn) = ConnectionInternal::connect(server, None, alive.clone(), None).map_err(|e| format!("cannot reach srvman at {server}: {e}"))?;
     let hello = Handshake::from(conn.recv().map_err(|e| format!("no handshake from {server}: {e}"))?);
     if !matches!(hello, Handshake::SrvMan(_)) {
         return Err(format!("{server} is not a srvman"));
     }
     conn.send(Handshake::CLI(hello.secret())).map_err(|e| e.to_string())?;
-    std::thread::spawn(|| {
-        std::thread::sleep(Duration::from_secs(90));
-        eprintln!("srvman did not answer");
-        std::process::exit(1);
+    // Waiting has no limit of its own: this ends it, without ending the shell it may run in.
+    let done = Arc::new(AtomicBool::new(false));
+    let (answered, open) = (done.clone(), alive.clone());
+    std::thread::spawn(move || {
+        let start = Instant::now();
+        while !answered.load(Ordering::Relaxed) {
+            if start.elapsed() > Duration::from_secs(90) {
+                open.store(false, Ordering::Relaxed);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     });
     let id = request.id;
     conn.send(SrvManReq::Providers(request)).map_err(|e| e.to_string())?;
-    loop {
-        let packet: Packet = conn.recv().map_err(|e| format!("srvman closed the connection: {e}"))?;
+    let answer = loop {
+        let packet: Packet = match conn.recv() {
+            Ok(p) => p,
+            Err(e) => break Err(format!("srvman did not answer: {e}")),
+        };
         match SrvManRep::from(packet) {
-            SrvManRep::Providers(got, result) if got == id => return serde_json::from_str(&result?).map_err(|e| e.to_string()),
-            SrvManRep::Error(e) => return Err(e.to_string()),
+            SrvManRep::Providers(got, result) if got == id => break result.and_then(|r| serde_json::from_str(&r).map_err(|e| e.to_string())),
+            SrvManRep::Error(e) => break Err(e.to_string()),
             _ => continue,
         }
-    }
+    };
+    done.store(true, Ordering::Relaxed);
+    let _ = conn.disconnect();
+    answer
 }
 
-fn print(command: &Command, answer: &Value) {
-    match command {
-        Command::Provider(Provider::List) => {
-            for p in answer["providers"].as_array().into_iter().flatten() {
-                let ready = if p["ready"] == true { "ready" } else { "not ready" };
-                let shared = if p["shared"] == true { "shared" } else { "" };
-                let why = p["error"].as_str().unwrap_or_default();
-                println!("{:<20} {ready:<10} {shared:<7} {why}", p["name"].as_str().unwrap_or_default());
-            }
-        }
-        _ => println!("{}", serde_json::to_string_pretty(answer).unwrap_or_default()),
+fn print(answer: &Value) {
+    println!("{}", serde_json::to_string_pretty(answer).unwrap_or_default());
+}
+
+fn send(server: &str, access: &Access, op: &ProviderOp) -> Result<Value, String> {
+    let token = token(access)?;
+    let op = serde_json::to_string(op).map_err(|e| e.to_string())?;
+    ask(server, RecordsReq { id: 1, token, owner: access.user, op })
+}
+
+/// `list providers`: the providers and whether each is ready. `user`: whose (else as started).
+pub fn list_providers(server: &str, user: Option<u32>) -> Result<(), String> {
+    let mut access = STARTED.get().cloned().ok_or("not started from the command line")?;
+    access.user = user.unwrap_or(access.user);
+    let answer = send(server, &access, &ProviderOp::List)?;
+    for p in answer["providers"].as_array().into_iter().flatten() {
+        let ready = if p["ready"] == true { "ready" } else { "not ready" };
+        let shared = if p["shared"] == true { "shared" } else { "" };
+        let why = p["error"].as_str().unwrap_or_default();
+        println!("{:<20} {ready:<10} {shared:<7} {why}", p["name"].as_str().unwrap_or_default());
     }
+    Ok(())
 }
 
 /// Runs the command; false if it did not do what was asked.
-pub fn run(server: Option<&str>, access: &Access, command: &Command) -> bool {
-    let result = (|| {
-        let server = server.ok_or("give srvman's address: -s HOST:PORT (or EZT_SERVER)")?;
-        let token = token(access)?;
-        let op = serde_json::to_string(&op(command)?).map_err(|e| e.to_string())?;
-        ask(server, RecordsReq { id: 1, token, owner: access.user, op })
-    })();
+fn run(server: &str, access: &Access, command: &Command) -> bool {
+    let result = op(command).and_then(|op| send(server, access, &op));
     match result {
         Ok(answer) => {
-            print(command, &answer);
+            print(&answer);
             // A test that fails is an answer, not an error.
             answer["ok"] != false
         }

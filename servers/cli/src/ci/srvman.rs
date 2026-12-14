@@ -46,7 +46,8 @@ impl CommandInterface for SrvManCI {
                 .add(Arg::new("bots"))
                 .add(Arg::new("machines"))
                 .add(Arg::new("users"))
-                .add(Arg::new("servers")),
+                .add(Arg::new("servers"))
+                .add(Arg::new("providers").add(Arg::new_int("--user", None))),
             |args, term, _| {
                 if args.len() != 1 {
                     Err(failed!(format!(
@@ -55,6 +56,15 @@ impl CommandInterface for SrvManCI {
                     )))
                 } else {
                     use com::net::{SrvManListReq::*, SrvManReq::*};
+                    if args[0].name == "providers" {
+                        let user = match args[0].args.get("--user") {
+                            Some((Value::Int(Some(u)), _)) => Some(*u as u32),
+                            _ => None,
+                        };
+                        let prompt = term.prompt.to_string();
+                        let server = prompt.trim_start_matches("srvman@").trim_end_matches("> ");
+                        return crate::manage::list_providers(server, user).map(|()| 0).map_err(|e| failed!(e));
+                    }
                     match args[0].name.as_str() {
                         "plugins" => term.request(List(Plugins)),
                         "bots" => term.request(List(Bots)),
@@ -167,6 +177,9 @@ impl CommandInterface for SrvManCI {
                                             .unwrap_or_default(),
                                     }))
                                     .map(|rep: SrvManRep| {
+                                        if let SrvManRep::Submitted(jobs) = &rep {
+                                            crate::outcome::submitted(jobs);
+                                        }
                                         if let SrvManRep::CodeSrv(
                                             job_id,
                                             CodeSrvRep::Error(CodeSrvError::CompileError(s)),
@@ -216,6 +229,7 @@ impl CommandInterface for SrvManCI {
                     term.request(SrvManReq::Build(convert!(id.try_into())?, publish, price))
                         .map(|rep: SrvManRep| {
                             if let SrvManRep::Submitted(jobs) = rep {
+                                crate::outcome::submitted(&jobs);
                                 resprintln!(
                                     "Job(s) #{:?}: {}",
                                     jobs,
@@ -252,6 +266,7 @@ impl CommandInterface for SrvManCI {
                     term.request(SrvManReq::LoadPlugin(convert!(id.try_into())?, force))
                         .map(|rep: SrvManRep| {
                             if let SrvManRep::Submitted(jobs) = rep {
+                                crate::outcome::submitted(&jobs);
                                 resprintln!(
                                     "Job(s) #{:?}: {}",
                                     jobs,
@@ -282,6 +297,12 @@ impl CommandInterface for SrvManCI {
             |args, term, _| {
                 if let Some((Value::Str(Some(m)), _)) = args.get("") {
                     if let Some((Value::Int(Some(u)), _)) = args.get("--user") {
+                        if unsafe { MACHINES.lock() }.unwrap().get(m).is_none() {
+                            let known: SrvManRep = term.request(SrvManReq::List(com::net::SrvManListReq::Machines))?;
+                            if let SrvManRep::JobSrv(_, com::net::JobSrvRep::Machines(all)) = known {
+                                unsafe { MACHINES.lock() }.unwrap().extend(all);
+                            }
+                        }
                         if let Some(m) = unsafe { MACHINES.lock() }.unwrap().get(m) {
                             let mut m = m.clone();
                             // --set "equities=AAPL,MSFT invest=500"
@@ -320,6 +341,7 @@ impl CommandInterface for SrvManCI {
                                 .request(req)
                                 .map(|rep: SrvManRep| {
                                     if let SrvManRep::Submitted(jobs) = rep {
+                                        crate::outcome::submitted(&jobs);
                                         resprintln!(
                                             "Job(s) #{:?}: {}",
                                             jobs,
@@ -445,6 +467,12 @@ impl CommandInterface for SrvManCI {
             },
         ));
 
+        // Defined in `crate::manage`, which also runs them; listed here for `help`.
+        for (name, about, actions) in crate::manage::listing() {
+            let args = actions.iter().fold(Args::new(), |a, n| a.add(Arg::new(n)));
+            list.push(Executable::new(&name, None, &about, args, |_, _, _| Ok(0)));
+        }
+
         list.push(Executable::new(
             "shutdown",
             None,
@@ -459,6 +487,7 @@ impl CommandInterface for SrvManCI {
     fn async_log(p: Packet, _addr: SocketAddr) {
         use com::net::JobSrvRep;
         let rep = SrvManRep::from(p);
+        crate::outcome::check(&rep);
         match &rep {
             SrvManRep::CodeSrv(job_id, CodeSrvRep::Error(CodeSrvError::CompileError(s))) => {
                 errprintln!("\nJob #{job_id}: {s}")
@@ -489,6 +518,9 @@ impl CommandInterface for SrvManCI {
             },
             SrvManRep::JobSrv(job_id, rep) => resprintln!("\nJob #{job_id}: {rep:#?}"),
             _ => resprintln!("\n{rep:#?}"),
+        }
+        if let SrvManRep::CodeSrv(job_id, _) | SrvManRep::JobSrv(job_id, _) = &rep {
+            crate::outcome::reported(*job_id);
         }
     }
 }
