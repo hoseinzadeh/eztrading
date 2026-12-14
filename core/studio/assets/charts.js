@@ -173,13 +173,27 @@ const ChartKit = (() => {
 
     // ---- what is shown ---------------------------------------------------------
 
-    /** Call after the charts' data changed: `min` and `max` are the whole x range. */
-    setData(min, max) {
+    /**
+     * Call after the charts' data changed: `min` and `max` are the whole x range. `period`, if
+     * given, says which dates the data covers: what was zoomed or pinned on other dates is dropped.
+     */
+    setData(min, max, period) {
+      if (period !== undefined) {
+        if (this.m.period !== undefined && this.m.period !== period) {
+          this.m.view = null;
+          this.m.pins = [];
+          for (const { chart } of this.o.charts) if (chart.$ck) chart.$ck.y = null;
+        }
+        this.m.period = period;
+      }
       const old = this.full;
       this.full = [min, Math.max(max, min + (this.o.bars ? 1 : 1e-9))];
       const v = this.m.view;
       // A view that ends at the newest point follows it.
       if (v && v[1] >= old[1] - 1e-9 && this.full[1] > old[1] && old[1] > 1) this.m.view = [v[0] + this.full[1] - old[1], this.full[1]];
+      // A view reaching past the data (which got shorter) would show mostly nothing.
+      const now = this.m.view;
+      if (now && (now[0] < this.full[0] - 1e-9 || now[1] > this.full[1] + 1e-9)) this.m.view = null;
       this.apply();
     }
 

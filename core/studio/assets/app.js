@@ -799,7 +799,8 @@ function showCharts(prefix, ids, data) {
   holder.kit.setMarkers(price, visible.filter((t) => t.symbol === data.symbol).map((t) => mark(t, t.price)));
   const elsewhere = visible.filter((t) => !(data.symbols || [data.symbol]).includes(t.symbol));
   holder.kit.setMarkers(eq, elsewhere.map((t) => mark(t, data.equity[Math.min(t.bar - data.offset, data.equity.length - 1)])));
-  holder.kit.setData(0, xmax);
+  // A backtest run over other dates is shown whole; one over the same dates keeps the zoom.
+  holder.kit.setData(0, xmax, prefix === 'bt' ? `${data.labels[0]}|${data.labels[data.labels.length - 1]}|${data.labels.length}` : undefined);
 }
 
 function backtestChartData(b, symbol = b.symbol) {
