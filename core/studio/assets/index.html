@@ -195,6 +195,8 @@
     </div>
     <ul id="broker-list" class="broker-list"></ul>
     <h3 class="side-h">Market data</h3>
+    <div id="data-where-row" class="row" hidden><label>Providers on <select id="data-where"><option value="local">This computer</option><option value="cluster">Cluster</option></select></label></div>
+    <p id="data-where-note" class="hint" hidden></p>
     <ul id="data-list" class="broker-list"></ul>
     <div class="row"><button id="data-add" class="btn">+ Add provider</button><button id="data-import" class="btn">Import JSON</button></div>
     <p class="hint">Where live prices come from. None are built in: each provider is a mapping of its API that you write here or import (examples in <code>examples/data-providers/</code>; see docs/data-providers.md). Providers are saved in the database. Keys you enter here are encrypted there with the master key and never shown again.</p>

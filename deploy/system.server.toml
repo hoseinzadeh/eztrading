@@ -13,6 +13,8 @@ log_dir = "/var/lib/eztrading/cluster/logs"
 ssh_options = ["-o", "BatchMode=yes"]
 tls_cert = "/etc/eztrading/srvman.pem"
 tls_key = "/etc/eztrading/srvman.key"
+# Studio must send this token to keep data providers on the cluster.
+studio_token_file = "/etc/eztrading/studio.token"
 
 [env]
 EZT_COMPILER = "/opt/eztrading/cluster-current/bin/compile"

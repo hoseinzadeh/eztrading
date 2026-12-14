@@ -193,6 +193,33 @@ can reach srvman's port (with the CLI, say) can do anything, so keep it private.
 and errors, up to the last 500 lines. They are kept in the job server's memory,
 so a restart clears them.
 
+### Data providers kept on the cluster
+
+With a srvman configured, the Live view's **Market data** list has a **Providers on** choice:
+*This computer* (Studio's own, the default) or *Cluster* (the cluster's database). Without the
+cluster, or if it can't be reached, this computer's are used.
+
+To turn it on, give the cluster a token and give Studio the same one:
+
+1. Make a token file, `openssl rand -base64 32 > studio.token`, and name it in `system.toml`:
+   `studio_token_file` under `[system]`.
+2. In Studio, **Settings > Server cluster > Cluster token** (or `EZT_CLUSTER_TOKEN`).
+
+A server set up with `deploy/setup-server.sh --with-cluster` has both already.
+
+* Saved keys stay on the cluster; Studio is never sent one.
+* The owner of Studio is the cluster's admin. Every other account sees its own providers and the
+  ones the admin marked **Share**, which it can use but not read or change. Its own providers may
+  only call public `https` addresses, and it can only paste keys, not have the server read them
+  from a variable or a file.
+* **The token is the admin's key to every user's records.** A Studio that has it says who the user
+  is, and the cluster believes it. Give it only to Studios you run.
+* The connection to srvman is not encrypted. From another machine, go through a tunnel
+  (`ssh -L 2022:127.0.0.1:2022 you@server`) or a VPN.
+* For now this is where providers are *kept and tested*. Backtests and deployments on your
+  computer use your computer's providers, and the cluster's bots get prices from the data server
+  set in `system.toml`.
+
 ## What a bot is, and what happens on a restart
 
 A bot is a launched machine. Launching stores a row in `bots` (with the job server's id) and starts the

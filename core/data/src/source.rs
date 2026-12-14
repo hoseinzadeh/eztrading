@@ -7,6 +7,7 @@ use crate::keys::Keys;
 use crate::spec::{host_of, HistoryEndpoint, Page, Request, Spec};
 use crate::time;
 use reqwest::blocking::Client;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use reqwest::Method;
 use serde::Serialize;
 use serde_json::Value;
@@ -139,6 +140,7 @@ pub struct Source {
     tz: chrono_tz::Tz,
     client: Mutex<Option<Client>>,
     last_request: Mutex<Option<Instant>>,
+    public_only: bool,
 }
 
 /// The URL to use: the first set `*_URL` override, else the mapping's.
@@ -169,6 +171,21 @@ fn substitute(s: &str, keys: &BTreeMap<String, String>) -> String {
         out = out.replace(&format!("${{{k}}}"), v);
     }
     out
+}
+
+/// Whether an address is on the public internet (not this machine or a private network).
+pub fn public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(a) => {
+            let [x, y, ..] = a.octets();
+            !(a.is_private() || a.is_loopback() || a.is_link_local() || a.is_multicast() || a.is_broadcast() || a.is_documentation() || x == 0 || x >= 240 || (x == 100 && (64..128).contains(&y)))
+        }
+        IpAddr::V6(a) => match a.to_ipv4_mapped() {
+            Some(v4) => public_ip(IpAddr::V4(v4)),
+            // Only global unicast (2000::/3).
+            None => a.segments()[0] & 0xe000 == 0x2000,
+        },
+    }
 }
 
 impl Source {
@@ -228,7 +245,14 @@ impl Source {
             spec: spec.clone(),
             client: Mutex::new(None),
             last_request: Mutex::new(None),
+            public_only: false,
         })
+    }
+
+    /// Requests go to public `https` addresses only.
+    pub fn public_only(mut self) -> Self {
+        self.public_only = true;
+        self
     }
 
     pub fn spec(&self) -> &Spec {
@@ -285,6 +309,30 @@ impl Source {
             *g = Some(c);
         }
         Ok(g.as_ref().expect("just set").clone())
+    }
+
+    /// A client for one request to a public address: it connects to the address that was
+    /// checked, whatever the name says a moment later.
+    fn public_client(&self, url: &str) -> Result<Client> {
+        let refused = |why: &str| Error::config(format!("{}: only public https addresses are allowed for this account ({why})", self.spec.name));
+        let url = url::Url::parse(url).map_err(|_| refused("not an address"))?;
+        if url.scheme() != "https" {
+            return Err(refused("not https"));
+        }
+        let host = url.host_str().unwrap_or_default().trim_matches(['[', ']']);
+        let found: Vec<SocketAddr> = (host, url.port_or_known_default().unwrap_or(443)).to_socket_addrs().map_err(|_| refused(&format!("cannot find {host}")))?.collect();
+        if found.is_empty() || !found.iter().all(|a| public_ip(a.ip())) {
+            return Err(refused(&format!("{host} is not public")));
+        }
+        let t = Duration::from_secs(self.spec.timeout_secs.unwrap_or(15).clamp(1, 120));
+        Client::builder()
+            .timeout(t)
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent("ezt-data/0.1")
+            .resolve(host, found[0])
+            .no_proxy()
+            .build()
+            .map_err(|e| Error::new(ErrorKind::Network, format!("http client: {e}")))
     }
 
     fn throttle(&self) {
@@ -359,7 +407,8 @@ impl Source {
         let mut last = Error::new(ErrorKind::Network, "no attempt made");
         for _ in 0..attempts {
             self.throttle();
-            let mut rq = self.client()?.request(method.clone(), &url);
+            let client = if self.public_only { self.public_client(&url)? } else { self.client()? };
+            let mut rq = client.request(method.clone(), &url);
             for (k, v) in &self.headers {
                 rq = rq.header(k, v);
             }

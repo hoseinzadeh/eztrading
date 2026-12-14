@@ -58,6 +58,8 @@ pub fn register(s: &Settings) {
         Section::single(CLUSTER, "Server cluster", vec![
             Field::address("srvman", "Service manager (srvman)").env("EZT_SRVMAN").placeholder("127.0.0.1:2022")
                 .help("host:port of the cluster's srvman. Leave empty to turn the cluster features off."),
+            Field::secret("token", "Cluster token").env("EZT_CLUSTER_TOKEN")
+                .help("The cluster's Studio token (its studio_token_file). Needed to keep data providers on the cluster."),
             Field::integer("request_timeout_secs", "Request timeout (seconds)").default(c.request_timeout.as_secs() as i64).range(1.0, 3600.0),
             Field::integer("build_timeout_secs", "Build timeout (seconds)").default(c.build_timeout.as_secs() as i64).range(10.0, 86_400.0),
             Field::integer("max_tasks", "Deploy tasks kept").default(c.max_tasks as i64).range(1.0, 10_000.0),
@@ -130,6 +132,7 @@ fn cluster_options_from(r: &Resolved) -> ClusterOptions {
     };
     ClusterOptions {
         addr: Some(r.str("srvman")).filter(|a| !a.trim().is_empty()),
+        token: Some(r.str("token")).map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()),
         request_timeout: secs("request_timeout_secs", d.request_timeout),
         build_timeout: secs("build_timeout_secs", d.build_timeout),
         max_tasks: match r.int("max_tasks") {

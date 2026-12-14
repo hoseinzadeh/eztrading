@@ -99,6 +99,28 @@ pub enum SrvManReq {
 
     /// Change what a running bot is started with (see `JobSrvReq::Change`)
     Change(RunId, Machine, BotOptions),
+
+    /// A trusted Studio's request about a user's market-data providers
+    Providers(RecordsReq),
+}
+
+/// What a trusted Studio asks about a user's records. `op` is JSON and can hold key values, so
+/// `Debug` shows neither it nor the token.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct RecordsReq {
+    /// Repeated in the reply.
+    pub id: u64,
+    /// The cluster's Studio token.
+    pub token: String,
+    /// Whose records: 0 for the admin, else a user's id.
+    pub owner: UserId,
+    pub op: String,
+}
+
+impl std::fmt::Debug for RecordsReq {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RecordsReq {{ id: {}, owner: {} }}", self.id, self.owner)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -147,6 +169,9 @@ pub enum SrvManRep {
 
     /// One run in full
     Perf(Box<crate::perf::Perf>),
+
+    /// The answer to the `Providers` request with this id: JSON, or what went wrong
+    Providers(u64, Result<String, String>),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

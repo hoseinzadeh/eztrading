@@ -10,12 +10,13 @@
 //! per hour, so a busy strategy cannot run up an SMS bill.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use ezt_data::source::public_ip;
 use ezt_data::Config;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -329,20 +330,6 @@ fn fill_json(v: &Value, vars: &BTreeMap<String, String>) -> Result<Value, String
         Value::Object(o) => Value::Object(o.iter().map(|(k, x)| Ok((k.clone(), fill_json(x, vars)?))).collect::<Result<Map<_, _>, String>>()?),
         other => other.clone(),
     })
-}
-
-fn public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(a) => {
-            let [x, y, ..] = a.octets();
-            !(a.is_private() || a.is_loopback() || a.is_link_local() || a.is_multicast() || a.is_broadcast() || a.is_documentation() || x == 0 || x >= 240 || (x == 100 && (64..128).contains(&y)))
-        }
-        IpAddr::V6(a) => match a.to_ipv4_mapped() {
-            Some(v4) => public_ip(IpAddr::V4(v4)),
-            // Only global unicast (2000::/3).
-            None => a.segments()[0] & 0xe000 == 0x2000,
-        },
-    }
 }
 
 fn clip(s: &str, max: usize) -> String {

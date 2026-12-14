@@ -37,6 +37,9 @@ timeout = 300
 # TLS certificate and key of the HTTPS API (relative to where srvman starts)
 # tls_cert = "secret/cert.pem"
 # tls_key = "secret/key.pem"
+# A file with a token (at least 16 characters, e.g. from `openssl rand -base64 32`) that Studio
+# must send to keep users' data providers on the cluster. Without it the cluster refuses.
+# studio_token_file = "/home/you/.eztrading/studio.token"
 
 # Environment variables for every server. They are sent over the ssh connection's input, not the
 # command line, so they do not show in `ps` on the servers. "${NAME}" copies srvman's own variable.

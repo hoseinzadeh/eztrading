@@ -14,6 +14,7 @@ pub mod financials;
 pub mod json;
 pub mod keys;
 pub mod registry;
+pub mod remote;
 pub mod resample;
 pub mod source;
 pub mod spec;

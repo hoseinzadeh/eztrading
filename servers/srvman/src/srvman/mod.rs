@@ -18,6 +18,7 @@ use std::thread::{JoinHandle, Thread};
 use std::time::{Duration, Instant};
 use std::{process, thread};
 
+mod records;
 mod server;
 
 #[derive(Deserialize, Debug)]
@@ -76,6 +77,9 @@ pub struct System {
     /// TLS certificate and key of the HTTPS API (default secret/cert.pem and secret/key.pem)
     pub tls_cert: Option<String>,
     pub tls_key: Option<String>,
+    /// A file holding the token a Studio must send to read or change users' records (at least 16
+    /// characters). Without it the cluster takes no such requests.
+    pub studio_token_file: Option<String>,
 }
 
 impl System {
@@ -874,6 +878,18 @@ impl Server for SrvMan {
         match &req {
             SrvManReq::Log(msg) => {
                 println!("{}: {}", addr, msg);
+                Ok(SrvManRep::Successful)
+            }
+            SrvManReq::Providers(records_req) => {
+                // Testing a provider calls it, so the answer is sent from a thread of its own;
+                // the reply returned here is one Studio skips.
+                let (db, token_file, req, ch) = (self.database.clone(), self.system.studio_token_file.clone(), records_req.clone(), req_ch.clone());
+                thread::spawn(move || {
+                    let result = records::answer(&db, token_file.as_deref(), &req);
+                    if let Some(ch) = ch {
+                        let _ = ch.send(Packet::from(SrvManRep::Providers(req.id, result)));
+                    }
+                });
                 Ok(SrvManRep::Successful)
             }
             SrvManReq::Upload(_) => {

@@ -2163,7 +2163,7 @@ async function runBrokerTest() {
         ul.append(el('li', { className: 'no', textContent: 'Type a symbol this provider serves, then Run.' }));
         return;
       }
-      const r = await api('POST', `/api/data-providers/${encodeURIComponent(testingBroker.name)}/test`, { symbol });
+      const r = await dataOps.test(testingBroker.name, symbol);
       ul.textContent = '';
       const li = el('li');
       li.append(el('b', { className: r.ok ? 'ok' : 'no', textContent: r.ok ? '✓' : '✖' }), el('span', { textContent: r.message }));
@@ -2187,10 +2187,54 @@ async function runBrokerTest() {
 
 // ---- market-data providers --------------------------------------------------
 
+// Providers are kept on this computer or, if the user picks it and the cluster answers, in the
+// cluster's database. Backtests and deployments on this computer always use this computer's.
+const DATA_WHERE_KEY = 'ezt-data-where';
+
+function dataOnCluster() {
+  return live.dataCluster === true;
+}
+
+function clusterData(op) {
+  return api('POST', '/api/cluster/data-providers', op);
+}
+
+/** One call for each thing done to a provider, wherever it is kept. */
+const dataOps = {
+  get: (name) => dataOnCluster() ? clusterData({ op: 'get', name }) : api('GET', `/api/data-providers/${encodeURIComponent(name)}`),
+  save: (mapping) => dataOnCluster() ? clusterData({ op: 'save', mapping }) : api('PUT', `/api/data-providers/${encodeURIComponent(mapping.name || '')}`, mapping),
+  import: (document) => dataOnCluster() ? clusterData({ op: 'import', document }) : api('POST', '/api/data-providers/import', document),
+  remove: (name) => dataOnCluster() ? clusterData({ op: 'remove', name }) : api('DELETE', `/api/data-providers/${encodeURIComponent(name)}`),
+  setKey: (name, key, how, value) => dataOnCluster()
+    ? clusterData({ op: 'set_key', name, key, source: { [how === 'value' ? 'store' : how]: value } })
+    : api('PUT', `/api/data-providers/${encodeURIComponent(name)}/keys/${encodeURIComponent(key)}`, { [how]: value }),
+  clearKey: (name, key) => dataOnCluster() ? clusterData({ op: 'clear_key', name, key }) : api('DELETE', `/api/data-providers/${encodeURIComponent(name)}/keys/${encodeURIComponent(key)}`),
+  test: (name, symbol) => dataOnCluster() ? clusterData({ op: 'test', name, symbol }) : api('POST', `/api/data-providers/${encodeURIComponent(name)}/test`, { symbol }),
+};
+
 async function refreshData() {
-  const r = await api('GET', '/api/data-providers');
-  live.data = r.providers;
-  if (live.meta) live.meta.data_providers = r.providers;
+  const local = (await api('GET', '/api/data-providers')).providers;
+  if (live.meta) live.meta.data_providers = local;
+  let configured = false;
+  try { configured = (await api('GET', '/api/cluster')).configured; } catch { /* no cluster */ }
+  const wanted = configured && localStorage.getItem(DATA_WHERE_KEY) === 'cluster';
+  let shown = local;
+  let problem = '';
+  live.dataCluster = false;
+  if (wanted) {
+    try {
+      const r = await clusterData({ op: 'list' });
+      shown = r.providers;
+      live.dataAdmin = r.admin;
+      live.dataCluster = true;
+    } catch (e) { problem = `The cluster's providers can't be used (${e.message}). Showing this computer's.`; }
+  }
+  live.data = shown;
+  $('data-where-row').hidden = !configured;
+  $('data-where').value = wanted ? 'cluster' : 'local';
+  const note = $('data-where-note');
+  note.textContent = problem || (live.dataCluster ? 'Kept in the cluster\'s database. Backtests and deployments on this computer still use this computer\'s providers.' : '');
+  note.hidden = !note.textContent;
   renderData();
 }
 
@@ -2203,13 +2247,25 @@ function renderData() {
     const li = el('li');
     const head = el('div', { className: 'bn' });
     head.append(el('span', { textContent: p.name }), el('span', { className: 'env ' + (p.ready ? 'paper' : 'invalid'), textContent: p.ready ? 'ready' : 'not ready' }));
+    // On the cluster, a provider the admin shared can be tested but not changed.
+    const mine = !dataOnCluster() || p.mine;
+    if (dataOnCluster() && p.shared) head.append(el('span', { className: 'env simulated', textContent: 'shared' }));
     const test = el('button', { type: 'button', className: 'btn', textContent: 'Test' });
     test.addEventListener('click', () => openBrokerTest(p.name, 'data'));
     const edit = el('button', { type: 'button', className: 'btn', textContent: 'Edit' });
     edit.addEventListener('click', () => openMapping(p.name));
     const rm = el('button', { type: 'button', className: 'btn', textContent: 'Remove' });
     rm.addEventListener('click', () => removeProvider(p.name));
-    head.append(test, edit, rm);
+    head.append(test);
+    if (mine) head.append(edit, rm);
+    if (dataOnCluster() && live.dataAdmin) {
+      const share = el('button', { type: 'button', className: 'btn', textContent: p.shared ? 'Unshare' : 'Share' });
+      share.title = 'Let every user use this provider and its key, without seeing the key';
+      share.addEventListener('click', async () => {
+        try { await clusterData({ op: 'share', name: p.name, shared: !p.shared }); await refreshData(); } catch (e) { say(e.message, 'err'); }
+      });
+      head.append(share);
+    }
     li.append(head);
     if (p.description) li.append(el('div', { className: 'bd', textContent: p.description }));
     const caps = [p.bar_sizes.length ? 'bars: ' + p.bar_sizes.join(', ') : '', p.quotes ? 'quotes' : '', p.streaming ? 'streaming' : ''].filter(Boolean);
@@ -2218,7 +2274,9 @@ function renderData() {
     for (const k of p.keys) {
       const row = el('form', { className: 'key-row' });
       const how = el('select');
-      for (const [v, t] of [['value', 'Paste the key'], ['env', 'Environment variable'], ['file', 'File on the server']]) how.append(el('option', { value: v, textContent: t }));
+      // Only the admin of a cluster may have it read a key from the server.
+      const ways = [['value', 'Paste the key'], ['env', 'Environment variable'], ['file', 'File on the server']];
+      for (const [v, t] of dataOnCluster() && !live.dataAdmin ? ways.slice(0, 1) : ways) how.append(el('option', { value: v, textContent: t }));
       const input = el('input', { autocomplete: 'off', spellcheck: false });
       const sync = () => {
         input.type = how.value === 'value' ? 'password' : 'text';
@@ -2232,7 +2290,7 @@ function renderData() {
         ev.preventDefault();
         if (!input.value.trim()) return;
         try {
-          await api('PUT', `/api/data-providers/${encodeURIComponent(p.name)}/keys/${encodeURIComponent(k.name)}`, { [how.value]: input.value.trim() });
+          await dataOps.setKey(p.name, k.name, how.value, input.value.trim());
           input.value = '';
           say(`Saved the key setting for ${p.name}`, 'ok');
           await refreshData();
@@ -2241,7 +2299,7 @@ function renderData() {
       if (k.origin === 'settings' || k.source) {
         const clear = el('button', { type: 'button', className: 'btn', textContent: 'Clear' });
         clear.addEventListener('click', async () => {
-          try { await api('DELETE', `/api/data-providers/${encodeURIComponent(p.name)}/keys/${encodeURIComponent(k.name)}`); await refreshData(); } catch (e) { say(e.message, 'err'); }
+          try { await dataOps.clearKey(p.name, k.name); await refreshData(); } catch (e) { say(e.message, 'err'); }
         });
         row.append(clear);
       }
@@ -2271,7 +2329,7 @@ async function openMapping(name) {
   $('dm-file-row').hidden = true;
   $('dm-title').textContent = name ? `Edit ${name}` : 'Add a market-data provider';
   try {
-    const m = name ? (await api('GET', `/api/data-providers/${encodeURIComponent(name)}`)).mapping : NEW_MAPPING;
+    const m = name ? (await dataOps.get(name)).mapping : NEW_MAPPING;
     $('dm-text').value = JSON.stringify(m, null, 2);
   } catch (e) { say(e.message, 'err'); return; }
   $('dm-modal').hidden = false;
@@ -2306,11 +2364,11 @@ async function saveMapping(ev) {
   }
   try {
     if (importingProviders) {
-      const r = await api('POST', '/api/data-providers/import', m);
+      const r = await dataOps.import(m);
       $('dm-modal').hidden = true;
       say(`Imported ${r.imported.join(', ')}`, 'ok');
     } else {
-      await api('PUT', `/api/data-providers/${encodeURIComponent(m.name || '')}`, m);
+      await dataOps.save(m);
       $('dm-modal').hidden = true;
       say(`Saved ${m.name}`, 'ok');
     }
@@ -2328,7 +2386,7 @@ async function removeProvider(name) {
     options: [{ id: 'yes', label: 'Remove', cls: 'danger' }],
   });
   if (!ok) return;
-  try { await api('DELETE', `/api/data-providers/${encodeURIComponent(name)}`); await refreshData(); } catch (e) { say(e.message, 'err'); }
+  try { await dataOps.remove(name); await refreshData(); } catch (e) { say(e.message, 'err'); }
 }
 
 async function refreshList() {
@@ -2960,6 +3018,10 @@ function wire() {
   $('dp-datasize').addEventListener('change', updateDataFields);
   $('data-add').addEventListener('click', () => openMapping(null));
   $('data-import').addEventListener('click', openImport);
+  $('data-where').addEventListener('change', () => {
+    localStorage.setItem(DATA_WHERE_KEY, $('data-where').value);
+    refreshData().catch((e) => say(e.message, 'err'));
+  });
   $('dm-file').addEventListener('change', () => loadImportFile().catch((e) => say(e.message, 'err')));
   $('dm-form').addEventListener('submit', saveMapping);
   $('dm-close').addEventListener('click', () => { $('dm-modal').hidden = true; });

@@ -182,6 +182,7 @@ pub fn configure(cfg: &mut web::ServiceConfig, state: web::Data<AppState>) {
                 .route("/api/notifications/{name}/test", web::post().to(notify_test))
                 .route("/api/data-providers", web::get().to(data_list))
                 .route("/api/data-providers/schema", web::get().to(data_schema))
+                .route("/api/cluster/data-providers", web::post().to(cluster_data))
                 .route("/api/data-providers/import", web::post().to(data_import))
                 .route("/api/data-providers/{name}", web::get().to(data_get))
                 .route("/api/data-providers/{name}", web::put().to(data_save))
@@ -1801,6 +1802,20 @@ async fn data_test(state: web::Data<AppState>, name: web::Path<String>, body: we
     let reg = state.live.data().clone();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     let r = web::block(move || reg.test(&name, &symbol, now)).await.map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(HttpResponse::Ok().json(r))
+}
+
+/// The providers the cluster keeps for whoever is signed in (the admin's, or their own and the
+/// ones the admin shared). The body is one [`ezt_data::remote::ProviderOp`].
+async fn cluster_data(state: web::Data<AppState>, req: HttpRequest, body: web::Json<Value>) -> ApiResult {
+    // Not the parser's message: it can quote the body, which may hold a key.
+    let op: ezt_data::remote::ProviderOp = serde_json::from_value(body.into_inner()).map_err(|_| ApiError::bad("not a data provider operation"))?;
+    let owner = match cluster_viewer(&state, &req).await? {
+        Viewer::Admin => 0,
+        Viewer::User(id) => id,
+    };
+    let c = state.cluster.clone();
+    let r = web::block(move || c.providers(owner, &op)).await.map_err(|e| ApiError::internal(e.to_string()))?.map_err(ApiError::bad)?;
     Ok(HttpResponse::Ok().json(r))
 }
 

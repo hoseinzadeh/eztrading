@@ -50,6 +50,8 @@ SQL
 
 args="--allow-host $DOMAIN"
 [ "$CLUSTER" = 1 ] && args="$args --srvman 127.0.0.1:2022"
+# What Studio sends so that the cluster accepts changes to users' records.
+[ "$CLUSTER" = 1 ] && secret /etc/eztrading/studio.token 32
 (umask 077; cat > /etc/eztrading/studio.env <<ENV
 EZTRADING_DB_URL=mysql://eztrading@127.0.0.1:3306/eztrading?init_schema=true
 EZTRADING_DB_PASSWORD=$DBPASS
@@ -57,6 +59,7 @@ EZTRADING_MASTER_KEY=$(cat /etc/eztrading/master.key)
 EZT_DOMAIN=$DOMAIN
 EZT_STUDIO_ARGS="$args"
 ENV
+[ "$CLUSTER" = 0 ] || echo "EZT_CLUSTER_TOKEN=$(cat /etc/eztrading/studio.token)" >> /etc/eztrading/studio.env
 )
 
 install -m 755 "$HERE/eztrading-deploy.sh" /usr/local/sbin/eztrading-deploy
@@ -90,6 +93,7 @@ if [ "$CLUSTER" = 1 ]; then
     chmod 640 /etc/eztrading/srvman.key
     [ -f /etc/eztrading/system.toml ] || install -m 640 -g eztrading "$HERE/system.server.toml" /etc/eztrading/system.toml
     grep -q '^ordersrv *=' /etc/eztrading/system.toml || echo "note: add 'ordersrv' and 'order_token_file' to each job server in /etc/eztrading/system.toml (see $HERE/system.server.toml)"
+    grep -q '^studio_token_file *=' /etc/eztrading/system.toml || echo "note: add 'studio_token_file' under [system] in /etc/eztrading/system.toml to keep users' data providers on the cluster (see $HERE/system.server.toml)"
     # The order server: the only program that sees brokerage credentials. It starts with no
     # accounts; what is added here is kept when this is run again.
     secret /etc/eztrading/order.token 32

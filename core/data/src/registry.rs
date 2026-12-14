@@ -69,12 +69,21 @@ pub fn check_keys(body: &Value) -> Result<(), String> {
 pub struct Registry {
     config: Config,
     keys: Keys,
+    /// Providers may only be on public `https` addresses (see [`Registry::public_only`]).
+    public_only: bool,
 }
 
 impl Registry {
     /// Providers kept in `config`, keys from `keys`.
     pub fn new(config: Config, keys: Keys) -> Self {
-        Self { config, keys }
+        Self { config, keys, public_only: false }
+    }
+
+    /// For providers written by someone who must not reach this machine's own network: requests
+    /// go to public `https` addresses only.
+    pub fn public_only(mut self) -> Self {
+        self.public_only = true;
+        self
     }
 
     /// Providers and key settings kept in `config`, keys also from the process environment
@@ -282,7 +291,8 @@ impl Registry {
 
     pub fn open(&self, name: &str) -> Result<Source, source::Error> {
         let spec = self.spec(name).map_err(|e| source::Error::new(source::ErrorKind::Config, e))?;
-        Source::connect(&spec, &self.keys)
+        let source = Source::connect(&spec, &self.keys)?;
+        Ok(if self.public_only { source.public_only() } else { source })
     }
 
     /// Saves a key's value for a provider, bound to the hosts it currently uses.

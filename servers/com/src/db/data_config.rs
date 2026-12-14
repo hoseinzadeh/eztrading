@@ -74,6 +74,26 @@ impl DataConfig {
         Ok(Arc::new(this))
     }
 
+    /// One owner's providers: 0 is the admin, any other number a user's id.
+    pub fn open_for(cfg: &DbConfig, owner: u32) -> DbResult<Arc<Self>> {
+        let this = Self::open(cfg)?;
+        this.db.lock().unwrap_or_else(|p| p.into_inner()).set_owner(owner)?;
+        Ok(this)
+    }
+
+    /// The providers the admin lets every user use.
+    pub fn shared(&self) -> Result<Vec<String>, String> {
+        self.db.lock().unwrap_or_else(|p| p.into_inner()).config_shared(PROVIDERS).map_err(text)
+    }
+
+    /// For the admin: share one of their providers, or stop.
+    pub fn set_shared(&self, name: &str, shared: bool) -> Result<(), String> {
+        match self.db.lock().unwrap_or_else(|p| p.into_inner()).config_set_shared(PROVIDERS, name, shared).map_err(text)? {
+            true => Ok(()),
+            false => Err(format!("no data provider called `{name}`")),
+        }
+    }
+
     /// `place` says where the database is, for `describe` (no password).
     pub fn new(db: Box<dyn Store>, vault: Option<Vault>, place: String) -> Self {
         register_kinds();

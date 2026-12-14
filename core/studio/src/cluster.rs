@@ -20,6 +20,8 @@ use std::time::{Duration, Instant};
 pub struct ClusterOptions {
     /// `host:port` of srvman; `None` turns the cluster features off.
     pub addr: Option<String>,
+    /// The cluster's Studio token, needed to keep records on the cluster.
+    pub token: Option<String>,
     pub request_timeout: Duration,
     /// Compiling a plugin takes a while (a C++ build).
     pub build_timeout: Duration,
@@ -31,7 +33,7 @@ pub struct ClusterOptions {
 
 impl Default for ClusterOptions {
     fn default() -> Self {
-        Self { addr: None, request_timeout: Duration::from_secs(20), build_timeout: Duration::from_secs(300), max_tasks: 50, subscription_days: 365 }
+        Self { addr: None, token: None, request_timeout: Duration::from_secs(20), build_timeout: Duration::from_secs(300), max_tasks: 50, subscription_days: 365 }
     }
 }
 
@@ -178,7 +180,7 @@ impl Cluster {
     /// kind (a stray or late reply to an earlier request) is skipped rather than believed.
     /// Reconnects once if the link has gone away.
     fn request(&self, req: SrvManReq) -> Result<SrvManRep, String> {
-        let expect: fn(&SrvManRep) -> bool = match &req {
+        let kind: fn(&SrvManRep) -> bool = match &req {
             SrvManReq::List(SrvManListReq::Clients) => |r| matches!(r, SrvManRep::Clients(_)),
             SrvManReq::List(SrvManListReq::Users) => |r| matches!(r, SrvManRep::Users(_)),
             SrvManReq::List(SrvManListReq::Bots) => |r| matches!(r, SrvManRep::Bots(_)),
@@ -188,6 +190,14 @@ impl Cluster {
             SrvManReq::EnsureUser(..) => |r| matches!(r, SrvManRep::UserId(_)),
             SrvManReq::Subscribe(..) | SrvManReq::Unsubscribe(..) => |r| matches!(r, SrvManRep::Successful),
             _ => |_| true,
+        };
+        let expect: Box<dyn Fn(&SrvManRep) -> bool> = match &req {
+            // by its id: a late answer to an earlier request is not this one's
+            SrvManReq::Providers(r) => {
+                let id = r.id;
+                Box::new(move |rep| matches!(rep, SrvManRep::Providers(got, _) if *got == id))
+            }
+            _ => Box::new(kind),
         };
         let request_timeout = self.options().request_timeout;
         let mut guard = lock(&self.link);
@@ -355,6 +365,18 @@ impl Cluster {
             Ok(other) => Err(format!("unexpected answer from srvman: {other:?}")),
             Err(e) if e.contains("No performance is recorded") => Ok(None),
             Err(e) => Err(e),
+        }
+    }
+
+    /// Carries out `op` on the providers the cluster keeps for `owner` (0: the admin).
+    pub fn providers(&self, owner: u32, op: &ezt_data::remote::ProviderOp) -> Result<serde_json::Value, String> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let token = self.options().token.ok_or("enter the cluster token in Settings > Server cluster first")?;
+        let op = serde_json::to_string(op).map_err(|e| e.to_string())?;
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        match self.request(SrvManReq::Providers(com::net::RecordsReq { id, token, owner, op }))? {
+            SrvManRep::Providers(_, result) => serde_json::from_str(&result?).map_err(|e| format!("the cluster's answer is not understood: {e}")),
+            other => Err(format!("unexpected answer from srvman: {other:?}")),
         }
     }
 
