@@ -44,6 +44,25 @@ pub trait Broker: Send {
     fn order(&mut self, id: &str) -> Result<Order>;
     fn open_orders(&mut self) -> Result<Vec<Order>>;
 
+    /// For a program that alone places this account's orders and serves many bots
+    /// at once: from now on positions, the order list and quotes are read once and
+    /// shared, and the brokerage's request limits are kept to. Returns how long a
+    /// shared read is used before it is read again.
+    fn share_reads(&mut self) -> std::time::Duration {
+        std::time::Duration::from_millis(200)
+    }
+    /// Drops shared reads, so the next one asks the brokerage.
+    fn forget_reads(&mut self) {}
+    /// Every order the brokerage lists, finished ones too.
+    fn listed_orders(&mut self) -> Result<Vec<Order>> {
+        Err(BrokerError::unsupported(format!("{} does not list its orders", self.name())))
+    }
+    /// `place_order` for a client id that has certainly never been sent, which
+    /// spares the requests that guard against sending one twice.
+    fn place_new_order(&mut self, req: &OrderRequest) -> Result<Order> {
+        self.place_order(req)
+    }
+
     /// Sells shares that are not held (opens or adds to a short position). Buying
     /// them back is an ordinary buy. Only the simulated account supports it; a
     /// brokerage refuses, so an ordinary sell can never open a short by accident.
@@ -117,6 +136,18 @@ impl Broker for Box<dyn Broker> {
     }
     fn open_orders(&mut self) -> Result<Vec<Order>> {
         (**self).open_orders()
+    }
+    fn share_reads(&mut self) -> std::time::Duration {
+        (**self).share_reads()
+    }
+    fn forget_reads(&mut self) {
+        (**self).forget_reads()
+    }
+    fn listed_orders(&mut self) -> Result<Vec<Order>> {
+        (**self).listed_orders()
+    }
+    fn place_new_order(&mut self, req: &OrderRequest) -> Result<Order> {
+        (**self).place_new_order(req)
     }
     fn place_short(&mut self, req: &OrderRequest) -> Result<Order> {
         (**self).place_short(req)

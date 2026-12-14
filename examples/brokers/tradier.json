@@ -13,10 +13,12 @@
         "environments": {
           "paper": {
             "base_url": "https://sandbox.tradier.com",
+            "per_minute": { "orders": 60, "reads": 60, "quotes": 60 },
             "label": "Sandbox (paper money)"
           },
           "live": {
             "base_url": "https://api.tradier.com",
+            "per_minute": { "orders": 60, "reads": 120, "quotes": 120 },
             "label": "Live brokerage account (real money)"
           }
         },
@@ -47,6 +49,7 @@
           "error",
           "message"
         ],
+        "throttle_text": "Quota Violation",
         "account": {
           "path": "/v1/accounts/{cred.account}/balances",
           "at": "balances",

@@ -169,8 +169,14 @@ impl<B: Broker> Guarded<B> {
         // Sells already working count against the position, so two resting sells
         // can never add up to more than the account holds.
         if req.side == Side::Sell {
-            let held = self.held(&req.symbol)?;
-            let (pending_sells, _) = self.pending(&req.symbol)?;
+            let mut held = self.held(&req.symbol)?;
+            let (mut pending_sells, _) = self.pending(&req.symbol)?;
+            if req.qty > held - pending_sells + 1e-9 {
+                // A shared read may be older than the buy being sold: look again.
+                self.inner.forget_reads();
+                held = self.held(&req.symbol)?;
+                pending_sells = self.pending(&req.symbol)?.0;
+            }
             let free = held - pending_sells;
             if req.qty > free + 1e-9 {
                 let detail = if pending_sells > 1e-9 {
@@ -200,7 +206,8 @@ impl<B: Broker> Guarded<B> {
         let value = req.qty * price * mult;
         self.value_check(value, "order value")?;
         if let (Some(max), Side::Buy, false) = (self.limits.max_position_value, req.side, closing_buy) {
-            let held = self.held(&req.symbol)?.max(0.0) * price * mult;
+            // Buys still working count too: they are about to be held.
+            let held = (self.held(&req.symbol)?.max(0.0) + self.pending(&req.symbol)?.1) * price * mult;
             if held + value > max {
                 return self.block(format!("position would be {:.2}, above the limit {max:.2}", held + value));
             }
@@ -312,6 +319,20 @@ impl<B: Broker> Broker for Guarded<B> {
         self.check(req)?;
         self.placed += 1;
         self.inner.place_order(req)
+    }
+    fn share_reads(&mut self) -> std::time::Duration {
+        self.inner.share_reads()
+    }
+    fn forget_reads(&mut self) {
+        self.inner.forget_reads()
+    }
+    fn listed_orders(&mut self) -> Result<Vec<Order>> {
+        self.inner.listed_orders()
+    }
+    fn place_new_order(&mut self, req: &OrderRequest) -> Result<Order> {
+        self.check(req)?;
+        self.placed += 1;
+        self.inner.place_new_order(req)
     }
     fn cancel_order(&mut self, id: &str) -> Result<Order> {
         self.inner.cancel_order(id)

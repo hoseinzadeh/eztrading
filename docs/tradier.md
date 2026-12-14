@@ -109,5 +109,6 @@ Live trading needs all of these, on purpose:
   a stand-in server built from Tradier's documentation, not against the sandbox.
 * No streaming (Tradier's streaming API is a separate session API); quotes are polled.
 * No OCO/OTO/bracket orders, no order changes (cancel and re-place instead).
-* Tradier's rate limits are not tracked; each placement makes about four calls
-  (position, tag lookup, place, read back).
+* Only the [order server](orders.md) keeps to Tradier's request limits (`per_minute` in the
+  mapping). Studio does not; each of its placements makes about four calls (position, tag
+  lookup, place, read back).

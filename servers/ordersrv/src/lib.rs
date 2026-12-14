@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub mod serve;
@@ -42,6 +42,8 @@ struct Account {
     /// Opened when first needed. One order at a time per account, so that the limits are checked
     /// against what is really there.
     broker: Mutex<Option<Guarded<Box<dyn Broker>>>>,
+    /// How often its unfinished orders are asked about, and when they last were.
+    pace: Mutex<(Duration, Option<Instant>)>,
 }
 
 pub struct Config {
@@ -68,7 +70,7 @@ impl Config {
                 spec.limits().complete_for_live().map_err(|e| format!("`{}`: {e}", spec.name()))?;
             }
             let name = spec.name().to_owned();
-            if accounts.insert(name.clone(), Arc::new(Account { spec, users, broker: Mutex::new(None) })).is_some() {
+            if accounts.insert(name.clone(), Arc::new(Account { spec, users, broker: Mutex::new(None), pace: Mutex::new((Duration::ZERO, None)) })).is_some() {
                 return Err(format!("two connections are called `{name}`"));
             }
         }
@@ -219,6 +221,8 @@ fn refused(why: impl Into<String>) -> OrderRep {
 pub struct Service {
     config: Config,
     ledger: Mutex<Ledger>,
+    /// An order's record changed.
+    changed: Condvar,
     resolve: Resolve,
     kill: KillSwitch,
     /// While this file exists nothing is bought.
@@ -253,6 +257,7 @@ impl Service {
         Ok(Service {
             config,
             ledger: Mutex::new(Ledger { db, instance, bots, orders, dirty: HashSet::new(), sending: HashSet::new() }),
+            changed: Condvar::new(),
             resolve,
             kill: KillSwitch::default(),
             halt_file: halt_file.map(Path::to_owned),
@@ -275,7 +280,9 @@ impl Service {
         let mut slot = account.broker.lock().unwrap_or_else(|p| p.into_inner());
         if slot.is_none() {
             let broker = account.spec.connect(&*self.resolve)?;
-            *slot = Some(Guarded::new(broker, account.spec.limits().clone(), self.kill.clone()).map_err(ezt_broker::BrokerError::blocked)?);
+            let mut guarded = Guarded::new(broker, account.spec.limits().clone(), self.kill.clone()).map_err(ezt_broker::BrokerError::blocked)?;
+            account.pace.lock().unwrap_or_else(|p| p.into_inner()).0 = guarded.share_reads();
+            *slot = Some(guarded);
         }
         let guarded = slot.as_mut().expect("just opened");
         let out = f(guarded);
@@ -382,18 +389,8 @@ impl Service {
         };
 
         let started = Instant::now();
-        let mut result = self.with_broker(&connection, |b| b.place_order(&request));
-        // Give a market order a moment to fill, so the bot usually knows at once.
-        while let Ok(o) = &result {
-            if o.state.is_done() || started.elapsed() >= wait {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-            match self.with_broker(&connection, |b| b.order(&o.id)) {
-                Ok(o) => result = Ok(o),
-                Err(_) => break,
-            }
-        }
+        // The id was made for this request and recorded just now, so it was never sent.
+        let result = self.with_broker(&connection, |b| b.place_new_order(&request));
 
         let mut ledger = self.ledger();
         ledger.sending.remove(&key);
@@ -418,7 +415,11 @@ impl Service {
             // It happened all the same; it is written when the database is back.
             eprintln!("bot {run} order {seq}: {e}");
         }
-        OrderRep::Order { order: view }
+        // Give a market order a moment to fill, so the bot usually knows at once.
+        // The reconciler asks, for all waiting orders together.
+        let left = wait.saturating_sub(started.elapsed());
+        let (ledger, _) = self.changed.wait_timeout_while(ledger, left, |l| l.orders.get(&key).is_some_and(|r| !r.view.done())).unwrap_or_else(|p| p.into_inner());
+        OrderRep::Order { order: ledger.orders.get(&key).map_or(view, |r| r.view.clone()) }
     }
 
     fn detach(&self, run: u32, epoch: u64) -> OrderRep {
@@ -460,39 +461,74 @@ impl Service {
             if let Err(e) = ledger.write(key) {
                 eprintln!("bot {} order {}: {e}", key.0, key.2);
             }
+            self.changed.notify_all();
         }
     }
 
-    /// Asks the brokerage about every order that is not finished, and writes what could not be
-    /// written before. Run every second or so.
+    /// Asks the brokerage about the orders that are not finished, and writes what could not be
+    /// written before. Run a few times a second: each account is asked as often as its request
+    /// limit allows, once for all its orders together.
     pub fn reconcile(&self) {
-        let open: Vec<(Key, Record)> = {
+        let mut open: BTreeMap<String, Vec<(Key, Record)>> = BTreeMap::new();
+        {
             let mut ledger = self.ledger();
             let dirty: Vec<Key> = ledger.dirty.iter().copied().collect();
             for key in dirty {
                 let _ = ledger.write(key);
             }
-            ledger.orders.iter().filter(|(k, r)| !r.view.done() && !ledger.sending.contains(k)).map(|(k, r)| (*k, r.clone())).collect()
-        };
-        for (key, rec) in open {
-            let found = match &rec.broker_id {
-                Some(id) => self.with_broker(&rec.connection, |b| b.order(id)).map(Some),
-                None => self.with_broker(&rec.connection, |b| b.find_by_client_id(&rec.client_id)),
-            };
-            match found {
-                Ok(Some(o)) => self.update(key, &o),
-                Ok(None) if now().saturating_sub(rec.created) >= self.give_up_after.as_secs() => {
-                    let mut ledger = self.ledger();
-                    if let Some(r) = ledger.orders.get_mut(&key) {
-                        r.view.state = "rejected".into();
-                        r.view.message = "it never reached the brokerage".into();
-                        println!("bot {} order {}: never reached the brokerage", key.0, key.2);
-                        let _ = ledger.write(key);
-                    }
-                }
-                Ok(None) => {}
-                Err(e) => eprintln!("bot {} order {}: {e}", key.0, key.2),
+            for (k, r) in ledger.orders.iter().filter(|(k, r)| !r.view.done() && !ledger.sending.contains(k)) {
+                open.entry(r.connection.clone()).or_default().push((*k, r.clone()));
             }
+        }
+        for (connection, orders) in open {
+            if let Some(account) = self.config.accounts.get(&connection) {
+                let mut pace = account.pace.lock().unwrap_or_else(|p| p.into_inner());
+                if pace.1.is_some_and(|last| last.elapsed() < pace.0) {
+                    continue;
+                }
+                pace.1 = Some(Instant::now());
+            }
+            let listed = match self.with_broker(&connection, |b| b.listed_orders()) {
+                Ok(l) => l,
+                Err(e) if e.kind == ezt_broker::ErrorKind::Unsupported => Vec::new(),
+                Err(e) => {
+                    eprintln!("{connection}: {} orders are waiting: {e}", orders.len());
+                    continue;
+                }
+            };
+            let by_id: HashMap<&str, &Order> = listed.iter().map(|o| (o.id.as_str(), o)).collect();
+            let by_client: HashMap<&str, &Order> = listed.iter().map(|o| (o.client_id.as_str(), o)).collect();
+            for (key, rec) in orders {
+                let seen = match &rec.broker_id {
+                    Some(id) => by_id.get(id.as_str()),
+                    None => by_client.get(rec.client_id.as_str()),
+                };
+                // One the list leaves out (from an earlier day, say) is asked about by itself.
+                let found = match (seen, &rec.broker_id) {
+                    (Some(o), _) => Ok(Some((*o).clone())),
+                    (None, Some(id)) => self.with_broker(&connection, |b| b.order(id)).map(Some),
+                    (None, None) => self.with_broker(&connection, |b| b.find_by_client_id(&rec.client_id)),
+                };
+                self.settle(key, &rec, found);
+            }
+        }
+    }
+
+    fn settle(&self, key: Key, rec: &Record, found: ezt_broker::Result<Option<Order>>) {
+        match found {
+            Ok(Some(o)) => self.update(key, &o),
+            Ok(None) if now().saturating_sub(rec.created) >= self.give_up_after.as_secs() => {
+                let mut ledger = self.ledger();
+                if let Some(r) = ledger.orders.get_mut(&key) {
+                    r.view.state = "rejected".into();
+                    r.view.message = "it never reached the brokerage".into();
+                    println!("bot {} order {}: never reached the brokerage", key.0, key.2);
+                    let _ = ledger.write(key);
+                    self.changed.notify_all();
+                }
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!("bot {} order {}: {e}", key.0, key.2),
         }
     }
 }

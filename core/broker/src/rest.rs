@@ -23,8 +23,8 @@ use crate::*;
 use reqwest::blocking::Client;
 use reqwest::Method;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::time::{Duration, Instant};
 
 /// A stop for a brokerage that never ends its list.
 const MAX_PAGES: u32 = 100;
@@ -233,6 +233,52 @@ impl Intent {
     }
 }
 
+// ---- sharing reads ------------------------------------------------------
+
+/// How long a quote is shared.
+const QUOTE_AGE: Duration = Duration::from_secs(5);
+/// The oldest quote used when the request limit leaves no room for a new one.
+const STALE_QUOTE: Duration = Duration::from_secs(60);
+/// A shade over a minute, for requests that take longer to arrive than to leave.
+const WINDOW: Duration = Duration::from_secs(61);
+
+#[derive(Clone, Copy)]
+enum Class {
+    Orders = 0,
+    Reads = 1,
+    Quotes = 2,
+}
+
+/// What [`Broker::share_reads`] keeps.
+struct Shared {
+    every: Duration,
+    limits: Option<PerMinute>,
+    /// When each request of the last minute was made, per [`Class`].
+    sent: [VecDeque<Instant>; 3],
+    /// The order list and the positions, read together: orders first, so an order
+    /// filling in between is counted twice rather than not at all.
+    account: Option<(Instant, Vec<Order>, Vec<Position>)>,
+    quotes: BTreeMap<String, (Instant, Quote)>,
+}
+
+impl Shared {
+    /// Counts one more request, unless that would pass the limit less `spare`.
+    fn take(&mut self, class: Class, spare: bool) -> std::result::Result<(), u32> {
+        let Some(l) = self.limits else { return Ok(()) };
+        let max = [l.orders, l.reads, l.quotes][class as usize];
+        let sent = &mut self.sent[class as usize];
+        while sent.front().is_some_and(|t| t.elapsed() >= WINDOW) {
+            sent.pop_front();
+        }
+        let room = if spare { max - max / 10 } else { max };
+        if sent.len() >= room as usize {
+            return Err(max);
+        }
+        sent.push_back(Instant::now());
+        Ok(())
+    }
+}
+
 // ---- the broker ---------------------------------------------------------
 
 /// A connection to one brokerage account, driven by its mapping.
@@ -252,6 +298,11 @@ pub struct RestBroker {
     /// Contract sizes the brokerage reported, by symbol.
     sizes: BTreeMap<String, f64>,
     notes: Vec<String>,
+    shared: Option<Shared>,
+    /// The request being made is for market data.
+    market_data: bool,
+    /// The order being placed is a buy, which leaves room in the limit for selling.
+    buying: bool,
 }
 
 impl RestBroker {
@@ -298,6 +349,9 @@ impl RestBroker {
             urls,
             sizes: BTreeMap::new(),
             notes: Vec::new(),
+            shared: None,
+            market_data: false,
+            buying: false,
         })
     }
 
@@ -387,7 +441,18 @@ impl RestBroker {
         let m = Method::from_bytes(method.to_uppercase().as_bytes()).map_err(|_| BrokerError::rejected("bad method"))?;
         let attempts = if m == Method::GET { 2 } else { 1 };
         let mut last = BrokerError::unavailable("no attempt made");
+        let class = match () {
+            _ if m != Method::GET => Class::Orders,
+            _ if self.market_data => Class::Quotes,
+            _ => Class::Reads,
+        };
         for _ in 0..attempts {
+            let buying = self.buying;
+            if let Some(max) = self.shared.as_mut().and_then(|s| s.take(class, buying).err()) {
+                let why = format!("{}'s limit of {max} requests a minute is used up", self.m.api);
+                // Nothing was sent: for an order that is certain, so it is not "unknown".
+                return Err(if m == Method::GET { BrokerError::unavailable(why) } else { BrokerError::blocked(why) });
+            }
             let client = self.client()?;
             let mut rq = client.request(m.clone(), url);
             for (k, v) in &self.headers {
@@ -416,6 +481,9 @@ impl RestBroker {
                 return Ok(parsed);
             }
             let detail = self.redact(self.error_text(&parsed, &raw));
+            if self.m.throttle_text.as_ref().is_some_and(|t| raw.contains(t.as_str())) {
+                return Err(if m == Method::GET { BrokerError::unavailable(detail) } else { BrokerError::rejected(detail) });
+            }
             let err = if self.m.auth_status.contains(&status.as_u16()) {
                 let hint = if self.m.auth_hint.is_empty() { String::new() } else { format!(" ({})", self.m.auth_hint) };
                 BrokerError::new(ErrorKind::Auth, format!("{status}: {detail}{hint}"))
@@ -488,6 +556,13 @@ impl RestBroker {
             Some(p) => pick(reply, p).ok_or_else(|| BrokerError::unavailable(format!("the {what} reply is not understood: {}", self.redact(short(reply))))),
             None => Ok(reply),
         }
+    }
+
+    fn call_market(&mut self, e: &Endpoint, v: &Vars) -> Result<Value> {
+        self.market_data = true;
+        let out = self.call(e, v);
+        self.market_data = false;
+        out
     }
 
     fn state_of(&self, raw: &str) -> (OrderState, String) {
@@ -716,6 +791,110 @@ impl RestBroker {
         }
         CONTRACT_SIZE
     }
+
+    fn read_positions(&mut self) -> Result<Vec<Position>> {
+        let e = self.m.positions.clone();
+        let reply = self.call(&e, &Vars::new())?;
+        let mut out = Vec::new();
+        for item in list_at(&reply, e.at.as_deref()) {
+            let Some(symbol) = field_text(&item, &e.map, "symbol") else { continue };
+            let qty = field_num(&item, &e.map, "qty").unwrap_or(0.0);
+            if qty.abs() < 1e-12 {
+                continue;
+            }
+            // Some APIs give the total cost instead of the price per unit (an option unit is a contract).
+            let avg_cost = match field_num(&item, &e.map, "avg_cost") {
+                Some(a) => a,
+                None => match field_num(&item, &e.map, "cost_basis") {
+                    Some(c) => (c / (qty * self.size_of(&symbol))).abs(),
+                    None => 0.0,
+                },
+            };
+            let market_value = field_num(&item, &e.map, "market_value").unwrap_or(0.0);
+            out.push(Position { symbol, qty, avg_cost, market_value });
+        }
+        Ok(out)
+    }
+
+    fn read_orders(&mut self) -> Result<Vec<Order>> {
+        let e = self.m.open_orders.clone();
+        let listed = self.list(&e, &Vars::new(), |_| false)?;
+        listed.iter().map(|v| self.parse_order(v, None)).collect()
+    }
+
+    /// The order list and positions, shared until they are `every` old.
+    fn account_read(&mut self) -> Result<(Vec<Order>, Vec<Position>)> {
+        if let Some(s) = &self.shared {
+            if let Some((at, orders, positions)) = &s.account {
+                if at.elapsed() < s.every {
+                    return Ok((orders.clone(), positions.clone()));
+                }
+            }
+        }
+        let at = Instant::now();
+        let orders = self.read_orders()?;
+        let positions = self.read_positions()?;
+        if let Some(s) = &mut self.shared {
+            s.account = Some((at, orders.clone(), positions.clone()));
+        }
+        Ok((orders, positions))
+    }
+
+    /// Puts an order just placed or changed into the shared list, ahead of the next read.
+    fn note_order(&mut self, o: &Order) {
+        if let Some((_, orders, _)) = self.shared.as_mut().and_then(|s| s.account.as_mut()) {
+            match orders.iter_mut().find(|x| x.id == o.id) {
+                Some(x) => *x = o.clone(),
+                None => orders.push(o.clone()),
+            }
+        }
+    }
+
+    fn place(&mut self, req: &OrderRequest, fresh: bool) -> Result<Order> {
+        let qty = self.quantity(req)?;
+        let option = is_option(&req.symbol);
+        let positions = if self.m.sides.is_some() { self.positions()? } else { Vec::new() };
+        let side = self.side_word(&req.symbol, req.side, qty, &positions)?;
+        let p = self.m.place_order.clone();
+        let voc = &self.m.vocab;
+        let class = if option { voc.option.clone().unwrap_or_else(|| "option".into()) } else { voc.equity.clone().unwrap_or_else(|| "equity".into()) };
+        let cid = self.m.client_id.apply(&req.client_id);
+        let mut v = vars([
+            ("symbol", req.symbol.clone()),
+            ("underlying", underlying(&req.symbol)),
+            ("option_symbol", if option { req.symbol.clone() } else { String::new() }),
+            ("class", class),
+            ("side", side),
+            ("qty", num_text(qty)),
+            ("tif", self.tif_word(req.tif)),
+            ("client_id", cid.clone()),
+        ]);
+        let template = match req.kind {
+            Kind::Market => &p.market,
+            Kind::Limit { limit } => {
+                v.insert("limit".into(), self.price(limit));
+                &p.limit
+            }
+            Kind::Stop { stop } => {
+                v.insert("stop".into(), self.price(stop));
+                &p.stop
+            }
+        };
+        let body = render_value(template, &self.with_creds(v)).map_err(BrokerError::rejected)?.unwrap_or(Value::Null);
+        let fallback = OrderRequest { qty, ..req.clone() };
+        let s = Submit { method: p.method.clone(), path: p.path.clone(), format: p.body_format, at: p.at.clone(), refetch: p.refetch && !fresh, lookup_first: p.lookup_first && !fresh };
+        self.buying = req.side == Side::Buy;
+        let out = self.submit(&req.client_id, &cid, s, body, Some(&fallback));
+        self.buying = false;
+        let o = out?;
+        let o = Order {
+            symbol: if o.symbol.is_empty() { req.symbol.clone() } else { o.symbol },
+            qty: if o.qty > 0.0 { o.qty } else { qty },
+            ..o
+        };
+        self.note_order(&o);
+        Ok(o)
+    }
 }
 
 /// Where and how an order is sent.
@@ -755,32 +934,49 @@ impl Broker for RestBroker {
     }
 
     fn positions(&mut self) -> Result<Vec<Position>> {
-        let e = self.m.positions.clone();
-        let reply = self.call(&e, &Vars::new())?;
-        let mut out = Vec::new();
-        for item in list_at(&reply, e.at.as_deref()) {
-            let Some(symbol) = field_text(&item, &e.map, "symbol") else { continue };
-            let qty = field_num(&item, &e.map, "qty").unwrap_or(0.0);
-            if qty.abs() < 1e-12 {
-                continue;
-            }
-            // Some APIs give the total cost instead of the price per unit (an option unit is a contract).
-            let avg_cost = match field_num(&item, &e.map, "avg_cost") {
-                Some(a) => a,
-                None => match field_num(&item, &e.map, "cost_basis") {
-                    Some(c) => (c / (qty * self.size_of(&symbol))).abs(),
-                    None => 0.0,
-                },
-            };
-            let market_value = field_num(&item, &e.map, "market_value").unwrap_or(0.0);
-            out.push(Position { symbol, qty, avg_cost, market_value });
+        if self.shared.is_some() {
+            return Ok(self.account_read()?.1);
         }
-        Ok(out)
+        self.read_positions()
+    }
+
+    fn share_reads(&mut self) -> Duration {
+        let limits = match self.environment {
+            Environment::Live => self.m.environments.live.as_ref(),
+            _ => self.m.environments.paper.as_ref(),
+        }
+        .and_then(|e| e.per_minute);
+        // A shared read is two requests; this leaves a third of the limit for the rest.
+        let every = limits.map_or(Duration::from_millis(200), |l| Duration::from_secs_f64(180.0 / f64::from(l.reads.max(1))));
+        self.shared.get_or_insert_with(|| Shared { every, limits, sent: Default::default(), account: None, quotes: BTreeMap::new() }).every
+    }
+
+    fn forget_reads(&mut self) {
+        if let Some(s) = &mut self.shared {
+            s.account = None;
+        }
+    }
+
+    fn listed_orders(&mut self) -> Result<Vec<Order>> {
+        if self.shared.is_some() {
+            return Ok(self.account_read()?.0);
+        }
+        self.read_orders()
     }
 
     fn quote(&mut self, symbol: &str) -> Result<Quote> {
         let e = self.m.quote.clone();
-        let reply = self.call(&e, &vars([("symbol", symbol.to_owned()), ("underlying", underlying(symbol))]))?;
+        let old = self.shared.as_ref().and_then(|s| s.quotes.get(symbol)).map(|(at, q)| (at.elapsed(), q.clone()));
+        if let Some((age, q)) = &old {
+            if *age < QUOTE_AGE {
+                return Ok(q.clone());
+            }
+        }
+        let reply = match (self.call_market(&e, &vars([("symbol", symbol.to_owned()), ("underlying", underlying(symbol))])), old) {
+            (Ok(r), _) => r,
+            (Err(e), Some((age, q))) if e.kind == ErrorKind::Unavailable && age < STALE_QUOTE => return Ok(q),
+            (Err(e), _) => return Err(e),
+        };
         let found;
         let v = match &e.find {
             Some(field) => {
@@ -801,48 +997,21 @@ impl Broker for RestBroker {
         if let Some(s) = contract_size {
             self.sizes.insert(symbol.to_owned(), s);
         }
-        Ok(Quote { contract_size, expires_at, ..Quote::new(symbol, bid.unwrap_or(last), ask.unwrap_or(last), last) })
+        let quote = Quote { contract_size, expires_at, ..Quote::new(symbol, bid.unwrap_or(last), ask.unwrap_or(last), last) };
+        if let Some(s) = &mut self.shared {
+            s.quotes.insert(symbol.to_owned(), (Instant::now(), quote.clone()));
+        }
+        Ok(quote)
     }
 
     fn place_order(&mut self, req: &OrderRequest) -> Result<Order> {
-        let qty = self.quantity(req)?;
-        let option = is_option(&req.symbol);
-        let positions = if self.m.sides.is_some() { self.positions()? } else { Vec::new() };
-        let side = self.side_word(&req.symbol, req.side, qty, &positions)?;
-        let p = self.m.place_order.clone();
-        let voc = &self.m.vocab;
-        let class = if option { voc.option.clone().unwrap_or_else(|| "option".into()) } else { voc.equity.clone().unwrap_or_else(|| "equity".into()) };
-        let cid = self.m.client_id.apply(&req.client_id);
-        let mut v = vars([
-            ("symbol", req.symbol.clone()),
-            ("underlying", underlying(&req.symbol)),
-            ("option_symbol", if option { req.symbol.clone() } else { String::new() }),
-            ("class", class),
-            ("side", side),
-            ("qty", num_text(qty)),
-            ("tif", self.tif_word(req.tif)),
-            ("client_id", cid.clone()),
-        ]);
-        let template = match req.kind {
-            Kind::Market => &p.market,
-            Kind::Limit { limit } => {
-                v.insert("limit".into(), self.price(limit));
-                &p.limit
-            }
-            Kind::Stop { stop } => {
-                v.insert("stop".into(), self.price(stop));
-                &p.stop
-            }
-        };
-        let body = render_value(template, &self.with_creds(v)).map_err(BrokerError::rejected)?.unwrap_or(Value::Null);
-        let fallback = OrderRequest { qty, ..req.clone() };
-        let s = Submit { method: p.method.clone(), path: p.path.clone(), format: p.body_format, at: p.at.clone(), refetch: p.refetch, lookup_first: p.lookup_first };
-        let o = self.submit(&req.client_id, &cid, s, body, Some(&fallback))?;
-        Ok(Order {
-            symbol: if o.symbol.is_empty() { req.symbol.clone() } else { o.symbol },
-            qty: if o.qty > 0.0 { o.qty } else { qty },
-            ..o
-        })
+        self.place(req, false)
+    }
+
+    fn place_new_order(&mut self, req: &OrderRequest) -> Result<Order> {
+        // Only a program sharing its reads follows the order up itself.
+        let fresh = self.shared.is_some();
+        self.place(req, fresh)
     }
 
     fn place_multileg(&mut self, req: &MultiLegRequest) -> Result<Order> {
@@ -916,7 +1085,9 @@ impl Broker for RestBroker {
         self.check_id(id)?;
         let e = self.m.cancel_order.clone();
         self.call(&e, &vars([("id", id.to_owned())]))?;
-        self.order(id)
+        let o = self.order(id)?;
+        self.note_order(&o);
+        Ok(o)
     }
 
     fn order(&mut self, id: &str) -> Result<Order> {
@@ -929,10 +1100,7 @@ impl Broker for RestBroker {
 
     fn open_orders(&mut self) -> Result<Vec<Order>> {
         // Some APIs list the whole day's orders; only the working ones are open.
-        let e = self.m.open_orders.clone();
-        let listed = self.list(&e, &Vars::new(), |_| false)?;
-        let all = listed.iter().map(|v| self.parse_order(v, None)).collect::<Result<Vec<_>>>()?;
-        Ok(all.into_iter().filter(|o| !o.state.is_done()).collect())
+        Ok(self.listed_orders()?.into_iter().filter(|o| !o.state.is_done()).collect())
     }
 
     fn option_expirations(&mut self, underlying: &str) -> Result<Vec<String>> {
@@ -940,7 +1108,7 @@ impl Broker for RestBroker {
             return Err(BrokerError::unsupported(format!("{} ({}) does not list options (asked for `{underlying}`)", self.name, self.m.api)));
         };
         check_root(underlying)?;
-        let reply = self.call(&e, &vars([("underlying", underlying.to_owned()), ("symbol", underlying.to_owned())]))?;
+        let reply = self.call_market(&e, &vars([("underlying", underlying.to_owned()), ("symbol", underlying.to_owned())]))?;
         if let Some(p) = &e.at {
             if walk(&reply, p.split('|').next().unwrap_or(p).split('.').next().unwrap_or(p)).is_none() {
                 return Err(BrokerError::unavailable(format!("the expirations reply is not understood: {}", self.redact(short(&reply)))));
@@ -957,7 +1125,7 @@ impl Broker for RestBroker {
         if crate::options::day_of(expiry).is_none() {
             return Err(BrokerError::rejected(format!("`{expiry}` is not a date (YYYY-MM-DD)")));
         }
-        let reply = self.call(&e, &vars([("underlying", underlying.to_owned()), ("symbol", underlying.to_owned()), ("expiry", expiry[..10].to_owned())]))?;
+        let reply = self.call_market(&e, &vars([("underlying", underlying.to_owned()), ("symbol", underlying.to_owned()), ("expiry", expiry[..10].to_owned())]))?;
         if let Some(p) = &e.at {
             if walk(&reply, p.split('|').next().unwrap_or(p).split('.').next().unwrap_or(p)).is_none() {
                 return Err(BrokerError::unavailable(format!("the strikes reply is not understood: {}", self.redact(short(&reply)))));

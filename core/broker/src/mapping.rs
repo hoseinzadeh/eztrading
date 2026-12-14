@@ -51,6 +51,9 @@ pub struct Mapping {
     /// Where a refusal's text is in an error reply (first match wins; an array is joined).
     #[serde(default = "default_error_paths")]
     pub error_paths: Vec<String>,
+    /// Text in a refusal that means "too many requests", for APIs that don't answer 429.
+    #[serde(default)]
+    pub throttle_text: Option<String>,
 
     pub account: Endpoint,
     pub positions: Endpoint,
@@ -127,6 +130,22 @@ pub struct EnvUrls {
     /// Shown in the settings, e.g. "Sandbox (paper money)".
     #[serde(default)]
     pub label: String,
+    /// The most requests this API takes in a minute with one access token. Kept
+    /// to by a program that shares its reads (the order server).
+    #[serde(default)]
+    pub per_minute: Option<PerMinute>,
+}
+
+/// Request limits, each over any 60 seconds.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PerMinute {
+    /// Placing and cancelling orders.
+    pub orders: u32,
+    /// Reading the account: balances, positions, orders.
+    pub reads: u32,
+    /// Market data.
+    pub quotes: u32,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

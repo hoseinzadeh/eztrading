@@ -14,6 +14,7 @@ struct Setup {
     dir: tempfile::TempDir,
     limits: Value,
     environment: &'static str,
+    per_minute: Value,
 }
 
 impl Setup {
@@ -21,12 +22,15 @@ impl Setup {
         let broker = FakeServer::start(Flavor::Alpaca, "key", "acct", 100_000.0);
         broker.price("AAPL", 10.0);
         broker.price("MSFT", 20.0);
-        Setup { broker, dir: tempfile::tempdir().unwrap(), limits: json!({}), environment: "paper" }
+        Setup { broker, dir: tempfile::tempdir().unwrap(), limits: json!({}), environment: "paper", per_minute: Value::Null }
     }
 
     fn config(&self, allow_live: bool) -> Result<Config, String> {
         let file: Value = serde_json::from_str(include_str!("../../../examples/brokers/alpaca.json")).unwrap();
-        let mapping = file["configs"].as_array().unwrap().iter().find(|r| r["kind"] == "broker_mapping").unwrap()["body"].clone();
+        let mut mapping = file["configs"].as_array().unwrap().iter().find(|r| r["kind"] == "broker_mapping").unwrap()["body"].clone();
+        if !self.per_minute.is_null() {
+            mapping["environments"]["paper"]["per_minute"] = self.per_minute.clone();
+        }
         let mut connection = json!({
             "name": "test", "mapping": "alpaca", "environment": self.environment, "users": [1],
             "credentials": {"key_id": "K", "secret_key": "S"}, "limits": self.limits,
@@ -212,4 +216,50 @@ fn requests_need_the_token() {
     assert!(matches!(right.call(ask.clone()), Ok(OrderRep::Attached { .. })));
     // the connection is used again
     assert!(matches!(right.call(ask), Ok(OrderRep::Attached { epoch: 2, .. })));
+}
+
+/// Many bots ordering at once must not cost the brokerage many reads each.
+#[test]
+fn many_bots_share_what_is_read_from_the_brokerage() {
+    const BOTS: u32 = 300;
+    let t = Setup::new();
+    let s = Arc::new(t.service());
+    let epochs: Vec<u64> = (0..BOTS).map(|run| attach(&s, run, true).0).collect();
+    let started = std::time::Instant::now();
+    let threads: Vec<_> = epochs
+        .into_iter()
+        .enumerate()
+        .map(|(run, epoch)| {
+            let s = s.clone();
+            std::thread::spawn(move || order(place(&s, run as u32, epoch, 0, "AAPL", true, 1.0)))
+        })
+        .collect();
+    let states: Vec<String> = threads.into_iter().map(|x| x.join().unwrap().state).collect();
+    let requests = t.broker.requests();
+    let reads = requests.iter().filter(|r| r.starts_with("GET")).count();
+    println!("{BOTS} bots: {} orders sent, {reads} reads, {:?}", t.orders_sent(), started.elapsed());
+    assert!(states.iter().all(|x| x == "filled"), "{states:?}");
+    assert_eq!((t.orders_sent(), t.held("AAPL")), (BOTS as usize, f64::from(BOTS)));
+    assert!(reads < BOTS as usize / 2, "{reads} reads for {BOTS} orders");
+}
+
+#[test]
+fn the_brokerages_request_limit_is_kept_and_leaves_room_to_sell() {
+    let mut t = Setup::new();
+    t.per_minute = json!({"orders": 10, "reads": 600, "quotes": 600});
+    let s = t.service();
+    let (epoch, ..) = attach(&s, 1, true);
+    let mut bought = 0;
+    for seq in 0..12 {
+        let symbol = if seq % 2 == 0 { "AAPL" } else { "MSFT" };
+        let o = order(place(&s, 1, epoch, seq, symbol, true, 1.0));
+        if o.state == "filled" {
+            bought += 1;
+        } else {
+            assert!(o.state == "rejected" && o.message.contains("10 requests a minute"), "{o:?}");
+        }
+    }
+    assert_eq!((bought, t.orders_sent()), (9, 9), "buys leave a tenth of the limit");
+    let o = order(place(&s, 1, epoch, 12, "AAPL", false, 1.0));
+    assert_eq!((o.state.as_str(), t.orders_sent()), ("filled", 10), "{o:?}");
 }

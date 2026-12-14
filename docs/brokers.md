@@ -374,6 +374,9 @@ turn a total cost basis into a price.
   `"{option_symbol?}"` drops the field when it is empty.
 * `refetch`: read the order back after placing it, for APIs that answer with only
   an id (or say "ok" before their own checks).
+* `environments.<name>.per_minute` (`{"orders", "reads", "quotes"}`): the requests the API
+  takes in a minute with one token, and `throttle_text`: what a "too many requests" refusal
+  says when it isn't a 429. The order server keeps to them.
 * `lookup_first`: before placing, ask `order_by_client_id` whether the order is
   already there, and return it instead of sending a second one.
 * `place_multileg` has `market`, `debit`, `credit` and optional `even` bodies and a

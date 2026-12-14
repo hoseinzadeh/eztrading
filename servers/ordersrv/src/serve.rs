@@ -7,8 +7,8 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// How often unfinished orders are looked at.
-const RECONCILE_EVERY: Duration = Duration::from_secs(1);
+/// How often the reconciler wakes; each account decides how often it is really asked.
+const RECONCILE_EVERY: Duration = Duration::from_millis(200);
 
 /// The shortest token accepted.
 pub const MIN_TOKEN: usize = 16;

@@ -67,6 +67,14 @@ started with `--allow-live` and the connection has both value limits.
   its account once each of its processes has had a wake.
 * **No state, no orders.** While a bot's state can't be saved, it orders nothing.
 
+## Sharing the brokerage's answers
+
+The order server reads each account's order list and positions once for all its bots, and uses
+what it read for a few seconds (3 on Tradier's sandbox, 1.5 live, from the mapping's
+`per_minute`). So a fill can show a few seconds after it happens. A sell that looks too large
+is checked against a fresh read before it is refused. A change made at the brokerage by hand
+is seen at the next read.
+
 ## Changing a running bot
 
 Deploying a strategy again under the same name moves the running bot to the new version: it keeps
@@ -81,7 +89,10 @@ its working orders) and start a new one. Positions at the brokerage are not sold
   srvman does not start or watch it.
 * Requests carry a token but are **not encrypted**. Keep job servers and the order server on a
   private network.
-* Orders on one account are handled one at a time, so a busy account is limited by how fast the
-  brokerage answers.
+* Orders on one account are sent one at a time.
+* The brokerage's request limit is the ceiling. Tradier takes 60 order placements and cancels a
+  minute with one token; past that an order is refused (nothing is sent) and the bot can try again.
+  Buys leave a tenth of the limit for selling. The order server must be the only one using the
+  token: it can't count another program's requests.
 * The order record grows and is read whole when the order server starts.
 * A brokerage that can't look orders up by their id can't recover a lost reply.
