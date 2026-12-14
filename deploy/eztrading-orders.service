@@ -1,0 +1,22 @@
+[Unit]
+Description=EZTrading order server (the only program that places bots' real orders)
+After=network-online.target mysql.service
+Wants=network-online.target
+
+[Service]
+User=eztrading
+WorkingDirectory=/var/lib/eztrading
+# Read by systemd as root: the credentials are not readable by the other programs.
+EnvironmentFile=/etc/eztrading/orders.env
+# `touch /etc/eztrading/halt` stops all buying. A real-money account also needs --allow-live here.
+ExecStart=/opt/eztrading/cluster-current/bin/ordersrv --accounts /etc/eztrading/accounts.json --listen 127.0.0.1:2040 --token-file /etc/eztrading/order.token --halt-file /etc/eztrading/halt --db-url mysql://eztrading@127.0.0.1:3306/eztrading?init_schema=true --db-password-file /etc/eztrading/db.password
+Restart=always
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

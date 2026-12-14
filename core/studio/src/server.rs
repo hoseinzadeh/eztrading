@@ -1400,7 +1400,18 @@ async fn cluster_status(state: web::Data<AppState>, req: HttpRequest) -> ApiResu
         Err(e) => return Ok(HttpResponse::Ok().json(json!({ "configured": true, "connected": false, "admin": false, "error": e.message }))),
     };
     let c = state.cluster.clone();
-    let v = web::block(move || c.status()).await.map_err(|e| ApiError::internal(e.to_string()))?;
+    let owner = req.extensions().get::<crate::accounts::Who>().filter(|w| w.owner).map(|w| w.name.clone());
+    let v = web::block(move || {
+        // The owner needs a cluster user too: without one, a new cluster has nobody to run a bot as.
+        if let Some(name) = owner {
+            if let Err(e) = c.account_user(&name) {
+                eprintln!("no cluster user for `{name}`: {e}");
+            }
+        }
+        c.status()
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
     Ok(HttpResponse::Ok().json(viewer.status(v)))
 }
 

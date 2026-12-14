@@ -43,6 +43,22 @@ started with `--allow-live` and the connection has both value limits.
 
 `touch` the halt file to stop all buying at once (selling still works); remove it to allow it again.
 
+## On a server set up with `deploy/setup-server.sh`
+
+With `--with-cluster` the order server is installed as `eztrading-orders`, with no accounts. To add
+a Tradier sandbox account, put this in the `connections` list of `/etc/eztrading/accounts.json`,
+with your own user's number (shown as `#1` beside **Run as user** in Studio):
+
+```json
+{ "name": "tradier-sandbox", "mapping": "tradier", "environment": "paper", "users": [1],
+  "credentials": { "token": "TRADIER_TOKEN", "account": "TRADIER_ACCOUNT" },
+  "limits": { "max_order_value": 500, "max_position_value": 1000 } }
+```
+
+Add `TRADIER_TOKEN=...` and `TRADIER_ACCOUNT=...` to `/etc/eztrading/orders.env` (only root can
+read it), then `sudo systemctl restart eztrading-orders`, and deploy with **Trading account**
+`tradier-sandbox`.
+
 ## What a strategy sees
 
 * `buy` and `sell` place a market order and wait up to 2 seconds for it to fill. What filled, at the

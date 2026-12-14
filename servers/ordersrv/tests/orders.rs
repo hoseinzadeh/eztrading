@@ -295,3 +295,53 @@ fn an_order_decided_without_an_earlier_fill_is_refused() {
     assert!(why(s.handle(stale)).contains("has not reached the bot"));
     assert_eq!((t.orders_sent(), t.held("AAPL")), (1, 2.0));
 }
+
+/// The server setup's starting file must stay readable, and its copy of the mapping current.
+#[test]
+fn the_servers_starting_accounts_file_is_current() {
+    let text = include_str!("../../../deploy/accounts.server.json");
+    Config::parse(text, false).unwrap();
+    let ours: Value = serde_json::from_str(text).unwrap();
+    let example: Value = serde_json::from_str(include_str!("../../../examples/brokers/tradier.json")).unwrap();
+    let mapping = &example["configs"].as_array().unwrap().iter().find(|r| r["kind"] == "broker_mapping").unwrap()["body"];
+    assert_eq!(&ours["mappings"]["tradier"], mapping);
+}
+
+/// Shares sold by hand at the brokerage: the bot keeps asking to sell what is gone.
+#[test]
+fn a_bot_selling_what_is_gone_does_not_use_up_the_reads() {
+    use ezt_broker::{Broker, ConnectionSpec, Kind, OrderRequest, RestBroker, Side, Tif};
+    let t = Setup::new();
+    let s = t.service();
+    let (epoch, ..) = attach(&s, 1, true);
+    order(place(&s, 1, epoch, 0, "AAPL", true, 1.0));
+    let file: Value = serde_json::from_str(include_str!("../../../examples/brokers/alpaca.json")).unwrap();
+    let mapping = file["configs"].as_array().unwrap().iter().find(|r| r["kind"] == "broker_mapping").unwrap()["body"].clone();
+    let doc = json!({"name": "hand", "mapping": "alpaca", "environment": "paper", "base_url": t.broker.url(), "credentials": {"key_id": "K", "secret_key": "S"}});
+    let spec = ConnectionSpec::load(&doc, &|_| Ok(mapping.clone())).unwrap();
+    let mut hand = RestBroker::connect(&spec, &|_| Some("key".into())).unwrap();
+    hand.place_order(&OrderRequest { symbol: "AAPL".into(), side: Side::Sell, qty: 1.0, kind: Kind::Market, tif: Tif::Day, client_id: "by-hand".into() }).unwrap();
+    let reads = || t.broker.requests().iter().filter(|r| *r == "GET /v2/positions").count();
+    std::thread::sleep(Duration::from_millis(250));
+    let before = reads();
+    for seq in 1..21 {
+        assert_eq!(order(place(&s, 1, epoch, seq, "AAPL", false, 1.0)).state, "rejected");
+    }
+    assert!(reads() - before <= 4, "{} reads for 20 refused sells", reads() - before);
+}
+
+#[test]
+fn a_failing_brokerage_is_not_asked_again_for_every_order() {
+    let t = Setup::new();
+    let s = t.service();
+    let (epoch, ..) = attach(&s, 1, true);
+    order(place(&s, 1, epoch, 0, "AAPL", true, 1.0));
+    std::thread::sleep(Duration::from_millis(250));
+    let before = t.broker.requests().len();
+    t.broker.fail_next(1000);
+    for seq in 1..21 {
+        order(place(&s, 1, epoch, seq, "AAPL", false, 1.0));
+    }
+    let asked = t.broker.requests().len() - before;
+    assert!(asked <= 8, "{asked} requests for 20 orders while the brokerage was down");
+}

@@ -258,10 +258,30 @@ struct Shared {
     /// The order list and the positions, read together: orders first, so an order
     /// filling in between is counted twice rather than not at all.
     account: Option<(Instant, Vec<Order>, Vec<Position>)>,
+    /// The latest account read, if it failed: not tried again for `every`.
+    failed: Option<(Instant, BrokerError)>,
+    /// Something filled that the positions read may not include.
+    behind: bool,
+    /// When an extra read was last asked for without that.
+    forced: Option<Instant>,
     quotes: BTreeMap<String, (Instant, Quote)>,
 }
 
 impl Shared {
+    /// Room for `n` more requests.
+    fn room(&mut self, class: Class, n: u32) -> std::result::Result<(), u32> {
+        let Some(l) = self.limits else { return Ok(()) };
+        let max = [l.orders, l.reads, l.quotes][class as usize];
+        let sent = &mut self.sent[class as usize];
+        while sent.front().is_some_and(|t| t.elapsed() >= WINDOW) {
+            sent.pop_front();
+        }
+        if sent.len() + n as usize > max as usize {
+            return Err(max);
+        }
+        Ok(())
+    }
+
     /// Counts one more request, unless that would pass the limit less `spare`.
     fn take(&mut self, class: Class, spare: bool) -> std::result::Result<(), u32> {
         let Some(l) = self.limits else { return Ok(()) };
@@ -833,24 +853,41 @@ impl RestBroker {
 
     /// The order list and positions, shared until they are `every` old.
     fn account_read(&mut self) -> Result<(Vec<Order>, Vec<Position>)> {
-        if let Some(s) = &self.shared {
+        if let Some(s) = &mut self.shared {
             if let Some((at, orders, positions)) = &s.account {
                 if at.elapsed() < s.every {
                     return Ok((orders.clone(), positions.clone()));
                 }
             }
+            // Bots that keep asking during an outage must not spend the limit on it.
+            if let Some((at, e)) = &s.failed {
+                if at.elapsed() < s.every {
+                    return Err(e.clone());
+                }
+            }
+            // It takes two requests: one alone would be spent for nothing.
+            if let Err(max) = s.room(Class::Reads, 2) {
+                return Err(BrokerError::unavailable(format!("{}'s limit of {max} requests a minute is used up", self.m.api)));
+            }
         }
         let at = Instant::now();
-        let orders = self.read_orders()?;
-        let positions = self.read_positions()?;
+        let read = self.read_orders().and_then(|o| Ok((o, self.read_positions()?)));
+        if let Some(s) = &mut self.shared {
+            s.failed = read.as_ref().err().map(|e| (Instant::now(), e.clone()));
+        }
+        let (orders, positions) = read?;
         if let Some(s) = &mut self.shared {
             s.account = Some((at, orders.clone(), positions.clone()));
+            s.behind = false;
         }
         Ok((orders, positions))
     }
 
     /// Puts an order just placed or changed into the shared list, ahead of the next read.
     fn note_order(&mut self, o: &Order) {
+        if let Some(s) = self.shared.as_mut().filter(|_| o.filled_qty > 0.0 || o.state == OrderState::Filled) {
+            s.behind = true;
+        }
         if let Some((_, orders, _)) = self.shared.as_mut().and_then(|s| s.account.as_mut()) {
             match orders.iter_mut().find(|x| x.id == o.id) {
                 Some(x) => *x = o.clone(),
@@ -957,11 +994,19 @@ impl Broker for RestBroker {
         .and_then(|e| e.per_minute);
         // A shared read is two requests; this leaves a third of the limit for the rest.
         let every = limits.map_or(Duration::from_millis(200), |l| Duration::from_secs_f64(180.0 / f64::from(l.reads.max(1))));
-        self.shared.get_or_insert_with(|| Shared { every, limits, sent: Default::default(), account: None, quotes: BTreeMap::new() }).every
+        self.shared.get_or_insert_with(|| Shared { every, limits, sent: Default::default(), account: None, failed: None, behind: false, forced: None, quotes: BTreeMap::new() }).every
     }
 
     fn forget_reads(&mut self) {
         if let Some(s) = &mut self.shared {
+            // A bot that keeps asking for what isn't there (sold by hand, say) must not
+            // spend the limit every other bot's reads come from.
+            if !s.behind {
+                if s.forced.is_some_and(|at| at.elapsed() < s.every * 10) {
+                    return;
+                }
+                s.forced = Some(Instant::now());
+            }
             s.account = None;
         }
     }

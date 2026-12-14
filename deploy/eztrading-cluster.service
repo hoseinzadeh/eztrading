@@ -1,7 +1,7 @@
 [Unit]
 Description=EZTrading cluster (srvman and the servers it starts)
-After=network-online.target mysql.service ssh.service
-Wants=network-online.target
+After=network-online.target mysql.service ssh.service eztrading-orders.service
+Wants=network-online.target eztrading-orders.service
 
 [Service]
 User=eztrading

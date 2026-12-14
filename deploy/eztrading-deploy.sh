@@ -119,6 +119,8 @@ say "Studio answers"
 if [ "$cluster" = 1 ]; then
     say "restarting the cluster (bots save their state and carry on)"
     point "$release" "$ROOT/cluster-current"
+    # The order server and the job servers must be the same version.
+    "$SYSTEMCTL" is-enabled -q eztrading-orders 2>/dev/null && "$SYSTEMCTL" restart eztrading-orders
     "$SYSTEMCTL" restart eztrading-cluster
 elif [ ! -e "$ROOT/cluster-current" ]; then
     point "$release" "$ROOT/cluster-current"
