@@ -115,7 +115,18 @@ fn main() -> Result<(), Status> {
         let names = registry.import_file(std::path::Path::new(file)).map_err(|e| failed!(e))?;
         println!("Imported data provider(s): {}", names.join(", "));
     }
-    let spec = registry.spec(&args.provider).map_err(|e| failed!(e))?;
+    // What was chosen from Studio or the command line, over what this server was started with.
+    let chosen = registry.config().get(ezt_data::config::DATA_SERVER, ezt_data::config::DATA_SERVER_NAME).map_err(|e| failed!(e))?;
+    let (provider, symbols) = match &chosen {
+        Some(c) => {
+            let provider = c["provider"].as_str().unwrap_or_default().to_owned();
+            let symbols = c["symbols"].as_array().into_iter().flatten().filter_map(|s| s.as_str()).collect::<Vec<_>>().join(",");
+            println!("Using the chosen provider `{provider}` for {symbols} (`cli dataserver reset` goes back to system.toml)");
+            (provider, symbols)
+        }
+        None => (args.provider.clone(), args.symbols.clone()),
+    };
+    let spec = registry.spec(&provider).map_err(|e| failed!(e))?;
     let sizes: Vec<Interval> = match &args.bar_sizes {
         Some(list) => list
             .split(',')
@@ -125,7 +136,7 @@ fn main() -> Result<(), Status> {
             .collect::<Result<_, _>>()?,
         None => spec.native_sizes(),
     };
-    if args.symbols.split(',').all(|s| s.trim().is_empty()) {
+    if symbols.split(',').all(|s| s.trim().is_empty()) {
         return Err(failed!("--symbols is required: the symbols to stream, e.g. --symbols AAPL,MSFT"));
     }
     if args.history_bars == 0 {
@@ -139,9 +150,9 @@ fn main() -> Result<(), Status> {
         .parse()
         .map_err(|_| failed!(format!("--ws-addr `{}` is not an address like 127.0.0.1:9231", args.ws_addr)))?;
     let reconnect = std::time::Duration::from_secs(args.reconnect_secs);
-    let workspace = format!("{}/{}", args.workspace, args.provider);
+    let workspace = format!("{}/{}", args.workspace, provider);
     let (history, poll) = (args.history_bars, args.poll_secs);
-    let name = args.provider.clone();
+    let name = provider.clone();
     let make: datasrv::MakeProvider<Generic> = Arc::new(move || {
         let source = registry.open(&name).map_err(|e| failed!(e.message))?;
         Ok(Generic::new(workspace.clone(), Arc::new(source), sizes.clone(), history, poll, reconnect))
@@ -151,7 +162,7 @@ fn main() -> Result<(), Status> {
         socket,
         args.srvman.map(|a| (a, args.id.expect("id is required"))),
         make,
-        args.symbols.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect(),
+        symbols.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect(),
         &args.cert, &args.key, ws_addr
     )?;
 

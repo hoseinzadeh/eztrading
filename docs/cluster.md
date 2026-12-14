@@ -216,9 +216,25 @@ A server set up with `deploy/setup-server.sh --with-cluster` has both already.
   is, and the cluster believes it. Give it only to Studios you run.
 * The connection to srvman is not encrypted. From another machine, go through a tunnel
   (`ssh -L 2022:127.0.0.1:2022 you@server`) or a VPN.
-* For now this is where providers are *kept and tested*. Backtests and deployments on your
-  computer use your computer's providers, and the cluster's bots get prices from the data server
-  set in `system.toml`.
+* Backtests and deployments on your computer use your computer's providers.
+
+The same things can be done from a command line, which asks srvman:
+
+```sh
+export EZT_CLUSTER_TOKEN_FILE=/etc/eztrading/studio.token
+cli -s 127.0.0.1:2022 provider list
+cli -s 127.0.0.1:2022 provider import my-provider.json
+cli -s 127.0.0.1:2022 provider set-key my-provider MY_PROVIDER_API_KEY   # asks for it
+cli -s 127.0.0.1:2022 provider test my-provider AAPL
+cli -s 127.0.0.1:2022 provider share my-provider                         # also unshare, remove
+cli -s 127.0.0.1:2022 dataserver use my-provider --symbols AAPL,MSFT
+cli -s 127.0.0.1:2022 dataserver show                                    # or reset
+```
+
+**Where the cluster's bots get prices**: `dataserver use` (or **Use for bots** on a provider in
+Studio) replaces `provider` and `symbols` of `[servers.datasrv]`, from the next restart of the
+cluster. `dataserver reset` goes back to `system.toml`, which also still gives the data server
+its other settings, and its key files in `[servers.datasrv.keys]` come before saved keys.
 
 ## What a bot is, and what happens on a restart
 

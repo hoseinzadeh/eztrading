@@ -5,6 +5,7 @@ use rustyline::error::ReadlineError;
 use rustyline::history::DefaultHistory;
 use rustyline::{Editor, Result};
 mod ci;
+mod manage;
 mod terminal;
 use terminal::Terminal;
 
@@ -15,6 +16,11 @@ struct Args {
     /// The IP address of the server (e.g., "10.1.1.5:2020"); or set EZT_SERVER
     #[arg(short, long, env = "EZT_SERVER")]
     sever_ip: Option<String>,
+    #[command(flatten)]
+    access: manage::Access,
+    /// Run one command and exit; without one, start the interactive shell
+    #[command(subcommand)]
+    command: Option<manage::Command>,
     //    /// Database connection (format: "ip:port,dbname,user,pass")
     //    #[arg(short, long)]
     //    database: String,
@@ -22,6 +28,9 @@ struct Args {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    if let Some(command) = &args.command {
+        std::process::exit(if manage::run(args.sever_ip.as_deref(), &args.access, command) { 0 } else { 1 });
+    }
 
     // EZT_HOME holds the command history (default ~/.eztrading).
     let dir = match std::env::var("EZT_HOME").ok().filter(|d| !d.trim().is_empty()) {

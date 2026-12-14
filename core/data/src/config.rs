@@ -17,6 +17,10 @@ use std::sync::{Arc, Mutex};
 pub const PROVIDERS: &str = "data_provider";
 /// Where each provider's keys come from, one record per provider (see [`crate::keys::SecretStore`]).
 pub const KEYS: &str = "data_provider_keys";
+/// Which provider and symbols the cluster's data server uses (one record, [`DATA_SERVER_NAME`]:
+/// `{"provider": name, "symbols": [..]}`). Without it the data server does what it was started with.
+pub const DATA_SERVER: &str = "data_server";
+pub const DATA_SERVER_NAME: &str = "default";
 /// The key that marks a secret reference in a record: `{"$secret": "name"}`.
 pub const SECRET_REF: &str = "$secret";
 /// The `format` of an import file holding records of any kind (see [`ConfigSource::import`]).

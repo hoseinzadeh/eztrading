@@ -2226,6 +2226,7 @@ async function refreshData() {
       const r = await clusterData({ op: 'list' });
       shown = r.providers;
       live.dataAdmin = r.admin;
+      live.dataBots = r.bots;
       live.dataCluster = true;
     } catch (e) { problem = `The cluster's providers can't be used (${e.message}). Showing this computer's.`; }
   }
@@ -2235,6 +2236,17 @@ async function refreshData() {
   const note = $('data-where-note');
   note.textContent = problem || (live.dataCluster ? 'Kept in the cluster\'s database. Backtests and deployments on this computer still use this computer\'s providers.' : '');
   note.hidden = !note.textContent;
+  if (live.dataCluster && live.dataAdmin) {
+    const b = live.dataBots;
+    note.textContent += b ? ` Cluster bots get prices from ${b.provider} (${b.symbols.join(', ')}), from the cluster's next restart. ` : ' Cluster bots get prices from what system.toml says. ';
+    if (b) {
+      const reset = el('button', { type: 'button', className: 'btn', textContent: 'Use system.toml' });
+      reset.addEventListener('click', async () => {
+        try { await clusterData({ op: 'reset_for_bots' }); await refreshData(); } catch (e) { say(e.message, 'err'); }
+      });
+      note.append(reset);
+    }
+  }
   renderData();
 }
 
@@ -2265,6 +2277,19 @@ function renderData() {
         try { await clusterData({ op: 'share', name: p.name, shared: !p.shared }); await refreshData(); } catch (e) { say(e.message, 'err'); }
       });
       head.append(share);
+      const bots = el('button', { type: 'button', className: 'btn', textContent: 'Use for bots' });
+      bots.title = 'The cluster\'s data server uses this provider from its next restart';
+      bots.addEventListener('click', async () => {
+        const now = live.dataBots ? live.dataBots.symbols.join(', ') : '';
+        const symbols = window.prompt(`Symbols the cluster's bots can use, from ${p.name} (comma-separated):`, now);
+        if (!symbols || !symbols.trim()) return;
+        try {
+          const r = await clusterData({ op: 'use_for_bots', name: p.name, symbols: [symbols] });
+          say(r.warning ? `Saved. ${r.warning}` : 'Saved. It takes effect when the cluster restarts.', r.warning ? 'err' : 'ok');
+          await refreshData();
+        } catch (e) { say(e.message, 'err'); }
+      });
+      head.append(bots);
     }
     li.append(head);
     if (p.description) li.append(el('div', { className: 'bd', textContent: p.description }));

@@ -1,6 +1,7 @@
 //! The operations on one user's providers that a cluster carries out for Studio, so that saved key
 //! values stay on the servers. See [`run`].
 
+use crate::config::{DATA_SERVER, DATA_SERVER_NAME};
 use crate::keys::KeySource;
 use crate::registry::{ProviderInfo, Registry};
 use serde::{Deserialize, Serialize};
@@ -21,6 +22,30 @@ pub enum ProviderOp {
     Test { name: String, symbol: String },
     /// Let every user use one of the admin's providers, or stop.
     Share { name: String, shared: bool },
+    /// For the admin: the provider and symbols the cluster's data server uses from its next start.
+    UseForBots { name: String, symbols: Vec<String> },
+    /// For the admin: go back to what `system.toml` says.
+    ResetForBots,
+    /// For the admin: what was chosen with `UseForBots`, if anything.
+    ShowForBots,
+}
+
+/// Symbols as typed, checked and without repeats.
+fn symbols(list: &[String]) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = vec![];
+    for s in list.iter().flat_map(|s| s.split(',')).map(str::trim).filter(|s| !s.is_empty()) {
+        if s.len() > 32 || !s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '/' | ':' | '-' | '_' | '^' | '=')) {
+            return Err(format!("`{s}` is not a symbol"));
+        }
+        if !out.iter().any(|o| o == s) {
+            out.push(s.to_owned());
+        }
+    }
+    match out.len() {
+        0 => Err("name at least one symbol".into()),
+        n if n > 500 => Err("500 symbols at most".into()),
+        _ => Ok(out),
+    }
 }
 
 /// Whose providers an operation works on.
@@ -84,7 +109,10 @@ pub fn run(scope: &Scope, op: ProviderOp, share: &dyn Fn(&str, bool) -> Result<(
     let admin = scope.admin.is_none();
     let done = |name: &str| scope.of(name).map(|(r, mine)| entry(r.info(name), mine, !mine || scope.shared.iter().any(|n| n == name)));
     match op {
-        ProviderOp::List => Ok(json!({ "providers": scope.list(), "admin": admin })),
+        ProviderOp::List => {
+            let bots = if admin { scope.own.config().get(DATA_SERVER, DATA_SERVER_NAME)? } else { None };
+            Ok(json!({ "providers": scope.list(), "admin": admin, "bots": bots }))
+        }
         ProviderOp::Get { name } => {
             let (r, mine) = scope.of(&name)?;
             Ok(json!({ "mapping": r.spec(&name)?, "info": entry(r.info(&name), mine, !mine) }))
@@ -101,7 +129,11 @@ pub fn run(scope: &Scope, op: ProviderOp, share: &dyn Fn(&str, bool) -> Result<(
             Ok(json!({ "imported": scope.own.import(&text)? }))
         }
         ProviderOp::Remove { name } => {
-            scope.mine(&name)?.remove(&name)?;
+            let mine = scope.mine(&name)?;
+            if admin && mine.config().get(DATA_SERVER, DATA_SERVER_NAME)?.is_some_and(|c| c["provider"] == json!(name)) {
+                return Err(format!("`{name}` is where the cluster's bots get prices; choose another one first"));
+            }
+            mine.remove(&name)?;
             // A provider saved later under this name is not shared by surprise.
             if scope.shared.contains(&name) {
                 share(&name, false)?;
@@ -132,6 +164,22 @@ pub fn run(scope: &Scope, op: ProviderOp, share: &dyn Fn(&str, bool) -> Result<(
             share(&name, shared)?;
             Ok(json!({ "ok": true }))
         }
+        ProviderOp::UseForBots { .. } | ProviderOp::ResetForBots | ProviderOp::ShowForBots if !admin => {
+            Err("only the admin chooses where the cluster's bots get prices".into())
+        }
+        ProviderOp::UseForBots { name, symbols: list } => {
+            let info = scope.mine(&name)?.info(&name);
+            let choice = json!({ "provider": name, "symbols": symbols(&list)? });
+            scope.own.config().put(DATA_SERVER, DATA_SERVER_NAME, &choice)?;
+            // Not refused: the data server may get the key from a file only it is told about.
+            let warning = (!info.ready).then(|| format!("`{name}` has no usable key here: {}", info.error.unwrap_or_default()));
+            Ok(json!({ "bots": choice, "warning": warning, "note": "takes effect when the cluster restarts" }))
+        }
+        ProviderOp::ResetForBots => {
+            scope.own.config().delete(DATA_SERVER, DATA_SERVER_NAME)?;
+            Ok(json!({ "ok": true, "note": "takes effect when the cluster restarts" }))
+        }
+        ProviderOp::ShowForBots => Ok(json!({ "bots": scope.own.config().get(DATA_SERVER, DATA_SERVER_NAME)? })),
     }
 }
 
@@ -191,6 +239,29 @@ mod tests {
         let info = mine.info("feed");
         assert!(!info.ready && info.hosts == ["thief.example.net"], "{info:?}");
         assert_eq!(master.info("feed").hosts, ["api.example.com"]);
+    }
+
+    #[test]
+    fn the_admin_chooses_where_bots_get_prices() {
+        let (master, mine) = (registry(false), registry(true));
+        let admin = Scope { own: &master, admin: None, shared: vec![] };
+        run(&admin, ProviderOp::Save { mapping: mapping("feed", "https://api.example.com") }, &no_share, 0).unwrap();
+        let choose = |name: &str, s: &str| ProviderOp::UseForBots { name: name.into(), symbols: vec![s.into()] };
+        assert!(run(&admin, choose("nothing", "A"), &no_share, 0).is_err());
+        assert!(run(&admin, choose("feed", " , "), &no_share, 0).is_err());
+        assert!(run(&admin, choose("feed", "A; rm"), &no_share, 0).is_err());
+        let r = run(&admin, choose("feed", "AAPL, BTC/USD,AAPL"), &no_share, 0).unwrap();
+        assert_eq!(r["bots"], json!({ "provider": "feed", "symbols": ["AAPL", "BTC/USD"] }));
+        assert!(r["warning"].as_str().unwrap().contains("no usable key"), "{r}");
+        assert!(run(&admin, ProviderOp::Remove { name: "feed".into() }, &no_share, 0).unwrap_err().contains("choose another"));
+
+        let user = Scope { own: &mine, admin: Some((&master, vec!["feed".into()])), shared: vec![] };
+        for op in [choose("feed", "A"), ProviderOp::ResetForBots, ProviderOp::ShowForBots] {
+            assert!(run(&user, op, &no_share, 0).unwrap_err().contains("only the admin"));
+        }
+        run(&admin, ProviderOp::ResetForBots, &no_share, 0).unwrap();
+        assert_eq!(run(&admin, ProviderOp::ShowForBots, &no_share, 0).unwrap()["bots"], Value::Null);
+        run(&admin, ProviderOp::Remove { name: "feed".into() }, &no_share, 0).unwrap();
     }
 
     #[test]
