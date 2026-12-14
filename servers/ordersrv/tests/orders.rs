@@ -69,7 +69,12 @@ fn attach(s: &Service, run: u32, fresh: bool) -> (u64, u64, Vec<OrderView>) {
 }
 
 fn place(s: &Service, run: u32, epoch: u64, seq: u64, symbol: &str, buy: bool, qty: f64) -> OrderRep {
-    s.handle(OrderReq::Place { run, epoch, seq, symbol: symbol.into(), buy, qty, wait_ms: 500 })
+    // as a job server that has been told of every fill
+    let applied = match s.handle(OrderReq::Orders { run, epoch, from_seq: 0 }) {
+        OrderRep::Orders { orders } => orders.iter().map(|o| o.filled).sum(),
+        _ => 0.0,
+    };
+    s.handle(OrderReq::Place { run, epoch, seq, symbol: symbol.into(), buy, qty, applied, wait_ms: 500 })
 }
 
 fn order(r: OrderRep) -> OrderView {
@@ -262,4 +267,31 @@ fn the_brokerages_request_limit_is_kept_and_leaves_room_to_sell() {
     assert_eq!((bought, t.orders_sent()), (9, 9), "buys leave a tenth of the limit");
     let o = order(place(&s, 1, epoch, 12, "AAPL", false, 1.0));
     assert_eq!((o.state.as_str(), t.orders_sent()), ("filled", 10), "{o:?}");
+}
+
+/// The order server dies after recording an order and before sending it.
+#[test]
+fn an_order_recorded_but_never_sent_is_given_up_after_a_restart() {
+    let t = Setup::new();
+    let (epoch, ..) = attach(&t.service(), 1, true);
+    let record = json!({"run": 1, "incarnation": 1, "user": 1, "connection": "test", "client_id": "ez0-1-1-0", "broker_id": null, "created": 0,
+        "seq": 0, "symbol": "AAPL", "buy": true, "qty": 1.0, "filled": 0.0, "price": 0.0, "state": "sending", "message": ""});
+    t.db().config_put("order", "1.1.0", &record, None).unwrap();
+    let s = t.service().give_up_after(Duration::ZERO);
+    s.reconcile();
+    let o = order(place(&s, 1, epoch, 0, "AAPL", true, 1.0));
+    assert_eq!((o.state.as_str(), o.message.as_str()), ("rejected", "it never reached the brokerage"));
+    assert_eq!(order(place(&s, 1, epoch, 1, "AAPL", true, 1.0)).state, "filled", "the bot can trade again");
+}
+
+#[test]
+fn an_order_decided_without_an_earlier_fill_is_refused() {
+    let t = Setup::new();
+    let s = t.service();
+    let (epoch, ..) = attach(&s, 1, true);
+    order(place(&s, 1, epoch, 0, "AAPL", true, 2.0));
+    // the job server never heard that it filled, and the bot wants to buy again
+    let stale = OrderReq::Place { run: 1, epoch, seq: 1, symbol: "AAPL".into(), buy: true, qty: 2.0, applied: 0.0, wait_ms: 500 };
+    assert!(why(s.handle(stale)).contains("has not reached the bot"));
+    assert_eq!((t.orders_sent(), t.held("AAPL")), (1, 2.0));
 }

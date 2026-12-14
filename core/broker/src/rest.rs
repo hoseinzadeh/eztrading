@@ -303,6 +303,8 @@ pub struct RestBroker {
     market_data: bool,
     /// The order being placed is a buy, which leaves room in the limit for selling.
     buying: bool,
+    /// The HTTP status of the last reply (0 if there was none).
+    last_status: u16,
 }
 
 impl RestBroker {
@@ -352,6 +354,7 @@ impl RestBroker {
             shared: None,
             market_data: false,
             buying: false,
+            last_status: 0,
         })
     }
 
@@ -447,6 +450,7 @@ impl RestBroker {
             _ => Class::Reads,
         };
         for _ in 0..attempts {
+            self.last_status = 0;
             let buying = self.buying;
             if let Some(max) = self.shared.as_mut().and_then(|s| s.take(class, buying).err()) {
                 let why = format!("{}'s limit of {max} requests a minute is used up", self.m.api);
@@ -475,6 +479,7 @@ impl RestBroker {
                 }
             };
             let status = resp.status();
+            self.last_status = status.as_u16();
             let raw = resp.text().unwrap_or_default();
             let parsed: Value = if raw.trim().is_empty() { Value::Null } else { serde_json::from_str(&raw).unwrap_or(Value::String(raw.clone())) };
             if status.is_success() {
@@ -721,7 +726,11 @@ impl RestBroker {
                 hit.map(|o| self.parse_order(&o, None)).transpose()
             }
             None => {
-                let reply = self.call(&e, &v)?;
+                let reply = match self.call(&e, &v) {
+                    // Asked for one order by its id: "not found" is an answer, not a failure.
+                    Err(_) if self.last_status == 404 => return Ok(None),
+                    r => r?,
+                };
                 let item = self.at(&e, &reply, "lookup")?;
                 let o = self.parse_order(item, None)?;
                 if o.client_id == cid {

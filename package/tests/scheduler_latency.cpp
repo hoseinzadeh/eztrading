@@ -15,6 +15,7 @@
 #include <scheduler.h>
 #include <algorithm>
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <string>
 

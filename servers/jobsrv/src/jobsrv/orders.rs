@@ -249,7 +249,7 @@ pub unsafe extern "C" fn place(_ctx: *mut c_void, run: u32, sym: *const c_char, 
     let buy = buy != 0;
     let side = if buy { "buy" } else { "sell" };
     let Some(h) = bot(run) else { return NOTHING };
-    let (epoch, seq, qty) = {
+    let (epoch, seq, qty, applied) = {
         let mut b = h.lock();
         if b.stale {
             return NOTHING;
@@ -265,9 +265,9 @@ pub unsafe extern "C" fn place(_ctx: *mut c_void, run: u32, sym: *const c_char, 
         let seq = b.next_seq;
         b.next_seq += 1;
         b.placing.insert(seq);
-        (b.epoch, seq, qty)
+        (b.epoch, seq, qty, b.seen.values().map(|s| s.qty).sum::<f64>())
     };
-    let reply = call(OrderReq::Place { run, epoch, seq, symbol: symbol.clone(), buy, qty, wait_ms: WAIT_MS });
+    let reply = call(OrderReq::Place { run, epoch, seq, symbol: symbol.clone(), buy, qty, applied, wait_ms: WAIT_MS });
     let mut b = h.lock();
     b.placing.remove(&seq);
     match reply {
@@ -347,8 +347,8 @@ fn apply(run: u32, h: &Handle, orders: &[OrderView]) {
             let late = unseen(&mut seen, o);
             let replay = b.owed.contains(&o.seq);
             if late.is_some() {
-                b.seen.insert(o.seq, seen);
                 if replay {
+                    b.seen.insert(o.seq, seen);
                     let (qty, price) = late.unwrap_or_default();
                     b.replaying.insert(o.seq, Replaying { seen, symbol: o.symbol.clone(), shares: signed(o.buy, qty), price });
                 } else {
@@ -362,9 +362,9 @@ fn apply(run: u32, h: &Handle, orders: &[OrderView]) {
                     note(run, &format!("order {} for {} was {}: {}", o.seq, o.symbol, o.state, o.message));
                 }
             }
-            (late, replay, b.hooks)
+            (late.map(|l| (l, seen)), replay, b.hooks)
         };
-        let (Some((qty, price)), Ok(sym)) = (late, CString::new(o.symbol.as_str())) else { continue };
+        let (Some(((qty, price), seen)), Ok(sym)) = (late, CString::new(o.symbol.as_str())) else { continue };
         let machine = machine as *mut c_void;
         unsafe {
             if replay {
@@ -373,6 +373,10 @@ fn apply(run: u32, h: &Handle, orders: &[OrderView]) {
                 // Puts it on the account and saves the state, which takes what is pending above.
                 (hooks.fill)(machine, sym.as_ptr(), signed(o.buy, qty), price)
             }
+        }
+        if !replay {
+            // Only now: until the account has it, an order decided without it is refused.
+            h.lock().seen.insert(o.seq, seen);
         }
     }
 }

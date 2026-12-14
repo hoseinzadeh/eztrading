@@ -60,6 +60,8 @@ started with `--allow-live` and the connection has both value limits.
 * **Never sent twice.** Repeating a request returns the same order. A lost reply, or a restart half
   way, leaves it `unknown`: the order server asks the brokerage by its id until it finds it, or,
   after a minute without it, marks it as never received.
+* **No order on old holdings.** A fill can reach the order server before the bot (a slow
+  database, a lost reply). Until the bot's account has it, the bot's next order is refused.
 * **One holder.** A job server that takes charge of a bot shuts out every earlier one, so an old
   copy that is still running can't trade.
 * **Crash between a trade and the save.** The restarted bot runs the same wake again and gets the

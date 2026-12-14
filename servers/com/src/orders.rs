@@ -22,8 +22,10 @@ pub enum OrderReq {
     /// on. `fresh`: a new bot (not one that is carrying on after a restart or an upgrade).
     Attach { run: u32, user: u32, connection: String, fresh: bool, holder: String },
     /// Place a market order. `seq` numbers the bot's orders: the same number is the same order,
-    /// however often it is sent. Waits up to `wait_ms` for it to fill.
-    Place { run: u32, epoch: u64, seq: u64, symbol: String, buy: bool, qty: f64, wait_ms: u64 },
+    /// however often it is sent. Waits up to `wait_ms` for it to fill. `applied` is how much of
+    /// the bot's earlier orders (shares, bought and sold added up) its account has: if more has
+    /// filled than that, the bot decided on old holdings and the order is refused.
+    Place { run: u32, epoch: u64, seq: u64, symbol: String, buy: bool, qty: f64, applied: f64, wait_ms: u64 },
     /// The bot's orders numbered `from_seq` and up, as they are now.
     Orders { run: u32, epoch: u64, from_seq: u64 },
     /// The bot is being stopped: cancel what is still working and shut its holder out.

@@ -176,7 +176,7 @@ impl JobSrv {
         unsafe {
             use com::libc;
             println!(">> loading plugin ...");
-            let hdl = libc::dlopen(lib_path.as_bytes().as_ptr() as *mut i8, libc::RTLD_LAZY);
+            let hdl = libc::dlopen(lib_path.as_bytes().as_ptr() as *const std::ffi::c_char, libc::RTLD_LAZY);
             hooks = EngineHooks::load(hdl);
             if !hooks.tracks_accounts() {
                 eprintln!(
@@ -436,8 +436,8 @@ impl JobSrv {
                             plugin.api.handle,
                             user_id,
                             sch.handle(),
-                            machine_name.as_ptr() as *mut i8,
-                            machine_json.as_ptr() as *mut i8,
+                            machine_name.as_ptr() as *mut std::ffi::c_char,
+                            machine_json.as_ptr() as *mut std::ffi::c_char,
                         )
                     };
                     if let Err(e) = sch.add_machine(handle) {

@@ -180,6 +180,11 @@ impl Ledger {
         }
     }
 
+    /// All that has filled of the bot's orders, bought and sold added up.
+    fn filled(&self, run: u32, incarnation: u64) -> f64 {
+        self.orders.range((run, incarnation, 0)..=(run, incarnation, u64::MAX)).fold(0.0, |a, (_, r)| a + r.view.filled)
+    }
+
     /// What the bot holds of `symbol` through its own orders, less what it is already selling.
     fn free_to_sell(&self, run: u32, incarnation: u64, symbol: &str) -> f64 {
         self.orders
@@ -299,8 +304,8 @@ impl Service {
         }
         match req {
             OrderReq::Attach { run, user, connection, fresh, holder } => self.attach(run, user, connection, fresh, &holder),
-            OrderReq::Place { run, epoch, seq, symbol, buy, qty, wait_ms } => {
-                self.place(run, epoch, seq, symbol, buy, qty, Duration::from_millis(wait_ms).min(MAX_WAIT))
+            OrderReq::Place { run, epoch, seq, symbol, buy, qty, applied, wait_ms } => {
+                self.place(run, epoch, seq, symbol, buy, qty, applied, Duration::from_millis(wait_ms).min(MAX_WAIT))
             }
             OrderReq::Orders { run, epoch, from_seq } => {
                 let ledger = self.ledger();
@@ -340,7 +345,7 @@ impl Service {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn place(&self, run: u32, epoch: u64, seq: u64, symbol: String, buy: bool, qty: f64, wait: Duration) -> OrderRep {
+    fn place(&self, run: u32, epoch: u64, seq: u64, symbol: String, buy: bool, qty: f64, applied: f64, wait: Duration) -> OrderRep {
         if !(qty.is_finite() && qty > 0.0) || symbol.is_empty() || symbol.len() > 32 || !symbol.chars().all(|c| c.is_ascii_alphanumeric() || ".-/".contains(c)) {
             return refused("an order needs a symbol and a positive quantity");
         }
@@ -362,6 +367,10 @@ impl Service {
             let working = ledger.orders.range((run, bot.incarnation, 0)..=(run, bot.incarnation, u64::MAX)).find(|(_, r)| r.view.symbol == symbol && !r.view.done());
             if let Some((_, r)) = working {
                 return refused(format!("an order for {symbol} is already {} (number {})", r.view.state, r.view.seq));
+            }
+            // A fill the bot hasn't been told of yet would make it order the same thing again.
+            if ledger.filled(run, bot.incarnation) > applied + 1e-6 {
+                return refused("an earlier order's fill has not reached the bot yet");
             }
             // Selling what the bot holds is always allowed, whatever else is wrong.
             if buy && self.kill.is_tripped() {
