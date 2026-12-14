@@ -8,7 +8,7 @@ OUT="${2:?usage: bundle.sh <build folder> <output.tar.gz>}"
 stage="$(mktemp -d)"; trap 'rm -rf "$stage"' EXIT
 
 mkdir -p "$stage/bin"
-for b in ezt-studio compile srvman datasrv codesrv jobsrv ezt-db cli; do
+for b in ezt-studio compile srvman datasrv codesrv jobsrv ezt-db cli ordersrv; do
     cp "$BIN/$b" "$stage/bin/"
 done
 # The C++ runtime is compiled on the server, once per strategy; only the sources travel.

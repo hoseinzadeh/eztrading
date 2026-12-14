@@ -34,6 +34,8 @@ struct Book {
     double cash = 0;
     bool tracked = false;
     bool warned = false;
+    /// Orders go to a real brokerage account: the host places them (see `ezt_set_order_hook`).
+    bool brokered = false;
 
     void open(double capital) {
         std::lock_guard<std::mutex> lock(m);
@@ -56,6 +58,12 @@ void note_change(const Book &book, const std::string &sym, double shares, double
 /// Tell the host about a fill (see `ezt_set_fill_hook`).
 void report_fill(unsigned run, const std::string &sym, double shares, double price, int64_t ts);
 void warn(const std::string &text);
+/// A trade this brokered bot made before it was restarted, which its saved state doesn't have:
+/// taken as the outcome of this order (false: there is none).
+bool take_replay(const std::string &sym, bool buy, double &filled, double &price);
+/// Places a brokered bot's order. `wanted` shares were asked for, `allowed` is what its cash or
+/// holding covers. True if `filled` shares traded at `price`.
+bool place_order(const std::string &sym, bool buy, double wanted, double allowed, double &filled, double &price);
 }
 
 class Account {

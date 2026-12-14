@@ -2005,7 +2005,7 @@ async function submitClusterDeploy(ev) {
   steps.textContent = '';
   try {
     const barSecs = $('cl-barsecs').value;
-    const { task } = await api('POST', '/api/cluster/deploy', { user: Number($('cl-user').value), name: $('cl-name').value.trim(), source: editor.getValue(), machine: $('cl-machine').value, params, bar_seconds: barSecs ? Number(barSecs) : null, capital: $('cl-capital').value ? Number($('cl-capital').value) : null, ai_stopped: $('cl-ai-stopped').checked });
+    const { task } = await api('POST', '/api/cluster/deploy', { user: Number($('cl-user').value), name: $('cl-name').value.trim(), source: editor.getValue(), machine: $('cl-machine').value, params, bar_seconds: barSecs ? Number(barSecs) : null, capital: $('cl-capital').value ? Number($('cl-capital').value) : null, ai_stopped: $('cl-ai-stopped').checked, broker: $('cl-broker').value.trim() || null, fresh: $('cl-fresh').checked });
     for (;;) {
       const t = await api('GET', `/api/cluster/tasks/${task}`);
       steps.textContent = '';

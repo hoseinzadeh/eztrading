@@ -164,6 +164,8 @@ pub trait Store: Send {
     /// Store a launched bot (its `id` and `plugin_name` are ignored) and return the new id.
     fn add_bot(&mut self, bot: &StoredBot) -> DbResult<RunId>;
     fn remove_bot(&mut self, id: RunId) -> DbResult<()>;
+    /// Change the machine (and so the parameters) a stored bot is started with.
+    fn update_bot(&mut self, id: RunId, machine: &str) -> DbResult<()>;
     fn bot(&mut self, id: RunId) -> DbResult<Option<StoredBot>>;
     /// The plugins that have bots stored for this job server.
     fn bot_plugins(&mut self, server: Option<i64>) -> DbResult<Vec<PluginId>>;

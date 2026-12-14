@@ -101,6 +101,7 @@ by_plugin = "SELECT user_id, expire FROM {subscriptions} WHERE plugin_id = :plug
 insert = """INSERT INTO {bots} (user_id, plugin_id, machine, server_id)
             VALUES (:user_id, :plugin_id, :machine, :server_id)"""
 delete = "DELETE FROM {bots} WHERE id = :id"
+update = "UPDATE {bots} SET machine = :machine WHERE id = :id"
 by_id = "SELECT id, user_id, plugin_id, machine, server_id FROM {bots} WHERE id = :id"
 plugins_for_server = "SELECT DISTINCT plugin_id FROM {bots} WHERE server_id <=> :server_id"
 for_plugin_server = """SELECT id, user_id, plugin_id, machine, server_id FROM {bots}

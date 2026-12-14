@@ -277,7 +277,8 @@ impl CommandInterface for SrvManCI {
                 .add(Arg::new_int("--user", None))
                 .add(Arg::new_str("--set", None))
                 .add(Arg::new_int("--bar", None))
-                .add(Arg::new("--no-ai")),
+                .add(Arg::new("--no-ai"))
+                .add(Arg::new_str("--broker", None)),
             |args, term, _| {
                 if let Some((Value::Str(Some(m)), _)) = args.get("") {
                     if let Some((Value::Int(Some(u)), _)) = args.get("--user") {
@@ -302,6 +303,11 @@ impl CommandInterface for SrvManCI {
                                     _ => None,
                                 },
                                 ai_stopped: args.get("--no-ai").is_some(),
+                                // --broker name: place real orders on that account of the order server
+                                broker: match args.get("--broker") {
+                                    Some((Value::Str(Some(b)), _)) => Some(b.clone()),
+                                    _ => None,
+                                },
                                 ..Default::default()
                             };
                             options.check().map_err(|e| failed!(e))?;

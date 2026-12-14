@@ -124,6 +124,7 @@ Requirements and caveats you should know about before trying:
   assume a Unix system; `compile` itself is portable.
 * **SSH.** srvman starts the other servers over SSH, so key-based login to the
   configured user and host must work (also for `localhost`).
+* [docs/orders.md](docs/orders.md): real orders from cluster bots, through the order server.
 * [docs/cluster.md](docs/cluster.md) has the full setup, how to use the cluster
   from the CLI and Studio (`--srvman`), and what was and was not tested.
 

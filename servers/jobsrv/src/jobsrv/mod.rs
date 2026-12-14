@@ -16,6 +16,7 @@ use std::{collections::{HashMap, HashSet}, fs::OpenOptions, io::Write, net::Sock
 
 pub mod ai;
 mod logs;
+pub mod orders;
 mod perf;
 pub mod state;
 pub mod sch;
@@ -44,6 +45,9 @@ pub struct Run {
     ai: RunAi,
 }
 
+/// How long until a bot that could not be started is tried again.
+const RETRY_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub struct JobSrv {
     pub api: Container<SchApi>,
     schedulers: Vec<Scheduler>,
@@ -60,6 +64,9 @@ pub struct JobSrv {
     ai: AiHost,
     /// Where bot performance records are kept.
     db_config: DbConfig,
+    /// Plugins with a bot that could not be started, and when to try again.
+    waiting: HashSet<PluginId>,
+    retried: std::time::Instant,
 }
 
 unsafe impl Send for JobSrv {}
@@ -107,6 +114,8 @@ impl JobSrv {
             server_id,
             ai,
             db_config: perf_db,
+            waiting: HashSet::new(),
+            retried: std::time::Instant::now(),
         })
     }
 
@@ -151,13 +160,8 @@ impl JobSrv {
         plugin_id: u32,
         force_download: bool,
     ) -> Result<&mut Plugin, Status> {
-        if let Some(plugin) = self.plugins.get_mut(&plugin_id) {
-            if !force_download {
-                return Ok(self.plugins.get_mut(&plugin_id).unwrap());
-            }
-            if !plugin.active_users.is_empty() {
-                return Err(failed!(format!("Plugin {plugin_id} is being used by {} users.", plugin.active_users.len())));
-            }
+        if !force_download && self.plugins.contains_key(&plugin_id) {
+            return Ok(self.plugins.get_mut(&plugin_id).unwrap());
         }
         // Every load writes a new file: overwriting a library that is mapped into this process
         // crashes it (SIGBUS), and a rebuilt plugin has to replace the one that is loaded.
@@ -166,7 +170,6 @@ impl JobSrv {
         let mut lib_path = format!("{dir}/plugin_{plugin_id}_{stamp}{}", dylib_file_extension());
         println!("Downloading plugin from {lib_path} ...");
         let name = self.download_dylib(&lib_path, plugin_id, true)?;
-        let previous = self.plugins.remove(&plugin_id);
         lib_path += "\0";
         let mut api = PluginAPI::new();
         let hooks;
@@ -190,11 +193,16 @@ impl JobSrv {
                 api.cnt = self.api.get_contents(&api);
             } else {
                 eprintln!("Plugin load failed");
-                if let Some(p) = previous {
-                    self.plugins.insert(plugin_id, p);
-                }
                 return Err(failed!(format!("Plugin {plugin_id} could not be loaded")));
             }
+        }
+        // Running bots move to the new version and keep their state. Nothing is touched unless
+        // every one of them can.
+        let running: Vec<u32> = self.runs.iter().filter(|(_, r)| r.plugin_id == plugin_id).map(|(id, _)| *id).collect();
+        self.can_upgrade(&running, &api, &hooks)?;
+        for run_id in running {
+            println!("Upgrading bot {run_id} to the new version of plugin {plugin_id}");
+            self.stop_running(run_id, false)?;
         }
         // the previous copy stays mapped (its machines are stopped), but its file is no longer needed
         if let Ok(rd) = std::fs::read_dir(&dir) {
@@ -209,6 +217,43 @@ impl JobSrv {
         self.plugins.insert(plugin_id, Plugin { api, name, active_users: HashSet::new(), hooks });
         self.restore_bots(plugin_id);
         Ok(self.plugins.get_mut(&plugin_id).unwrap())
+    }
+
+    /// Whether each of these running bots can carry on with a newly built version.
+    fn can_upgrade(&mut self, running: &[u32], api: &PluginAPI, hooks: &EngineHooks) -> Result<(), Status> {
+        for &run_id in running {
+            let stored = self.db.bot(run_id)?.ok_or_else(|| failed!(format!("Bot {run_id} is not stored")))?;
+            let old: Machine = serde_json::from_str(&stored.machine).map_err(|e| failed!(format!("Bot {run_id}: {e}")))?;
+            let refuse = |why: String| Err(failed!(format!("Bot {run_id} can't move to the new version: {why}. Nothing was changed")));
+            let Some(new) = api.machines().iter().find(|m| m.name == old.name) else {
+                return refuse(format!("it has no machine `{}`", old.name));
+            };
+            if let Some(p) = old.params.iter().find(|p| !new.params.iter().any(|n| n.id == p.id && n.r#type == p.r#type)) {
+                return refuse(format!("the parameter `{}` is gone or has another type", p.id));
+            }
+            if hooks.state().is_none() || (self.runs[&run_id].options.broker.is_some() && hooks.orders().is_none()) {
+                return refuse("it was built for an older runtime".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Change what a running bot is started with next time.
+    fn change(&mut self, run_id: u32, machine: &Machine, options: &BotOptions) -> Result<(), Status> {
+        options.check().map_err(|e| failed!(e))?;
+        let Some(run) = self.runs.get_mut(&run_id) else {
+            return Err(failed!(format!("No bot {run_id} is running on this server")));
+        };
+        if options.broker != run.options.broker || options.capital() != run.options.capital() {
+            return Err(failed!("A running bot's account and starting money can't be changed: stop it and start another"));
+        }
+        if run.machine_name.trim_end_matches('\0') != machine.name {
+            return Err(failed!(format!("Bot {run_id} runs another machine")));
+        }
+        self.db.update_bot(run_id, &convert!(serde_json::to_string(machine))?)?;
+        options.save(self.db.as_mut(), run_id)?;
+        run.options = options.clone();
+        Ok(())
     }
 
     /// After a restart: load the plugins of the bots stored for this server and start them again.
@@ -250,12 +295,15 @@ impl JobSrv {
                 BotOptions::default()
             });
             match serde_json::from_str::<Machine>(&json) {
-                Ok(machine) => match self.relaunch(&machine, user_id, run_id, &options) {
+                Ok(machine) => match self.relaunch(&machine, user_id, run_id, &options, false) {
                     Ok(_) => {
                         println!("Restored bot {run_id} ({}) for user {user_id}", machine.name);
                         self.listen_to(&machine);
                     }
-                    Err(e) => eprintln!("Could not restore bot {run_id}: {e}"),
+                    Err(e) => {
+                        eprintln!("Could not restore bot {run_id} (it will be tried again): {e}");
+                        self.waiting.insert(plugin_id);
+                    }
                 },
                 Err(e) => eprintln!("Could not read bot {run_id}: {e}"),
             }
@@ -326,7 +374,7 @@ impl JobSrv {
     }
 
     /// Launch a machine without saving it to the database (loading) and return the scheduler index
-    pub fn relaunch(&mut self, machine: &Machine, user_id: u32, run_id: u32, options: &BotOptions) -> Result<usize, Status> {
+    pub fn relaunch(&mut self, machine: &Machine, user_id: u32, run_id: u32, options: &BotOptions, fresh: bool) -> Result<usize, Status> {
         if self.schedulers.is_empty() {
             Err(failed!("No scheduler is running"))
         } else if let Some((_, plugin_id)) = self.machines().get(&machine.name) {
@@ -348,10 +396,40 @@ impl JobSrv {
                     plugin.hooks.number(run_id);
                     plugin.hooks.capital(options.capital());
                     let saving = plugin.hooks.state();
-                    match saving {
-                        Some(hooks) if state::restore(&self.db_config, run_id, hooks) => println!("Bot {run_id} carries on from its saved state"),
-                        Some(_) => {}
-                        None => println!("Bot {run_id}: built before state was saved, so it starts fresh after a restart (deploy it again to change that)"),
+                    let trading = match &options.broker {
+                        Some(connection) => match (plugin.hooks.orders(), saving) {
+                            (_, _) if !orders::available() => return Err(failed!("This job server has no order server, so it can't run a bot with a brokerage account")),
+                            (Some(hooks), Some(_)) => Some((connection, hooks)),
+                            _ => return Err(failed!("The strategy was built before bots could place real orders: build it again")),
+                        },
+                        None => None,
+                    };
+                    let restored = match saving {
+                        Some(hooks) => match state::restore(&self.db_config, run_id, hooks) {
+                            Ok(r) => Some((hooks, r)),
+                            // Without knowing what it holds, a bot with real money must not start.
+                            Err(e) => {
+                                state::forget(run_id, false);
+                                return Err(failed!(format!("Bot {run_id}: {e}"), ErrorCode::Database));
+                            }
+                        },
+                        None => {
+                            println!("Bot {run_id}: built before state was saved, so it starts fresh after a restart (deploy it again to change that)");
+                            None
+                        }
+                    };
+                    let saved_state = restored.as_ref().and_then(|(_, r)| r.state.as_deref());
+                    if let Some((connection, hooks)) = trading {
+                        let record = restored.as_ref().and_then(|(_, r)| r.orders.clone());
+                        if let Err(e) = orders::attach(run_id, user_id, connection, fresh, record, hooks) {
+                            state::forget(run_id, false);
+                            return Err(failed!(format!("Bot {run_id}: {e}")));
+                        }
+                        unsafe { (hooks.next_brokered)(1) };
+                    }
+                    if let (Some(hooks), Some(state)) = (saving, saved_state) {
+                        state::give(hooks, state);
+                        println!("Bot {run_id} carries on from its saved state");
                     }
                     let handle = unsafe {
                         self.api.launch_machine(
@@ -364,12 +442,14 @@ impl JobSrv {
                     };
                     if let Err(e) = sch.add_machine(handle) {
                         state::forget(run_id, false);
+                        orders::forget(run_id);
                         self.ai.retire(ai);
                         return Err(e);
                     }
                     if saving.is_some() {
                         state::watch(run_id, handle);
                     }
+                    orders::watch(run_id, handle);
                     if let Some(book) = plugin.hooks.book().filter(|_| plugin.hooks.tracks_accounts()) {
                         perf::start(&self.db_config, run_id, user_id, &plugin.name, machine.name.as_str(), options.capital(), handle, book);
                     }
@@ -426,26 +506,28 @@ impl JobSrv {
             let _ = self.db.rollback();
             return Err(e);
         }
-        match self.relaunch(machine, user_id, run_id, options) {
+        // Stored before it starts, with no transaction held: the order server writes to the same
+        // database while the bot is starting. A bot that can't start is removed again.
+        self.db.commit()?;
+        match self.relaunch(machine, user_id, run_id, options, true) {
             Ok(idx) => {
-                if let Err(e) = self.db.commit() {
-                    // The bot runs but isn't stored: stop it rather than lose it at the next restart.
-                    let _ = self.stop_running(run_id);
-                    return Err(e);
-                }
                 self.listen_to(machine);
                 Ok(idx)
             }
             Err(e) => {
-                self.db.rollback()?;
+                self.db.remove_bot(run_id)?;
+                BotOptions::remove(self.db.as_mut(), run_id)?;
                 Err(e)
             }
         }
     }
 
     pub fn stop(&mut self, run_id: u32) -> Result<(), Status> {
+        if !self.runs.contains_key(&run_id) {
+            return Err(failed!(format!("No bot {run_id} is running on this server")));
+        }
+        self.stop_running(run_id, true)?;
         state::forget(run_id, true);
-        self.stop_running(run_id)?;
         self.db.remove_bot(run_id)?;
         BotOptions::remove(self.db.as_mut(), run_id)
     }
@@ -468,8 +550,9 @@ impl JobSrv {
         Ok(())
     }
 
-    /// Stop a bot without touching the database.
-    fn stop_running(&mut self, run_id: u32) -> Result<(), Status> {
+    /// Stop a running bot, leaving what is stored of it. `for_good`: it will not be started again,
+    /// so its working orders are cancelled.
+    fn stop_running(&mut self, run_id: u32, for_good: bool) -> Result<(), Status> {
         let Some(run) = self.runs.remove(&run_id) else {
             return Err(failed!(format!("No bot {run_id} is running on this server")));
         };
@@ -479,7 +562,14 @@ impl JobSrv {
                 eprintln!("Bot {run_id} did not finish its trade in time; it may be missing from its history");
             }
         }
+        if for_good {
+            orders::close(run_id);
+        } else {
+            // What it holds now is what the next version starts with.
+            state::flush(true);
+        }
         state::forget(run_id, false);
+        orders::forget(run_id);
         perf::finish(&self.db_config, run_id);
         println!("Stopping bot {run_id} for user {} (machine {} from plugin {})", run.user_id, run.machine_name.trim_end_matches('\0'), run.plugin_id);
         unsafe { self.api.stop_machine(run.handle) };
@@ -613,6 +703,12 @@ impl Server for JobSrv {
                 }
             }
             JobSrvReq::Update(sym, t) => {
+                if !self.waiting.is_empty() && self.retried.elapsed() >= RETRY_EVERY {
+                    self.retried = std::time::Instant::now();
+                    for plugin in std::mem::take(&mut self.waiting) {
+                        self.restore_bots(plugin);
+                    }
+                }
                 self.push_ticker(sym, t);
                 Ok(JobSrvRep::Successful)
             }
@@ -641,6 +737,10 @@ impl Server for JobSrv {
                     Err(JobSrvError::Err(failed!(format!("No bot {run_id} is running on this server"))))
                 }
             }
+            JobSrvReq::Change(run_id, machine, options) => match self.change(*run_id, machine, options) {
+                Ok(_) => Ok(JobSrvRep::Successful),
+                Err(e) => Err(JobSrvError::Err(e)),
+            },
             JobSrvReq::Stop(run_id) => match self.stop(*run_id) {
                 Ok(_) => Ok(JobSrvRep::Successful),
                 Err(e) => Err(JobSrvError::Err(e)),

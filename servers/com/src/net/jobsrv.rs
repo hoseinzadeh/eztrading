@@ -81,6 +81,10 @@ pub enum JobSrvReq {
 
     /// What a running bot printed lately
     BotLog(RunId),
+
+    /// Change what a running bot is started with: it takes effect when its plugin is loaded
+    /// again, and the bot keeps its state. Its account and starting money can't be changed.
+    Change(RunId, Machine, BotOptions),
 }
 
 /// Per-bot settings a job server applies when it starts a bot, and again after a restart.
@@ -95,6 +99,10 @@ pub struct BotOptions {
     /// The money the bot's account starts with (`None`: [`BotOptions::DEFAULT_CAPITAL`]).
     #[serde(default)]
     pub capital: Option<f64>,
+    /// The order server's account this bot trades on with real orders (`None`: a simulated
+    /// account).
+    #[serde(default)]
+    pub broker: Option<String>,
 }
 
 impl BotOptions {
@@ -237,7 +245,7 @@ mod tests {
     fn bot_options_are_kept_with_the_bot() {
         let mut db = crate::db::open(&crate::db::DbConfig::from_url("sqlite::memory:").unwrap()).unwrap();
         assert_eq!(BotOptions::load(&mut *db, 4).unwrap(), BotOptions::default());
-        let o = BotOptions { bar_seconds: Some(60.0), ai_stopped: true, capital: Some(5000.0) };
+        let o = BotOptions { bar_seconds: Some(60.0), ai_stopped: true, capital: Some(5000.0), broker: Some("paper".into()) };
         o.save(&mut *db, 4).unwrap();
         assert_eq!(BotOptions::load(&mut *db, 4).unwrap(), o);
         assert_eq!(BotOptions::load(&mut *db, 5).unwrap(), BotOptions::default());

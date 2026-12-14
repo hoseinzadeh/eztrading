@@ -5,6 +5,8 @@
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
+#include <set>
+#include <vector>
 #include <utils.h>
 #include <sig.h>
 #include <ticker.h>
@@ -129,6 +131,24 @@ namespace sml {
         /// Called before an order: false if the bot is being stopped, or the wake has run too
         /// long. A stop waits for a wake that has ordered to commit.
         bool begin_order();
+        /// A brokered order that filled outside the wake that placed it: puts it on the account
+        /// and has the host keep the state.
+        void apply_fill(const std::string &sym, double shares, double price);
+        /// A trade made before a restart that the saved state doesn't have.
+        struct Replay {
+            unsigned long long id;
+            std::string sym;
+            double shares, price;
+        };
+        /// The bot's next order like it is taken to be that trade.
+        void add_replay(const Replay &r);
+        bool take_replay(const std::string &sym, bool buy, double &filled, double &price);
+    private:
+        void settle_replays(const std::string &key);
+        std::mutex replay_m_;
+        std::vector<Replay> replays_;
+        std::set<std::string> unwoken_, woken_;
+    public:
         /// Refuses further orders and waits for those under way to be committed. False if one
         /// is still not committed after `wait`.
         bool halt(std::chrono::milliseconds wait);
@@ -170,6 +190,21 @@ void ezt_history_save(void (*write)(void *ctx, const char *s, size_t n), void *c
 void ezt_history_load(const char *text);
 /// The starting capital of the next machine built on this thread (see `ezt_next_run_id`).
 void ezt_next_capital(double capital);
+/// Who places brokered bots' orders: (ctx, bot number, symbol, buy, shares asked for, shares its
+/// cash or holding covers, shares traded, price). Returns as `sml::place_order` does. It is
+/// called on the bot's thread and may block.
+void ezt_set_order_hook(int (*fn)(void *ctx, unsigned run, const char *sym, int buy, double wanted, double allowed, double *filled, double *price), void *ctx);
+/// Whether the next machine built on this thread places real orders.
+void ezt_next_brokered(int brokered);
+/// A trade (shares bought, negative: sold) the next machine built on this thread made after its
+/// saved state was written; `id` is handed to the replayed hook once it is on the account.
+void ezt_next_replay(unsigned long long id, const char *sym, double shares, double price);
+/// The same for a running bot: an order from before its restart that filled since.
+void ezt_machine_replay(sml::machine *m, unsigned long long id, const char *sym, double shares, double price);
+/// Told on the bot's thread, before the state with it is saved.
+void ezt_set_replayed_hook(void (*fn)(void *ctx, unsigned run, unsigned long long id), void *ctx);
+/// A trade of a running bot that filled outside the wake that ordered it.
+void ezt_machine_fill(sml::machine *m, const char *sym, double shares, double price);
 /// Called for every fill of a tracked bot: (ctx, bot number, symbol, shares (negative: sold), price, bar time).
 void ezt_set_fill_hook(void (*fn)(void *ctx, unsigned run, const char *sym, double shares, double price, long long ts), void *ctx);
 }

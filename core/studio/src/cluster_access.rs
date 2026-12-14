@@ -137,7 +137,7 @@ mod tests {
 
     #[test]
     fn others_deploy_only_as_themselves_with_ai_stopped() {
-        let ask = || DeployRequest { user: 1, name: "x".into(), source: String::new(), machine: "M".into(), params: Default::default(), bar_seconds: None, ai_stopped: false, capital: None };
+        let ask = || DeployRequest { user: 1, name: "x".into(), source: String::new(), machine: "M".into(), params: Default::default(), bar_seconds: None, ai_stopped: false, capital: None, broker: None, fresh: false };
         let r = Viewer::User(7).restrict(ask());
         assert_eq!((r.user, r.ai_stopped), (7, true));
         let r = Viewer::Admin.restrict(ask());

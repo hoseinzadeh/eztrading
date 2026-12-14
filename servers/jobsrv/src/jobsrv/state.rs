@@ -7,6 +7,7 @@
 //! variables alone, and the price history, are written by a background thread, only when they
 //! differ from what was written last. See `package/inc/snapshot.h`.
 
+use super::orders;
 use com::db::{transaction, DbConfig, DbResult, Store};
 use com::perf::{Perf, KIND as PERF_KIND};
 use serde_json::{json, Value};
@@ -48,8 +49,10 @@ pub struct StateHooks {
 /// the same, and nothing else would change.
 pub trait StateStore: Send {
     fn load(&mut self, kind: &str, run: u32) -> DbResult<Option<String>>;
-    /// Writes a bot's state and, after a trade, its performance record: both or neither.
-    fn save(&mut self, run: u32, state: &str, perf: Option<&Perf>) -> DbResult<()>;
+    /// Writes a bot's state, the record of the orders it includes and, after a trade, its
+    /// performance record: all or none.
+    fn save(&mut self, run: u32, state: &str, orders: Option<&Value>, perf: Option<&Perf>) -> DbResult<()>;
+    fn load_orders(&mut self, run: u32) -> DbResult<Option<Value>>;
     fn save_history(&mut self, run: u32, history: &str) -> DbResult<()>;
     fn delete(&mut self, run: u32) -> DbResult<()>;
 }
@@ -62,11 +65,18 @@ impl StateStore for DbStates {
         Ok(record.and_then(|r| r.body.get("text").and_then(Value::as_str).map(str::to_owned)))
     }
 
-    fn save(&mut self, run: u32, state: &str, perf: Option<&Perf>) -> DbResult<()> {
+    fn load_orders(&mut self, run: u32) -> DbResult<Option<Value>> {
+        Ok(self.0.config_get(orders::KIND, &run.to_string())?.map(|r| r.body))
+    }
+
+    fn save(&mut self, run: u32, state: &str, orders: Option<&Value>, perf: Option<&Perf>) -> DbResult<()> {
         let body = json!({ "text": state });
         let perf = perf.and_then(|p| serde_json::to_value(p).ok().map(|body| (p.name(), body)));
         transaction(self.0.as_mut(), |db| {
             db.config_put(KIND, &run.to_string(), &body, None)?;
+            if let Some(orders) = orders {
+                db.config_put(orders::KIND, &run.to_string(), orders, None)?;
+            }
             if let Some((name, body)) = &perf {
                 db.config_put(PERF_KIND, name, body, None)?;
             }
@@ -80,6 +90,7 @@ impl StateStore for DbStates {
 
     fn delete(&mut self, run: u32) -> DbResult<()> {
         self.0.config_delete(KIND, &run.to_string())?;
+        self.0.config_delete(orders::KIND, &run.to_string())?;
         self.0.config_delete(HISTORY_KIND, &run.to_string()).map(|_| ())
     }
 }
@@ -125,26 +136,37 @@ unsafe extern "C" fn collect(ctx: *mut c_void, s: *const c_char, n: usize) {
 
 /// Before launching bot `run`: hands its saved state to the machine the plugin builds next on
 /// this thread, and gets ready to keep what that machine reports. `true` if there was a state.
-pub fn restore(cfg: &DbConfig, run: u32, hooks: StateHooks) -> bool {
+/// An error means the state could not be read: whether there is one is not known.
+pub fn restore(cfg: &DbConfig, run: u32, hooks: StateHooks) -> Result<Restored, String> {
     CONFIG.get_or_init(|| cfg.clone());
     bots().insert(run, Entry { machine: std::ptr::null_mut(), hooks, seen_version: 0, state: String::new(), history: String::new(), history_at: Instant::now() });
-    let (state, history) = {
+    let (state, orders, history) = {
         let mut store = store();
-        let Some(store) = store.as_mut() else { return false };
-        let mut load = |kind| {
-            store.load(kind, run).unwrap_or_else(|e| {
-                eprintln!("Could not read the state of bot {run}: {e}");
-                None
-            })
-        };
-        (load(KIND), load(HISTORY_KIND))
+        let store = store.as_mut().ok_or("the database can't be opened")?;
+        let failed = |e| format!("could not read its state: {e}");
+        let history = store.load(HISTORY_KIND, run).unwrap_or_else(|e| {
+            eprintln!("Could not read the price history of bot {run}: {e}");
+            None
+        });
+        (store.load(KIND, run).map_err(failed)?, store.load_orders(run).map_err(failed)?, history)
     };
     if let Some(history) = history.and_then(|s| CString::new(s).ok()) {
         unsafe { (hooks.history_load)(history.as_ptr()) };
     }
-    let Some(state) = state.and_then(|s| CString::new(s).ok()) else { return false };
-    unsafe { (hooks.next)(state.as_ptr()) };
-    true
+    Ok(Restored { state, orders })
+}
+
+/// What was saved of a bot.
+pub struct Restored {
+    pub state: Option<String>,
+    pub orders: Option<Value>,
+}
+
+/// Hands a saved state to the machine the plugin builds next on this thread.
+pub fn give(hooks: StateHooks, state: &str) {
+    if let Ok(state) = CString::new(state) {
+        unsafe { (hooks.next)(state.as_ptr()) };
+    }
 }
 
 /// Starts saving a running bot. `machine` must stay valid until [`forget`] returns.
@@ -186,6 +208,7 @@ pub unsafe extern "C" fn saved(_ctx: *mut c_void, run: u32, state: *const c_char
         return;
     }
     let state = CStr::from_ptr(state).to_string_lossy();
+    let orders = orders::with_state(run);
     let mut bots = bots();
     // A bot that is being stopped keeps no state, but its trades still happened.
     let entry = bots.get_mut(&run);
@@ -196,14 +219,19 @@ pub unsafe extern "C" fn saved(_ctx: *mut c_void, run: u32, state: *const c_char
             return true;
         }
         let mut store = store();
-        let Some(store) = store.as_mut() else { return false };
-        match store.save(run, &state, perf) {
+        let Some(store) = store.as_mut() else {
+            orders::set_unsaved(run, true);
+            return false;
+        };
+        match store.save(run, &state, orders.as_ref(), perf) {
             Ok(()) => {
                 entry.state = state.to_string();
+                orders::set_unsaved(run, false);
                 true
             }
             Err(e) => {
                 eprintln!("Could not save the state of bot {run}: {e}");
+                orders::set_unsaved(run, true);
                 false
             }
         }
@@ -224,17 +252,25 @@ pub fn flush(all: bool) {
         if version == 0 {
             continue;
         }
-        if version != e.seen_version {
+        // After a failed save the bot orders nothing until one works.
+        let retry = orders::is_unsaved(*run);
+        if version != e.seen_version || retry {
             let mut state = String::new();
             if unsafe { (e.hooks.snapshot)(e.machine, Some(collect), &mut state as *mut String as *mut c_void) } == 0 {
                 continue;
             }
-            if state == e.state {
+            if state == e.state && !retry {
                 e.seen_version = version;
             } else if let Some(store) = store().as_mut() {
-                match store.save(*run, &state, None) {
-                    Ok(()) => (e.state, e.seen_version) = (state, version),
-                    Err(err) => eprintln!("Could not save the state of bot {run}: {err}"),
+                match store.save(*run, &state, orders::record(*run).as_ref(), None) {
+                    Ok(()) => {
+                        (e.state, e.seen_version) = (state, version);
+                        orders::set_unsaved(*run, false);
+                    }
+                    Err(err) => {
+                        eprintln!("Could not save the state of bot {run}: {err}");
+                        orders::set_unsaved(*run, true);
+                    }
                 }
             }
         }
@@ -273,7 +309,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = DbConfig::from_url(&format!("sqlite://{}/ez.db", dir.path().display())).unwrap().normalized().unwrap();
         let hooks = StateHooks { next: no_next, snapshot: no_snapshot, history_save: no_history, history_load: no_next };
-        assert!(!restore(&cfg, 77, hooks), "a new bot has no state");
+        assert!(restore(&cfg, 77, hooks).unwrap().state.is_none(), "a new bot has no state");
         perf::start(&cfg, 77, 1, "plugin", "M", 1000.0, std::ptr::null_mut(), no_book);
 
         let mut db = com::db::open(&cfg).unwrap();

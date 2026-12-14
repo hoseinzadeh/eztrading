@@ -235,6 +235,10 @@ pub struct JobServer {
     pub env: HashMap<String, String>,
     /// How long one wake-up of a strategy process may run, in milliseconds (0: no limit).
     pub job_deadline_ms: Option<u64>,
+    /// The order server, for bots with a brokerage account (`host:port`), and the file on this
+    /// job server's machine holding its token.
+    pub ordersrv: Option<String>,
+    pub order_token_file: Option<String>,
 
     #[serde(skip)]
     conn: Arc<Mutex<Option<Connection>>>,
@@ -435,6 +439,12 @@ impl SrvMan {
             }
             if let Some(ms) = jobsrv.job_deadline_ms {
                 args.push(format!("--job-deadline-ms {ms}"));
+            }
+            if let Some(addr) = &jobsrv.ordersrv {
+                args.push(format!("--ordersrv {addr}"));
+            }
+            if let Some(file) = &jobsrv.order_token_file {
+                args.push(format!("--order-token-file {file}"));
             }
             srvman.add(RemoteServer::new(
                 &format!("jobsrv-{id}"),
@@ -909,6 +919,11 @@ impl Server for SrvMan {
             SrvManReq::Stop(run_id) => {
                 let conn = self.bot_server(*run_id)?;
                 Self::jobsrv_request(conn, 0, JobSrvReq::Stop(*run_id))
+            }
+            SrvManReq::Change(run_id, machine, options) => {
+                options.check().map_err(|e| SrvManError::Err(failed!(e)))?;
+                let conn = self.bot_server(*run_id)?;
+                Self::jobsrv_request(conn, 0, JobSrvReq::Change(*run_id, machine.clone(), options.clone()))
             }
             SrvManReq::Shutdown => Err(SrvManError::Shutdown),
             SrvManReq::Subscribe(user_id, plugin_id, renew, expire) => {

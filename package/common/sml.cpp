@@ -34,6 +34,10 @@ struct Hooks {
     void *fill_ctx = nullptr;
     void (*saved)(void *, unsigned, const char *) = nullptr;
     void *saved_ctx = nullptr;
+    int (*order)(void *, unsigned, const char *, int, double, double, double *, double *) = nullptr;
+    void *order_ctx = nullptr;
+    void (*replayed)(void *, unsigned, unsigned long long) = nullptr;
+    void *replayed_ctx = nullptr;
 };
 Hooks &hooks() {
     static Hooks h;
@@ -56,6 +60,9 @@ thread_local Pending pending;
 thread_local unsigned pending_run = 0;
 thread_local double pending_capital = 0;
 thread_local std::string pending_snapshot;
+thread_local bool pending_brokered = false;
+/// Trades of the next bot that happened after its saved state was written.
+thread_local std::vector<machine::Replay> pending_replays;
 /// What orders did to accounts during the wake running on this thread.
 struct Change {
     const Book *book;
@@ -81,6 +88,12 @@ machine::machine() {
         load_snapshot(pending_snapshot);
         pending_snapshot.clear();
     }
+    book_.brokered = pending_brokered;
+    pending_brokered = false;
+    replays_ = std::move(pending_replays);
+    pending_replays.clear();
+    for (auto &[key, entry] : restore_)
+        if (!key.empty()) unwoken_.insert(key);
     if (pending.set) {
         ask_ = pending.ask;
         ask_ctx_ = pending.ctx;
@@ -160,6 +173,7 @@ void machine::commit(const std::string &key, const snapshot::Writer &process) {
         }
     } done{*this};
     std::lock_guard<std::mutex> committing(commit_m_);
+    settle_replays(key);
     snapshot::Writer members;
     __save_members(members);
     bool durable = false;
@@ -193,6 +207,112 @@ void machine::commit(const std::string &key, const snapshot::Writer &process) {
         ctx = h.saved_ctx;
     }
     if (fn && run_id()) fn(ctx, run_id(), snapshot_text().c_str());
+}
+
+// The host is told that replay `id` is now on the account.
+static void replayed(unsigned run, unsigned long long id) {
+    auto &h = hooks();
+    void (*fn)(void *, unsigned, unsigned long long);
+    void *ctx;
+    {
+        std::lock_guard<std::mutex> lock(h.m);
+        fn = h.replayed;
+        ctx = h.replayed_ctx;
+    }
+    if (fn) fn(ctx, run, id);
+}
+
+bool machine::take_replay(const std::string &sym, bool buy, double &filled, double &price) {
+    unsigned long long id;
+    {
+        std::lock_guard<std::mutex> lock(replay_m_);
+        auto it = std::find_if(replays_.begin(), replays_.end(), [&](const Replay &r) { return r.sym == sym && (r.shares > 0) == buy; });
+        if (it == replays_.end()) return false;
+        id = it->id;
+        filled = std::abs(it->shares);
+        price = it->price;
+        replays_.erase(it);
+    }
+    replayed(run_id(), id);
+    return true;
+}
+
+void machine::add_replay(const Replay &r) {
+    std::lock_guard<std::mutex> lock(replay_m_);
+    replays_.push_back(r);
+}
+
+// Once every process has had the wake it would have re-run, what none of them ordered again is
+// put on the account as it is: it did happen.
+void machine::settle_replays(const std::string &key) {
+    std::vector<Replay> left;
+    {
+        std::lock_guard<std::mutex> lock(replay_m_);
+        if (!unwoken_.empty()) {
+            unwoken_.erase(key);
+            if (!unwoken_.empty()) return;
+        } else if (restore_.empty() && woken_.insert(key).second) {
+            // With nothing saved, which processes there are isn't known: one waking a second
+            // time says they have all had a turn.
+            return;
+        }
+        left.swap(replays_);
+    }
+    for (auto &r : left) {
+        {
+            std::lock_guard<std::mutex> lock(book_.m);
+            book_.positions[r.sym].shares += (float)r.shares;
+            book_.cash -= r.shares * r.price;
+        }
+        changes.push_back({&book_, r.sym, r.shares, -r.shares * r.price});
+        replayed(run_id(), r.id);
+        report_fill(run_id(), r.sym, r.shares, r.price, 0);
+    }
+}
+
+void machine::apply_fill(const std::string &sym, double shares, double price) {
+    std::lock_guard<std::mutex> committing(commit_m_);
+    {
+        std::lock_guard<std::mutex> lock(book_.m);
+        book_.positions[sym].shares += (float)shares;
+        book_.cash -= shares * price;
+    }
+    {
+        std::lock_guard<std::mutex> lock(snap_m_);
+        cash_ -= shares * price;
+        double &held = held_[sym];
+        held += shares;
+        if (std::abs(held) < 1e-9) held_.erase(sym);
+        snap_version_++;
+    }
+    report_fill(run_id(), sym, shares, price, 0);
+    auto &h = hooks();
+    void (*fn)(void *, unsigned, const char *);
+    void *ctx;
+    {
+        std::lock_guard<std::mutex> lock(h.m);
+        fn = h.saved;
+        ctx = h.saved_ctx;
+    }
+    if (fn && run_id()) fn(ctx, run_id(), snapshot_text().c_str());
+}
+
+bool take_replay(const std::string &sym, bool buy, double &filled, double &price) {
+    machine *m = machine::current();
+    return m && m->take_replay(sym, buy, filled, price);
+}
+
+bool place_order(const std::string &sym, bool buy, double wanted, double allowed, double &filled, double &price) {
+    auto &h = hooks();
+    int (*fn)(void *, unsigned, const char *, int, double, double, double *, double *);
+    void *ctx;
+    {
+        std::lock_guard<std::mutex> lock(h.m);
+        fn = h.order;
+        ctx = h.order_ctx;
+    }
+    // nothing to place it with: never pretend it traded
+    return fn && fn(ctx, current_run(), sym.c_str(), buy ? 1 : 0, wanted, allowed, &filled, &price) != 0;
 }
 
 std::string machine::snapshot_text() const {
@@ -1440,6 +1560,34 @@ extern "C" void ezt_set_saved_hook(void (*fn)(void *, unsigned, const char *), v
     std::lock_guard<std::mutex> lock(h.m);
     h.saved = fn;
     h.saved_ctx = ctx;
+}
+
+extern "C" void ezt_set_order_hook(int (*fn)(void *, unsigned, const char *, int, double, double, double *, double *), void *ctx) {
+    auto &h = sml::hooks();
+    std::lock_guard<std::mutex> lock(h.m);
+    h.order = fn;
+    h.order_ctx = ctx;
+}
+
+extern "C" void ezt_next_brokered(int brokered) { sml::pending_brokered = brokered != 0; }
+
+extern "C" void ezt_next_replay(unsigned long long id, const char *sym, double shares, double price) {
+    if (sym) sml::pending_replays.push_back({id, sym, shares, price});
+}
+
+extern "C" void ezt_machine_replay(sml::machine *m, unsigned long long id, const char *sym, double shares, double price) {
+    if (m && sym) m->add_replay({id, sym, shares, price});
+}
+
+extern "C" void ezt_set_replayed_hook(void (*fn)(void *, unsigned, unsigned long long), void *ctx) {
+    auto &h = sml::hooks();
+    std::lock_guard<std::mutex> lock(h.m);
+    h.replayed = fn;
+    h.replayed_ctx = ctx;
+}
+
+extern "C" void ezt_machine_fill(sml::machine *m, const char *sym, double shares, double price) {
+    if (m && sym) m->apply_fill(sym, shares, price);
 }
 
 extern "C" void ezt_set_fill_hook(void (*fn)(void *, unsigned, const char *, double, double, long long), void *ctx) {

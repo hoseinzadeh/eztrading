@@ -33,6 +33,14 @@ struct Args {
     #[arg(long, default_value_t = 5000)]
     job_deadline_ms: u64,
 
+    /// The order server, for bots that trade on a brokerage account (e.g., "10.1.1.5:2040")
+    #[arg(long, requires = "order_token_file")]
+    ordersrv: Option<String>,
+
+    /// A file holding the order server's token
+    #[arg(long)]
+    order_token_file: Option<std::path::PathBuf>,
+
     /// The IP address of the SrvMan (e.g., "127.0.0.1:2030")
     #[arg(long)]
     srvman: Option<String>,
@@ -52,6 +60,10 @@ fn main() -> Result<(), Status> {
         args.workspace,
         args.srvman.map(|a| (a, args.id.expect("id is required"))),
     )?;
+    if let (Some(addr), Some(file)) = (&args.ordersrv, &args.order_token_file) {
+        let token = std::fs::read_to_string(file).map_err(|e| com::failed!(format!("{}: {e}", file.display())))?;
+        jobsrv::orders::connect(addr, token.trim());
+    }
     jobsrv.setup(args.capacity, args.job_deadline_ms);
     jobsrv.restore();
     // jobsrv.load_plugin("tests/example.dylib\0".to_owned()).unwrap();

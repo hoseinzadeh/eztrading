@@ -111,6 +111,7 @@ pub struct EngineHooks {
     book: Option<super::perf::BookFn>,
     state: Option<super::state::StateHooks>,
     halt: Option<HaltFn>,
+    orders: Option<super::orders::Hooks>,
 }
 
 impl EngineHooks {
@@ -140,6 +141,22 @@ impl EngineHooks {
         if let Some(p) = sym(b"ezt_set_fill_hook\0") {
             std::mem::transmute::<*mut c_void, SetFillFn>(p)(Some(super::perf::collect_fill), saves);
         }
+        // Bots with a brokerage account place their orders through this server.
+        if let Some(p) = sym(b"ezt_set_order_hook\0") {
+            std::mem::transmute::<*mut c_void, super::orders::SetOrderFn>(p)(Some(super::orders::place), std::ptr::null_mut());
+        }
+        if let Some(p) = sym(b"ezt_set_replayed_hook\0") {
+            std::mem::transmute::<*mut c_void, super::orders::SetReplayedFn>(p)(Some(super::orders::replayed), std::ptr::null_mut());
+        }
+        let orders = || {
+            sym(b"ezt_set_order_hook\0")?;
+            Some(super::orders::Hooks {
+                next_brokered: std::mem::transmute::<*mut c_void, super::orders::NextBrokeredFn>(sym(b"ezt_next_brokered\0")?),
+                next_replay: std::mem::transmute::<*mut c_void, super::orders::NextReplayFn>(sym(b"ezt_next_replay\0")?),
+                replay: std::mem::transmute::<*mut c_void, super::orders::MachineReplayFn>(sym(b"ezt_machine_replay\0")?),
+                fill: std::mem::transmute::<*mut c_void, super::orders::MachineFillFn>(sym(b"ezt_machine_fill\0")?),
+            })
+        };
         let state = || {
             Some(super::state::StateHooks {
                 next: std::mem::transmute::<*mut c_void, super::state::NextFn>(sym(b"ezt_next_snapshot\0")?),
@@ -149,6 +166,7 @@ impl EngineHooks {
             })
         };
         EngineHooks {
+            orders: orders(),
             state: state(),
             halt: sym(b"ezt_machine_halt\0").map(|p| std::mem::transmute::<*mut c_void, HaltFn>(p)),
             capital: sym(b"ezt_next_capital\0").map(|p| std::mem::transmute::<*mut c_void, CapitalFn>(p)),
@@ -194,6 +212,11 @@ impl EngineHooks {
     /// How to stop a bot's trading before the bot is stopped.
     pub fn halt(&self) -> Option<HaltFn> {
         self.halt
+    }
+
+    /// The plugin can place real orders.
+    pub fn orders(&self) -> Option<super::orders::Hooks> {
+        self.orders
     }
 
     /// The plugin can save and load a bot's state.

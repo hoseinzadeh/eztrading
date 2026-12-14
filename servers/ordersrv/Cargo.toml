@@ -1,0 +1,17 @@
+[package]
+name = "ordersrv"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "The one program that places bots' real orders: records each before it is sent, never sends one twice, and keeps to the account's limits"
+
+[dependencies]
+clap = { workspace = true }
+com = { path = "../com" }
+ezt_broker = { package = "broker", path = "../../core/broker" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+rusqlite = { workspace = true }
+tempfile = "3"

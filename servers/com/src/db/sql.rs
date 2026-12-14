@@ -48,6 +48,7 @@ pub const REQUIRED_STATEMENTS: &[(&str, &str)] = &[
     ("subscriptions.by_plugin", "user_id, expire"),
     ("bots.insert", "params :user_id :plugin_id :machine :server_id; returns the new id"),
     ("bots.delete", "params :id"),
+    ("bots.update", "params :id :machine"),
     ("bots.by_id", "id, user_id, plugin_id, machine, server_id"),
     ("bots.plugins_for_server", "plugin_id; params :server_id (may be NULL, compare null-safely)"),
     ("bots.for_plugin_server", "id, user_id, plugin_id, machine, server_id"),
@@ -625,6 +626,11 @@ impl Store for SqlStore {
                 "server_id" => b.server_id,
             },
         )
+    }
+
+    fn update_bot(&mut self, id: RunId, machine: &str) -> DbResult<()> {
+        self.exec("bots.update", db_params! { "id" => id, "machine" => machine })?;
+        Ok(())
     }
 
     fn remove_bot(&mut self, id: RunId) -> DbResult<()> {

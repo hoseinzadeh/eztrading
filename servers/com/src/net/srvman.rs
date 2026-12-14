@@ -96,6 +96,9 @@ pub enum SrvManReq {
     /// The full record of a bot's run: the one that started at that time, else its latest
     /// (by the id `list bots` shows)
     PerfRun(RunId, Option<i64>),
+
+    /// Change what a running bot is started with (see `JobSrvReq::Change`)
+    Change(RunId, Machine, BotOptions),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

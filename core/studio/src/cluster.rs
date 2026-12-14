@@ -101,6 +101,18 @@ pub struct DeployRequest {
     /// The money the bot's account starts with (none: 100,000)
     #[serde(default)]
     pub capital: Option<f64>,
+    /// The order server's account the bot places real orders on (none: a simulated account)
+    #[serde(default)]
+    pub broker: Option<String>,
+    /// Replace a running bot with a new one instead of having it carry on with what it holds
+    #[serde(default)]
+    pub fresh: bool,
+}
+
+impl DeployRequest {
+    fn options(&self) -> com::net::BotOptions {
+        com::net::BotOptions { bar_seconds: self.bar_seconds, ai_stopped: self.ai_stopped, capital: self.capital, broker: self.broker.clone().filter(|b| !b.trim().is_empty()) }
+    }
 }
 
 impl Cluster {
@@ -172,7 +184,7 @@ impl Cluster {
             SrvManReq::List(SrvManListReq::Bots) => |r| matches!(r, SrvManRep::Bots(_)),
             SrvManReq::List(SrvManListReq::Plugins) => |r| matches!(r, SrvManRep::JobSrv(_, JobSrvRep::AllPlugins(_))),
             SrvManReq::Upload(_) | SrvManReq::Build(..) | SrvManReq::LoadPlugin(..) | SrvManReq::Launch(..) | SrvManReq::LaunchWith(..) => |r| matches!(r, SrvManRep::Submitted(_)),
-            SrvManReq::Stop(_) | SrvManReq::SetAiStopped(..) | SrvManReq::BotLog(_) => |r| matches!(r, SrvManRep::JobSrv(..)),
+            SrvManReq::Stop(_) | SrvManReq::Change(..) | SrvManReq::SetAiStopped(..) | SrvManReq::BotLog(_) => |r| matches!(r, SrvManRep::JobSrv(..)),
             SrvManReq::EnsureUser(..) => |r| matches!(r, SrvManRep::UserId(_)),
             SrvManReq::Subscribe(..) | SrvManReq::Unsubscribe(..) => |r| matches!(r, SrvManRep::Successful),
             _ => |_| true,
@@ -389,7 +401,7 @@ impl Cluster {
         if req.source.contains("{%") {
             return Err("strategies with inline C++ ({% ... %}) are not accepted from Studio: they would run as native code on the cluster. Upload them with the CLI if you trust them".into());
         }
-        com::net::BotOptions { bar_seconds: req.bar_seconds, ai_stopped: req.ai_stopped, capital: req.capital }.check()?;
+        req.options().check()?;
         let id = self.next_task.fetch_add(1, Ordering::SeqCst);
         let task = Arc::new(Mutex::new(Task { id, name: name.clone(), user: req.user, steps: vec![], done: false, error: None, bot: None }));
         {
@@ -437,12 +449,18 @@ impl Cluster {
             SrvManRep::JobSrv(_, JobSrvRep::AllPlugins(p)) => p.iter().find(|(_, e)| e.name == req.name && e.owner_id == req.user).map(|(id, _)| *id),
             _ => None,
         };
-        let running: Vec<u32> = match self.request(SrvManReq::List(SrvManListReq::Bots))? {
-            SrvManRep::Bots(b) => b.into_iter().filter(|b| Some(b.plugin_id) == existing && b.user_id == req.user).map(|b| b.id).collect(),
+        let mut running: Vec<(u32, String)> = match self.request(SrvManReq::List(SrvManListReq::Bots))? {
+            SrvManRep::Bots(b) => b.into_iter().filter(|b| Some(b.plugin_id) == existing && b.user_id == req.user).map(|b| (b.id, b.machine)).collect(),
             _ => vec![],
         };
+        // The newest bot of this machine carries on with what it holds; any other is stopped.
+        let keep = running.iter().filter(|(_, m)| !req.fresh && short_name(m) == req.machine).map(|(id, _)| *id).max();
+        running.retain(|(id, _)| Some(*id) != keep);
         ok(match existing {
-            Some(id) => format!("plugin {id} exists; {} running bot(s) of yours will be replaced", running.len()),
+            Some(id) => match keep {
+                Some(bot) => format!("plugin {id} exists; bot {bot} carries on with the new version"),
+                None => format!("plugin {id} exists; {} running bot(s) of yours will be replaced", running.len()),
+            },
             None => "a new plugin".into(),
         });
 
@@ -477,7 +495,7 @@ impl Cluster {
 
         if !running.is_empty() {
             step("Stopping the previous version");
-            for id in &running {
+            for (id, _) in &running {
                 self.stop_bot(*id)?;
             }
             ok(format!("stopped {} bot(s)", running.len()));
@@ -488,6 +506,16 @@ impl Cluster {
         // a subscription that already exists is fine
         let _ = self.request(SrvManReq::Subscribe(req.user, plugin_id, false, expire));
         ok("subscribed".into());
+
+        if let Some(bot) = keep {
+            step("Updating the running bot's settings");
+            match self.request(SrvManReq::Change(bot, machine.clone(), req.options()))? {
+                SrvManRep::JobSrv(_, JobSrvRep::Successful) => {}
+                SrvManRep::JobSrv(_, JobSrvRep::Error(e)) => return Err(format!("{}. To drop what it holds and start a new bot, choose to start over", e.to_string())),
+                other => return Err(format!("unexpected answer: {other:?}")),
+            }
+            ok(format!("bot {bot}"));
+        }
 
         step("Loading it on the job servers");
         let ids = self.submit(SrvManReq::LoadPlugin(plugin_id, true))?;
@@ -501,8 +529,13 @@ impl Cluster {
         }
         ok(format!("loaded on {loaded} server(s)"));
 
+        if let Some(bot) = keep {
+            lock(task).bot = Some(bot);
+            return Ok(());
+        }
+
         step("Starting the bot");
-        let options = com::net::BotOptions { bar_seconds: req.bar_seconds, ai_stopped: req.ai_stopped, capital: req.capital };
+        let options = req.options();
         let ids = self.submit(if options == com::net::BotOptions::default() {
             SrvManReq::Launch(req.user, machine)
         } else {
@@ -559,14 +592,14 @@ mod tests {
         let c = Cluster::new(None);
         assert!(!c.configured());
         assert_eq!(c.status()["configured"], false);
-        let req = |source: &str| DeployRequest { user: 1, name: "x".into(), source: source.into(), machine: "M".into(), params: Default::default(), bar_seconds: None, ai_stopped: false, capital: None };
+        let req = |source: &str| DeployRequest { user: 1, name: "x".into(), source: source.into(), machine: "M".into(), params: Default::default(), bar_seconds: None, ai_stopped: false, capital: None, broker: None, fresh: false };
         assert!(c.deploy(req("machine M {}")).unwrap_err().contains("srvman"));
     }
 
     #[test]
     fn names_and_inline_cpp_are_checked_before_anything_is_sent() {
         let c = Cluster::new(Some("127.0.0.1:1".into()));
-        let req = |name: &str, source: &str| DeployRequest { user: 1, name: name.into(), source: source.into(), machine: "M".into(), params: Default::default(), bar_seconds: None, ai_stopped: false, capital: None };
+        let req = |name: &str, source: &str| DeployRequest { user: 1, name: name.into(), source: source.into(), machine: "M".into(), params: Default::default(), bar_seconds: None, ai_stopped: false, capital: None, broker: None, fresh: false };
         assert!(c.deploy(req("bad name!", "machine M {}")).unwrap_err().contains("letters, digits"));
         assert!(c.deploy(req("ok", "machine M { {% system(\"x\"); %} }")).unwrap_err().contains("inline C++"));
         assert!(c.deploy(req("ok", &"x".repeat(300_000))).unwrap_err().contains("too large"));

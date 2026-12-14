@@ -148,7 +148,8 @@ A **Cluster** tab shows the servers, the running bots (with their bar size, a St
 a Stop button) and the plugins, and the editor gets a **⬆ Cluster** button. It asks for a plugin name, the
 machine, the user, the parameters, the bar size and whether to start with AI calls stopped, then
 runs the same steps as above and shows each one: upload, compile, subscribe, load, launch. Deploying a
-strategy again under the same name stops the old bot, rebuilds and starts a new one. Strategies with
+strategy again under the same name moves the running bot to the new version, keeping what it holds
+(**Start over** replaces it instead; see [orders.md](orders.md#changing-a-running-bot)). Strategies with
 inline C++ are refused. Studio endpoints: `GET /api/cluster`, `POST /api/cluster/deploy`,
 `GET /api/cluster/tasks[/{id}]`, `POST /api/cluster/bots/{id}/stop`, `POST /api/cluster/bots/{id}/ai`
 (`{"stopped": true|false}`).
@@ -217,7 +218,8 @@ wakes per second with one thread and with every core. It fails if the 99th perce
 event wake-ups passes 20 ms (`EZT_MAX_TIMED_LATE_MS`, `EZT_MAX_EVENT_LATE_MS`; CI allows 50 ms).
 
 A plugin built for an older version of the runtime is refused when the job server loads it. After an
-upgrade that changes the runtime, deploy those strategies again; a bot deployed again starts fresh.
+upgrade that changes the runtime, deploy those strategies again: a bot that is still stored carries on
+from its saved state.
 
 After a restart a
 job server loads the plugins of its stored bots and starts them again; srvman numbers servers by the
@@ -237,17 +239,17 @@ history are saved in the database and loaded before the bot is launched again.
 Stopping a bot first refuses further orders, then waits (up to 10 s) for a trade under way to be
 saved, so that it is in the bot's history.
 
-Stopping or replacing a bot removes both records. Where states are kept is one interface
+Stopping or replacing a bot removes these records. Where states are kept is one interface
 (`StateStore` in `servers/jobsrv/src/jobsrv/state.rs`), so another store can be added. What
 is not saved, and other limits, are in [deploy.md](deploy.md#what-without-interrupting-means). Plugins are written to a new file on every load (a
 loaded library must never be overwritten).
 
 ## Limits
 
-* **The C++ runtime is much simpler than Studio's.** Its `SandBox` account only counts shares: no cash,
-  fills, fees, limit or stop orders, and no brokerage. Those exist only in Studio's runtime
-  ([brokers.md](brokers.md)). Strategies using `buy_limit` etc. do not compile for the cluster.
-  Putting a brokerage behind the C++ runtime is not done.
+* **The C++ runtime is much simpler than Studio's.** Its accounts know cash and market fills, and can
+  place real market orders ([orders.md](orders.md)), but have no fees, limit or stop orders. Those exist
+  only in Studio's runtime ([brokers.md](brokers.md)). Strategies using `buy_limit` etc. do not compile
+  for the cluster.
 * Parameters of type `duration`, `Account` and others cannot be set from text and keep their defaults.
 * Prices are the last trade (open = high = low = close). A symbol the data server does not stream gets
   no updates.

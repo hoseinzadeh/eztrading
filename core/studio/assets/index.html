@@ -411,6 +411,8 @@
       <label>Run as user <select id="cl-user"></select></label>
       <label>Starting money <input id="cl-capital" type="number" min="1" step="any" placeholder="100000" title="What the bot's account starts with; its profit and loss are measured against it"></label>
       <label>Bar size <select id="cl-barsecs"><option value="" selected>Engine default</option><option value="60">1 minute</option><option value="300">5 minutes</option><option value="3600">1 hour</option><option value="86400">1 day</option><option value="604800">1 week</option></select></label>
+      <label>Trading account <input id="cl-broker" type="text" maxlength="40" placeholder="simulated" title="Leave empty for a simulated account. The name of an account on the order server places real orders there."></label>
+      <label class="inline" title="Otherwise a running bot of this strategy moves to the new version and keeps its cash, positions and variables"><input type="checkbox" id="cl-fresh"> Start over (stop the running bot and drop its state)</label>
       <label class="inline"><input type="checkbox" id="cl-ai-stopped"> Start with AI calls stopped</label>
     </div>
     <h3>Parameters</h3>
