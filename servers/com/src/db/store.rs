@@ -185,6 +185,25 @@ pub trait Store: Send {
     /// Remove a record; `false` if there was none.
     fn config_delete(&mut self, kind: &str, name: &str) -> DbResult<bool>;
 
+    // Ownership. Owner 0 is the admin, whose records the servers use; any other owner is a user
+    // id. A backend that keeps no owners serves the admin only.
+    /// From now on, read and write this owner's records and secrets only.
+    fn set_owner(&mut self, owner: UserId) -> DbResult<()> {
+        match owner {
+            0 => Ok(()),
+            _ => Err(no_owners()),
+        }
+    }
+    /// Let every user use this record, or stop; `false` if there is no such record. Only the
+    /// admin's records are offered to others.
+    fn config_set_shared(&mut self, _kind: &str, _name: &str, _shared: bool) -> DbResult<bool> {
+        Err(no_owners())
+    }
+    /// The names of the admin's shared records of a kind, whoever is asking.
+    fn config_shared(&mut self, _kind: &str) -> DbResult<Vec<String>> {
+        Ok(vec![])
+    }
+
     // Secrets, stored encrypted. Use [`super::vault::Vault`], which seals and opens them.
     /// Create or replace a sealed secret and return its new version.
     fn secret_put(&mut self, secret: &SealedSecret) -> DbResult<i64>;
@@ -258,4 +277,8 @@ where
     F: FnOnce(&mut dyn Store) -> Result<Rep, E>,
 {
     transaction_if(store, f, |r| r.is_successful())
+}
+
+fn no_owners() -> Status {
+    crate::failed!("this database backend keeps no records per user".to_owned(), crate::status::ErrorCode::Database)
 }

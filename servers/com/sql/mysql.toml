@@ -119,16 +119,22 @@ applied = "SELECT id FROM {schema_migrations} ORDER BY id"
 record = "INSERT INTO {schema_migrations} (id, name, applied_at) VALUES (:id, :name, :applied_at)"
 
 [configs]
+# `owner` 0 is the admin (the platform's own records, which the servers read); other owners are
+# user ids. A connection only ever touches its own owner's records.
 get = """SELECT kind, name, version, body, created_at, updated_at FROM {configs}
-         WHERE kind = :kind AND name = :name"""
-list = "SELECT kind, name, version, body, created_at, updated_at FROM {configs} ORDER BY kind, name"
+         WHERE owner = :owner AND kind = :kind AND name = :name"""
+list = "SELECT kind, name, version, body, created_at, updated_at FROM {configs} WHERE owner = :owner ORDER BY kind, name"
 by_kind = """SELECT kind, name, version, body, created_at, updated_at FROM {configs}
-             WHERE kind = :kind ORDER BY name"""
-insert = """INSERT INTO {configs} (kind, name, version, body, created_at, updated_at)
-            VALUES (:kind, :name, 1, :body, :now, :now)"""
+             WHERE owner = :owner AND kind = :kind ORDER BY name"""
+insert = """INSERT INTO {configs} (owner, kind, name, version, body, created_at, updated_at)
+            VALUES (:owner, :kind, :name, 1, :body, :now, :now)"""
 update = """UPDATE {configs} SET body = :body, version = version + 1, updated_at = :now
-            WHERE kind = :kind AND name = :name AND version = :version"""
-delete = "DELETE FROM {configs} WHERE kind = :kind AND name = :name"
+            WHERE owner = :owner AND kind = :kind AND name = :name AND version = :version"""
+delete = "DELETE FROM {configs} WHERE owner = :owner AND kind = :kind AND name = :name"
+set_shared = """UPDATE {configs} SET shared = :shared
+                WHERE owner = :owner AND kind = :kind AND name = :name"""
+# The admin's records every user may use.
+shared = "SELECT name FROM {configs} WHERE owner = 0 AND shared = 1 AND kind = :kind ORDER BY name"
 
 [secrets]
 get = """SELECT name, key_id, nonce, ciphertext, version, created_at, updated_at FROM {secrets}
@@ -196,4 +202,15 @@ up = [
   KEY ai_question (conn, question_key),
   KEY ai_source (source)
 ) CHARACTER SET utf8mb4""",
+]
+
+[[migrations]]
+id = 3
+name = "an owner and sharing for configuration records"
+up = [
+"""ALTER TABLE {configs}
+  ADD COLUMN owner  INT UNSIGNED NOT NULL DEFAULT 0,
+  ADD COLUMN shared SMALLINT     NOT NULL DEFAULT 0,
+  DROP INDEX kind_name,
+  ADD UNIQUE KEY owner_kind_name (owner, kind, name)""",
 ]

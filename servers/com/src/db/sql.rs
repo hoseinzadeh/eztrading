@@ -56,12 +56,14 @@ pub const REQUIRED_STATEMENTS: &[(&str, &str)] = &[
     ("schema_migrations.create", "create the table of applied migrations if it doesn't exist"),
     ("schema_migrations.applied", "id"),
     ("schema_migrations.record", "params :id :name :applied_at"),
-    ("configs.get", "kind, name, version, body, created_at, updated_at; params :kind :name"),
-    ("configs.list", "same columns as configs.get, ordered by kind and name"),
-    ("configs.by_kind", "same columns as configs.get; params :kind"),
-    ("configs.insert", "params :kind :name :body :now; version 1"),
-    ("configs.update", "params :kind :name :body :now :version; only where the version matches, then version + 1"),
-    ("configs.delete", "params :kind :name"),
+    ("configs.get", "kind, name, version, body, created_at, updated_at; params :owner :kind :name"),
+    ("configs.list", "same columns as configs.get, ordered by kind and name; params :owner"),
+    ("configs.by_kind", "same columns as configs.get; params :owner :kind"),
+    ("configs.insert", "params :owner :kind :name :body :now; version 1"),
+    ("configs.update", "params :owner :kind :name :body :now :version; only where the version matches, then version + 1"),
+    ("configs.delete", "params :owner :kind :name"),
+    ("configs.set_shared", "params :owner :kind :name :shared"),
+    ("configs.shared", "name; params :kind; owner 0 and shared only"),
     ("secrets.get", "name, key_id, nonce, ciphertext, version, created_at, updated_at; params :name"),
     ("secrets.list", "name, key_id, version, created_at, updated_at"),
     ("secrets.insert", "params :name :key_id :nonce :ciphertext :now; version 1"),
@@ -243,6 +245,8 @@ pub struct SqlStore {
     conn: Option<Box<dyn SqlDriver>>,
     connect: Connector,
     in_tx: bool,
+    /// Whose records and secrets are read and written (0: the admin).
+    owner: u32,
 }
 
 impl SqlStore {
@@ -254,7 +258,16 @@ impl SqlStore {
 
     pub fn with_statements(name: String, stmts: Statements, mut connect: Connector) -> DbResult<Self> {
         let conn = Some(connect()?);
-        Ok(Self { name, stmts, conn, connect, in_tx: false })
+        Ok(Self { name, stmts, conn, connect, in_tx: false, owner: 0 })
+    }
+
+    /// The name a secret is stored under: the admin's as given, a user's behind `@<id>/`.
+    fn stored_secret(&self, name: &str) -> DbResult<String> {
+        match self.owner {
+            0 if name.starts_with('@') => Err(err(format!("a secret's name can't start with `@`: {name}"))),
+            0 => Ok(name.to_owned()),
+            o => Ok(format!("@{o}/{name}")),
+        }
     }
 
     fn driver(&mut self) -> DbResult<&mut Box<dyn SqlDriver>> {
@@ -661,13 +674,13 @@ impl Store for SqlStore {
     }
 
     fn config_get(&mut self, kind: &str, name: &str) -> DbResult<Option<ConfigRecord>> {
-        self.rows("configs.get", db_params! { "kind" => kind, "name" => name })?.first().map(config_from).transpose()
+        self.rows("configs.get", db_params! { "owner" => self.owner, "kind" => kind, "name" => name })?.first().map(config_from).transpose()
     }
 
     fn config_list(&mut self, kind: Option<&str>) -> DbResult<Vec<ConfigRecord>> {
         let rows = match kind {
-            Some(k) => self.rows("configs.by_kind", db_params! { "kind" => k })?,
-            None => self.rows("configs.list", db_params!())?,
+            Some(k) => self.rows("configs.by_kind", db_params! { "owner" => self.owner, "kind" => k })?,
+            None => self.rows("configs.list", db_params! { "owner" => self.owner })?,
         };
         rows.iter().map(config_from).collect()
     }
@@ -679,7 +692,7 @@ impl Store for SqlStore {
                 return Err(conflict(format!("config {kind}/{name} does not exist (expected version {v})")))
             }
             (None, _) => {
-                let res = self.exec("configs.insert", db_params! { "kind" => kind, "name" => name, "body" => &text, "now" => now() });
+                let res = self.exec("configs.insert", db_params! { "owner" => self.owner, "kind" => kind, "name" => name, "body" => &text, "now" => now() });
                 if let Err(e) = res {
                     if !self.in_tx && self.config_get(kind, name)?.is_some() {
                         return Err(conflict(format!("config {kind}/{name} was created by someone else meanwhile")));
@@ -696,7 +709,7 @@ impl Store for SqlStore {
             (Some(cur), _) => {
                 let n = self.exec(
                     "configs.update",
-                    db_params! { "kind" => kind, "name" => name, "body" => &text, "now" => now(), "version" => cur.version },
+                    db_params! { "owner" => self.owner, "kind" => kind, "name" => name, "body" => &text, "now" => now(), "version" => cur.version },
                 )?;
                 if n == 0 {
                     return Err(conflict(format!("config {kind}/{name} changed while it was being saved")));
@@ -707,13 +720,35 @@ impl Store for SqlStore {
     }
 
     fn config_delete(&mut self, kind: &str, name: &str) -> DbResult<bool> {
-        Ok(self.exec("configs.delete", db_params! { "kind" => kind, "name" => name })? > 0)
+        Ok(self.exec("configs.delete", db_params! { "owner" => self.owner, "kind" => kind, "name" => name })? > 0)
+    }
+
+    fn set_owner(&mut self, owner: UserId) -> DbResult<()> {
+        self.owner = owner;
+        Ok(())
+    }
+
+    fn config_set_shared(&mut self, kind: &str, name: &str, shared: bool) -> DbResult<bool> {
+        if self.owner != 0 {
+            return Err(err("only the admin's records can be shared"));
+        }
+        // Looked up first: MySQL counts no row for a flag that already has that value.
+        if self.config_get(kind, name)?.is_none() {
+            return Ok(false);
+        }
+        self.exec("configs.set_shared", db_params! { "owner" => self.owner, "kind" => kind, "name" => name, "shared" => u32::from(shared) })?;
+        Ok(true)
+    }
+
+    fn config_shared(&mut self, kind: &str) -> DbResult<Vec<String>> {
+        self.rows("configs.shared", db_params! { "kind" => kind })?.iter().map(|r| r.string("name")).collect()
     }
 
     fn secret_put(&mut self, s: &SealedSecret) -> DbResult<i64> {
+        let stored = self.stored_secret(&s.name)?;
         let params = || {
             db_params! {
-                "name" => &s.name,
+                "name" => &stored,
                 "key_id" => &s.key_id,
                 "nonce" => s.nonce.clone(),
                 "ciphertext" => s.ciphertext.clone(),
@@ -723,7 +758,7 @@ impl Store for SqlStore {
         if self.exec("secrets.update", params())? == 0 {
             self.exec("secrets.insert", params())?;
         }
-        self.rows("secrets.version", db_params! { "name" => &s.name })?
+        self.rows("secrets.version", db_params! { "name" => &stored })?
             .first()
             .map(|r| r.i64("version"))
             .transpose()?
@@ -731,11 +766,12 @@ impl Store for SqlStore {
     }
 
     fn secret_get(&mut self, name: &str) -> DbResult<Option<SealedSecret>> {
-        self.rows("secrets.get", db_params! { "name" => name })?
+        let stored = self.stored_secret(name)?;
+        self.rows("secrets.get", db_params! { "name" => &stored })?
             .first()
             .map(|r| {
                 Ok(SealedSecret {
-                    name: r.string("name")?,
+                    name: name.to_owned(),
                     key_id: r.string("key_id")?,
                     nonce: r.opt_bytes("nonce")?.unwrap_or_default(),
                     ciphertext: r.opt_bytes("ciphertext")?.unwrap_or_default(),
@@ -748,11 +784,22 @@ impl Store for SqlStore {
     }
 
     fn secret_list(&mut self) -> DbResult<Vec<SecretInfo>> {
-        self.rows("secrets.list", db_params!())?
-            .iter()
-            .map(|r| {
+        let prefix = self.stored_secret("")?;
+        let mut mine = vec![];
+        for r in self.rows("secrets.list", db_params!())? {
+            let stored = r.string("name")?;
+            let name = match self.owner {
+                0 => Some(stored.as_str()).filter(|n| !n.starts_with('@')),
+                _ => stored.strip_prefix(&prefix),
+            };
+            if let Some(name) = name {
+                mine.push((name.to_owned(), r));
+            }
+        }
+        mine.iter()
+            .map(|(name, r)| {
                 Ok(SecretInfo {
-                    name: r.string("name")?,
+                    name: name.clone(),
                     key_id: r.string("key_id")?,
                     version: r.i64("version")?,
                     created_at: r.opt_datetime("created_at")?,
@@ -763,7 +810,8 @@ impl Store for SqlStore {
     }
 
     fn secret_delete(&mut self, name: &str) -> DbResult<bool> {
-        Ok(self.exec("secrets.delete", db_params! { "name" => name })? > 0)
+        let stored = self.stored_secret(name)?;
+        Ok(self.exec("secrets.delete", db_params! { "name" => &stored })? > 0)
     }
 
     fn ai_answer_add(&mut self, a: &StoredAnswer) -> DbResult<i64> {

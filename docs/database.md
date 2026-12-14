@@ -129,6 +129,16 @@ starting at once is safe: a migration runs in a transaction, and the second one 
 | --- | --- |
 | 1 | `configs` and `secrets`: configuration records and encrypted secrets |
 | 2 | `ai_answers`: every AI answer (or failure) a bot or backtest got, by connection and a hash of the question, so a backtest or a rerun can replay it (see [AI connections](inference.md#bots-on-the-cluster)) |
+| 3 | `owner` and `shared` on `configs`: whose each record is, and whether the admin lets others use it |
+
+### Owners and sharing
+
+Every configuration record and saved secret belongs to an owner: 0 is the admin, any other number
+is a user's id. A connection to the database reads and writes one owner's records only
+(`Store::set_owner`), so the servers, which stay on owner 0, see what they always did. The admin
+can mark a record as shared, and every user can learn which records are (`Store::config_shared`).
+`ezt-db export` covers the admin's records only. Nothing saves records for other users yet; the
+cluster's access for Studio is the next step.
 
 ## Configuration in the database
 

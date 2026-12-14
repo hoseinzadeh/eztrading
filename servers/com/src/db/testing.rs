@@ -6,6 +6,7 @@ use chrono::NaiveDate;
 
 use super::{transaction, Plan, Plugin, Store, StoredBot, Subscription, User};
 use crate::{data::Contents, status::Status};
+use super::vault::{MasterKey, Vault};
 
 fn check(cond: bool, what: &str) -> Result<(), Status> {
     if cond {
@@ -219,6 +220,50 @@ pub fn configs_conformance(db: &mut dyn Store, tag: &str) -> Result<(), Status> 
     answers_conformance(db, tag)
 }
 
+/// Records and secrets belong to their owner: users don't see, change or overwrite each other's
+/// or the admin's, and learn only the names of what the admin shares.
+pub fn owners_conformance(db: &mut dyn Store, tag: &str) -> Result<(), Status> {
+    let kind = "owner_test";
+    let (name, secret) = (format!("p{tag}"), format!("owner_test/{tag}"));
+    let body = |who: &str| serde_json::json!({ "who": who });
+    let vault = Vault::new(MasterKey::from_bytes([3; 32]));
+    let owned = |db: &mut dyn Store, owner| -> Result<(Option<serde_json::Value>, usize, Option<String>), Status> {
+        db.set_owner(owner)?;
+        Ok((db.config_get(kind, &name)?.map(|r| r.body), db.config_list(Some(kind))?.len(), vault.get(db, &secret)?))
+    };
+
+    db.set_owner(0)?;
+    let before = db.config_list(Some(kind))?.len();
+    db.config_put(kind, &name, &body("admin"), None)?;
+    vault.put(db, &secret, "admin-key")?;
+    check(owned(db, 7)? == (None, 0, None), "a user sees nothing of the admin's")?;
+    db.config_put(kind, &name, &body("seven"), Some(0))?;
+    vault.put(db, &secret, "seven-key")?;
+    check(owned(db, 8)? == (None, 0, None), "a user sees nothing of another user's")?;
+    check(!db.config_delete(kind, &name)? && !db.secret_delete(&secret)?, "nor deletes it")?;
+    check(owned(db, 7)? == (Some(body("seven")), 1, Some("seven-key".into())), "a user's own record and secret")?;
+    check(db.secret_list()?.iter().map(|s| s.name.as_str()).eq([secret.as_str()]), "a user's secrets, by their own names")?;
+    check(owned(db, 0)? == (Some(body("admin")), before + 1, Some("admin-key".into())), "the admin's are unchanged")?;
+    check(db.secret_list()?.iter().all(|s| !s.name.starts_with('@')), "the admin's list has no one else's")?;
+    check(vault.put(db, &format!("@7/{secret}"), "x").is_err(), "no writing into a user's names")?;
+
+    check(!db.config_shared(kind)?.contains(&name), "nothing is shared to start with")?;
+    check(db.config_set_shared(kind, &name, true)? && db.config_set_shared(kind, &name, true)?, "share, twice")?;
+    check(!db.config_set_shared(kind, "nothing", true)?, "sharing what is not there")?;
+    db.set_owner(8)?;
+    check(db.config_shared(kind)?.contains(&name), "everyone learns what is shared")?;
+    check(db.config_set_shared(kind, &name, false).is_err(), "only the admin shares")?;
+    db.set_owner(0)?;
+    db.config_set_shared(kind, &name, false)?;
+    check(!db.config_shared(kind)?.contains(&name), "sharing can be stopped")?;
+
+    for owner in [7, 0] {
+        db.set_owner(owner)?;
+        check(db.config_delete(kind, &name)? && db.secret_delete(&secret)?, "clean up")?;
+    }
+    Ok(())
+}
+
 /// AI answers saved for replay.
 pub fn answers_conformance(db: &mut dyn Store, tag: &str) -> Result<(), Status> {
     use super::StoredAnswer;
@@ -259,6 +304,7 @@ mod tests {
     fn sqlite_memory() {
         let mut db = open(&DbConfig::from_url("sqlite::memory:").unwrap()).unwrap();
         conformance(&mut *db, "mem").unwrap();
+        owners_conformance(&mut *db, "mem").unwrap();
     }
 
     #[cfg(feature = "sqlite")]
@@ -270,6 +316,7 @@ mod tests {
         {
             let mut db = open(&DbConfig::from_url(&url).unwrap()).unwrap();
             conformance(&mut *db, "file").unwrap();
+            owners_conformance(&mut *db, "file").unwrap();
         }
         // The data is in the file, under the configured names.
         let mut db = open(&DbConfig::from_url(&url).unwrap()).unwrap();
@@ -315,6 +362,33 @@ mod tests {
         let mut db = open(&cfg).unwrap();
         let tag = format!("{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
         conformance(&mut *db, &tag).unwrap();
+        owners_conformance(&mut *db, &tag).unwrap();
+    }
+
+    /// A database from before records had owners keeps them, as the admin's.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn sqlite_records_get_an_owner_on_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE configs (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, name TEXT NOT NULL,
+               version INTEGER NOT NULL DEFAULT 1, body TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+               UNIQUE (kind, name));
+             CREATE TABLE schema_migrations (id INTEGER NOT NULL PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL);
+             INSERT INTO schema_migrations VALUES (1, 'a', '2026-01-01 00:00:00');
+             INSERT INTO configs (kind, name, version, body, created_at, updated_at)
+               VALUES ('k', 'n', 4, '{\"a\":1}', '2026-01-01 00:00:00', '2026-01-02 00:00:00');",
+        )
+        .unwrap();
+        drop(conn);
+        let mut db = open(&DbConfig::from_url(&format!("sqlite://{}", path.display())).unwrap()).unwrap();
+        let r = db.config_get("k", "n").unwrap().unwrap();
+        assert_eq!((r.version, r.body), (4, serde_json::json!({ "a": 1 })));
+        db.set_owner(2).unwrap();
+        db.config_put("k", "n", &serde_json::json!({}), Some(0)).unwrap();
+        assert!(db.config_shared("k").unwrap().is_empty());
     }
 
     #[cfg(feature = "mysql")]
