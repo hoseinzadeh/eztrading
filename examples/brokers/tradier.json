@@ -181,12 +181,22 @@
           "query": {
             "includeTags": "true"
           },
+          "paging": {
+            "page": "page",
+            "size": "limit",
+            "per_page": 1000
+          },
           "at": "orders.order"
         },
         "order_by_client_id": {
           "path": "/v1/accounts/{cred.account}/orders",
           "query": {
             "includeTags": "true"
+          },
+          "paging": {
+            "page": "page",
+            "size": "limit",
+            "per_page": 1000
           },
           "at": "orders.order",
           "find": "tag"
@@ -248,6 +258,7 @@
           "calculated": "open",
           "accepted_for_bidding": "open",
           "held": "open",
+          "pending_cancel": "open",
           "partially_filled": "partially_filled",
           "filled": "filled",
           "canceled": "canceled",

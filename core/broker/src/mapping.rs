@@ -197,9 +197,24 @@ pub struct Endpoint {
     /// (the symbol for `quote`, the client id for `order_by_client_id`).
     #[serde(default)]
     pub find: Option<String>,
+    /// For `open_orders` and `order_by_client_id`: the list comes in pages.
+    #[serde(default)]
+    pub paging: Option<Paging>,
     /// Field name -> path inside the reply (`a.b[0].c`, alternatives with `|`).
     #[serde(default)]
     pub map: BTreeMap<String, String>,
+}
+
+/// How to ask for one page of a list. Pages are read, from 1, until one holds
+/// fewer than `per_page` items.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Paging {
+    /// Query parameter for the page number.
+    pub page: String,
+    /// Query parameter for the page size.
+    pub size: String,
+    pub per_page: u32,
 }
 
 fn get() -> String {
@@ -628,6 +643,11 @@ impl Mapping {
         }
         if let Some(e) = &self.option_strikes {
             paths.push(("option_strikes", &e.path, &e.method));
+        }
+        for e in std::iter::once(&self.open_orders).chain(&self.order_by_client_id) {
+            if e.paging.as_ref().is_some_and(|p| p.per_page == 0) {
+                return Err("`paging.per_page` must be at least 1".into());
+            }
         }
         for (what, path, method) in paths {
             Method::from_bytes(method.to_uppercase().as_bytes()).map_err(|_| format!("`{what}.method` is not an HTTP method"))?;

@@ -23,8 +23,11 @@ use crate::*;
 use reqwest::blocking::Client;
 use reqwest::Method;
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
+
+/// A stop for a brokerage that never ends its list.
+const MAX_PAGES: u32 = 100;
 
 // ---- reply navigation --------------------------------------------------
 
@@ -440,6 +443,45 @@ impl RestBroker {
         self.send(&e.method, &url, body)
     }
 
+    /// Every item of a list, over all its pages, stopping early at one that is
+    /// `wanted`. A list that cannot be read to its end is an error, never a short
+    /// list: "not there" must not be said of an order on an unread page.
+    fn list(&mut self, e: &Endpoint, v: &Vars, wanted: impl Fn(&Value) -> bool) -> Result<Vec<Value>> {
+        let Some(p) = e.paging.clone() else {
+            let reply = self.call(e, v)?;
+            return Ok(list_at(&reply, e.at.as_deref()));
+        };
+        let id = self.m.order_map.id.clone();
+        let (mut all, mut seen) = (Vec::new(), BTreeSet::new());
+        for page in 1..=MAX_PAGES {
+            let mut one = e.clone();
+            one.query.insert(p.page.clone(), page.to_string());
+            one.query.insert(p.size.clone(), p.per_page.to_string());
+            let reply = self.call(&one, v)?;
+            let items = list_at(&reply, e.at.as_deref());
+            let full = items.len() >= p.per_page as usize;
+            let mut new = false;
+            for item in items {
+                // Orders arriving between two requests move others onto the next page.
+                if seen.insert(pick(&item, &id).and_then(text).unwrap_or_else(|| item.to_string())) {
+                    new = true;
+                    let stop = wanted(&item);
+                    all.push(item);
+                    if stop {
+                        return Ok(all);
+                    }
+                }
+            }
+            if !full {
+                return Ok(all);
+            }
+            if !new {
+                break;
+            }
+        }
+        Err(BrokerError::unavailable(format!("{} did not give the end of its order list ({} orders read)", self.name, all.len())))
+    }
+
     /// The useful part of a reply (`at`), or an error that says the reply was not understood.
     fn at<'a>(&self, e: &Endpoint, reply: &'a Value, what: &str) -> Result<&'a Value> {
         match &e.at {
@@ -596,13 +638,15 @@ impl RestBroker {
         let Some(e) = self.m.order_by_client_id.clone() else {
             return Err(BrokerError::unsupported(format!("{} cannot look up orders by client id ({cid})", self.name)));
         };
-        let reply = self.call(&e, &vars([("client_id", cid.to_owned())]))?;
+        let v = vars([("client_id", cid.to_owned())]);
         match &e.find {
             Some(field) => {
-                let hit = list_at(&reply, e.at.as_deref()).into_iter().find(|o| pick(o, field).and_then(text).as_deref() == Some(cid));
+                let is_it = |o: &Value| pick(o, field).and_then(text).as_deref() == Some(cid);
+                let hit = self.list(&e, &v, is_it)?.into_iter().find(is_it);
                 hit.map(|o| self.parse_order(&o, None)).transpose()
             }
             None => {
+                let reply = self.call(&e, &v)?;
                 let item = self.at(&e, &reply, "lookup")?;
                 let o = self.parse_order(item, None)?;
                 if o.client_id == cid {
@@ -886,8 +930,8 @@ impl Broker for RestBroker {
     fn open_orders(&mut self) -> Result<Vec<Order>> {
         // Some APIs list the whole day's orders; only the working ones are open.
         let e = self.m.open_orders.clone();
-        let reply = self.call(&e, &Vars::new())?;
-        let all = list_at(&reply, e.at.as_deref()).iter().map(|v| self.parse_order(v, None)).collect::<Result<Vec<_>>>()?;
+        let listed = self.list(&e, &Vars::new(), |_| false)?;
+        let all = listed.iter().map(|v| self.parse_order(v, None)).collect::<Result<Vec<_>>>()?;
         Ok(all.into_iter().filter(|o| !o.state.is_done()).collect())
     }
 

@@ -184,7 +184,11 @@ fn route(st: &Arc<Mutex<State>>, method: &str, path: &str, query: &BTreeMap<Stri
         ("GET", p) if p == format!("{acct}/orders") => {
             let with_tags = query.get("includeTags").map(String::as_str) == Some("true");
             let items = f.orders.iter().map(|o| if with_tags { o.clone() } else { let mut o = o.clone(); o.as_object_mut().unwrap().remove("tag"); o }).collect();
-            (200, listed(items, "orders", "order"))
+            // Like Tradier: 25 to a page unless asked for more, and `"null"` past the end.
+            let size = query.get("limit").and_then(|x| x.parse().ok()).unwrap_or(25usize);
+            let page = query.get("page").and_then(|x| x.parse().ok()).unwrap_or(1usize);
+            let items: Vec<Value> = items;
+            (200, listed(items.into_iter().skip((page - 1) * size).take(size).collect(), "orders", "order"))
         }
         ("POST", p) if p == format!("{acct}/orders") => {
             let b = form(body);
@@ -341,6 +345,25 @@ fn a_repeated_client_id_is_found_instead_of_placed_twice() {
     let again = m.broker().place_order(&req("AAPL", Side::Buy, 1.0, Kind::Limit { limit: 100.0 }, "dep-1")).unwrap();
     assert_eq!(first.id, again.id);
     assert_eq!(m.posts().len(), 1);
+}
+
+#[test]
+fn an_order_past_the_first_page_is_still_found() {
+    let m = Mock::start();
+    let mut b = m.broker();
+    for i in 0..30 {
+        b.place_order(&req("AAPL", Side::Buy, 1.0, Kind::Limit { limit: 100.0 }, &format!("dep-{i}"))).unwrap();
+    }
+    assert_eq!(b.open_orders().unwrap().len(), 30, "Tradier gives 25 unless asked for more");
+
+    let mut small = m.connection();
+    for e in [Some(&mut small.mapping.open_orders), small.mapping.order_by_client_id.as_mut()].into_iter().flatten() {
+        e.paging.as_mut().unwrap().per_page = 7;
+    }
+    let mut b = RestBroker::connect(&small, &env_only(&env)).unwrap();
+    assert_eq!(b.open_orders().unwrap().len(), 30);
+    b.place_order(&req("AAPL", Side::Buy, 1.0, Kind::Limit { limit: 100.0 }, "dep-29")).unwrap();
+    assert_eq!(m.posts().len(), 30, "the last order was found, not sent again");
 }
 
 #[test]

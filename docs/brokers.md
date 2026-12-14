@@ -327,6 +327,10 @@ optional `order_by_client_id`, `option_expirations`, `option_strikes`)
   single object or the string `"null"`, since some APIs answer all three.
 * `find`: for a list, take the item whose field at this path equals what is being
   looked up (the symbol for `quote`, the client id for `order_by_client_id`).
+* `paging` (`open_orders` and `order_by_client_id`): for a list that comes in
+  pages, the query parameters for the page number and size, and the size to ask
+  for, e.g. `{"page": "page", "size": "limit", "per_page": 1000}`. Pages are read
+  from 1 until one is not full.
 * `map`: our field name to a path in the reply. Paths are dotted with `[n]`
   indices; `a.b|c.d` takes the first that is present and not empty. Numbers may be
   JSON numbers or numeric strings.

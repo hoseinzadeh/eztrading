@@ -7,8 +7,10 @@ in Tradier's **sandbox** (paper money). Nothing about Tradier is built into
 EZTrading: you import the example file, or write your own mapping.
 
 > **Status:** tested against a local stand-in written from Tradier's public API
-> documentation (`core/broker/tests/tradier.rs`), **not yet against the real
-> sandbox**. Run the connection test and a few sandbox orders before relying on it.
+> documentation (`core/broker/tests/tradier.rs`), and briefly against the real
+> sandbox on 2026-12-13 with the market closed: account, positions, quote, one
+> market order (accepted and left working), finding it again by its tag, and
+> cancelling it. **Fills, options and spreads have not been tried there yet.**
 
 ## 1. Credentials (local only)
 
@@ -59,7 +61,7 @@ fills will not match live prices.
 | No duplicate orders | Every order carries its client id as the Tradier `tag`. Before placing, the adapter looks for an order with that tag today and returns it instead of sending a second one; after an outage it looks again before calling the outcome unknown. Placements are never retried blindly. |
 | Real state, not "ok" | Tradier answers `200 ok` before its own checks; the adapter reads every new order back, so a later rejection shows as a `rejected` order with Tradier's reason. |
 | Contract terms per contract | Each option's contract size and expiry date come from Tradier's quote, so adjusted contracts are valued at their real size. |
-| Open orders | Tradier lists the whole day's orders; only working ones are reported as open. |
+| Open orders | Tradier lists the whole day's orders, 25 to a page unless asked for more; the adapter reads every page (`paging` in the mapping) and reports only working ones as open. |
 
 Options use OCC symbols (`SPY250117C00500000`: root, `YYMMDD`, `C`/`P`, strike × 1000).
 A spread is placed with `Broker::place_multileg` (`MultiLegRequest`: legs, a net
