@@ -615,6 +615,9 @@ pub fn chain_from_quotes<B: Broker + ?Sized>(b: &mut B, underlying: &str, expiry
             match b.quote(&o.occ()) {
                 Ok(q) => out.push(OptionQuote::from_quote(&o, &q)),
                 Err(e) if e.kind == ErrorKind::Rejected => continue,
+                // A contract nobody is bidding, offering or trading has no price: leave it out
+                // rather than fail the whole chain. Outages and refusals still fail it.
+                Err(e) if e.kind == ErrorKind::Unavailable && e.message.contains("no price for") => continue,
                 Err(e) => return Err(e),
             }
         }

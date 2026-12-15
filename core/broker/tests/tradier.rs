@@ -539,3 +539,21 @@ fn the_option_chain_comes_from_one_request_with_greeks() {
     assert_eq!(b.option_chain("SPY", "soon").unwrap_err().kind, ErrorKind::Rejected);
     assert!(m.log().iter().any(|l| l.starts_with("GET /v1/markets/options/chains?") && l.contains("greeks=true")));
 }
+
+/// A mapping saved before `option_chain` existed builds the chain one quote at a time. A
+/// contract with no bid, ask or last is left out; it must not fail the whole chain.
+#[test]
+fn a_chain_built_from_quotes_skips_contracts_with_no_price() {
+    let m = Mock::start();
+    m.quote("SPY250117C00500000", 5.0, 5.2, 5.1);
+    m.quote("SPY250117P00500000", 0.0, 0.0, 0.0); // listed, but nobody bids, offers or trades it
+    let v = json!({"name": "t", "mapping": "tradier", "credentials": {"token": "TRADIER_TOKEN", "account": "TRADIER_ACCOUNT"}, "base_url": m.url});
+    let mut old = mapping("tradier");
+    old.as_object_mut().unwrap().remove("option_chain");
+    let conn = ConnectionSpec::load(&v, &|_| Ok(old.clone())).unwrap();
+    let mut b = RestBroker::connect(&conn, &env_only(&env)).unwrap();
+    let chain = b.option_chain("SPY", "2025-01-17").unwrap();
+    let syms: Vec<&str> = chain.iter().map(|q| q.symbol.as_str()).collect();
+    assert_eq!(syms, ["SPY250117C00500000"]);
+    assert!(m.log().iter().all(|l| !l.contains("/options/chains")), "the one-request chain must not be used");
+}
