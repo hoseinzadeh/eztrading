@@ -55,6 +55,22 @@ git config --global --add safe.directory "$ROOT" 2>/dev/null || true
 cd "$ROOT"
 cargo build --release --workspace
 deploy/bundle.sh target/release "$OUT"
+# The release must start here, on the server's own system: every library is found, and Studio
+# answers.
+check="$(mktemp -d)"; trap 'kill "${pid:-0}" 2>/dev/null || true; rm -rf "$check"' EXIT
+tar -xzf "$OUT" -C "$check"
+missing="$(find "$check/bin" "$check/package" -type f \( -perm -u+x -o -name '*.so' \) -exec ldd {} \; 2>/dev/null | grep 'not found' || true)"
+[ -z "$missing" ] || { echo "missing libraries on this system:" >&2; echo "$missing" >&2; exit 1; }
+mkdir "$check/ws"
+"$check/bin/ezt-studio" --dir "$check/ws" --port 8799 --stdlib "$check/package/libs" > "$check/studio.log" 2>&1 &
+pid=$!
+ok=0
+for _ in $(seq 1 30); do
+    if curl -fsS -m 2 -H 'Host: localhost' http://127.0.0.1:8799/api/auth/status >/dev/null 2>&1; then ok=1; break; fi
+    sleep 1
+done
+[ "$ok" = 1 ] || { cat "$check/studio.log" >&2; echo "the release did not start here" >&2; exit 1; }
+echo "the release starts and answers here"
 # What the server must have: the newest glibc version that any program needs.
 need="$(objdump -T target/release/ezt-studio 2>/dev/null | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1 || true)"
 echo "built on ${PRETTY_NAME:-$ID}${need:+; needs $need or later}"
