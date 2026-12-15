@@ -161,6 +161,22 @@ mapping's quote). Studio's own position book still uses the `contract_size` and
 `expiry_hour_utc` settings; a brokerage that gives only an expiry date (Tradier
 does) leaves the hour to `expiry_hour_utc`.
 
+### Option chains and greeks
+
+`Broker::option_chain(underlying, expiry)` returns every listed contract of one
+expiry with its quote, volume, open interest, implied volatility and greeks. Studio's
+Options view shows it (see [studio.md](studio.md#options)); strategies do not use it.
+
+* A mapping with an `option_chain` endpoint gets the whole chain in one request,
+  greeks included when the brokerage sends them (Tradier does, with `greeks=true`).
+* Without it, the chain is built from `option_strikes` and one `quote` per
+  contract, which is slower and has no greeks from the brokerage.
+* Where the brokerage gives no implied volatility or greeks, they are worked out
+  from the contract's mid price with the Black–Scholes model and marked as model
+  values (`greeks_source: "model"`), never passed off as the brokerage's.
+* A simulated account lists every strike it would trade, priced with its model and
+  the volatility it uses.
+
 ## Connections and mappings
 
 * A **mapping** describes one brokerage's API: where it lives, which credentials it
@@ -309,7 +325,7 @@ field at fault; an unknown field or placeholder is an error, not ignored.
 * `timeout_secs`: optional, per request.
 
 **Reading** (`account`, `positions`, `quote`, `order`, `open_orders`, and the
-optional `order_by_client_id`, `option_expirations`, `option_strikes`)
+optional `order_by_client_id`, `option_expirations`, `option_strikes`, `option_chain`)
 
 ```json
 "quote": {
@@ -338,6 +354,7 @@ optional `order_by_client_id`, `option_expirations`, `option_strikes`)
 | `quote` | `bid`, `ask`, `last` (default: the mid), `contract_size`, `expires_at` |
 | `option_expirations` | none: `at` points at the list of dates (`YYYY-MM-DD`); `{underlying}` is filled in |
 | `option_strikes` | none: `at` points at the list of strikes; `{underlying}` and `{expiry}` are filled in |
+| `option_chain` | `symbol` (OCC), or `right` (call/put, C/P) and `strike` to build it; `bid`, `ask`, `last`, `volume`, `open_interest`, `contract_size`, `iv` (a fraction: 0.25 = 25%), `delta`, `gamma`, `theta` (per day), `vega` (per volatility point). `{underlying}` (also `{symbol}`) and `{expiry}` are filled in. Optional: without it a chain is built from `option_strikes` and one `quote` per contract |
 
 **Contract terms come from the brokerage.** For an option, `contract_size` (shares
 per contract) and `expires_at` (a date, or a date and time) are read from the
@@ -521,7 +538,8 @@ deployment is restored (state from the log) but stays paused, saying why.
 
 Only for what a mapping cannot express (see above). Implement `ezt_broker::Broker`
 (`account`, `positions`, `quote`, `place_order`, `cancel_order`, `order`,
-`open_orders`; optionally `place_multileg`, `option_expirations`, `option_strikes`;
+`open_orders`; optionally `place_multileg`, `option_expirations`, `option_strikes`,
+`option_chain`;
 `on_bar` for simulated brokers). Wrap it
 in `Guarded`, `Recording` and `Replay` exactly as `Brokers::trading` does in
 `core/studio/src/brokers.rs` to get limits and restart recovery.

@@ -1,0 +1,107 @@
+// Trend call spreads: the trend rider's entry signal, traded with a bull call
+// debit spread instead of shares, so the most a trade can lose is what it paid.
+//
+// Rules, on daily closes:
+//   * Enter when the close is above its `trend_bars` average AND beats the
+//     highest close of the `entry_bars` bars before it (the trend rider's signal).
+//   * Buy a call spread about `days_out` from expiry: buy the call nearest the
+//     price, sell the call about `spread_width` higher, as one order. The number
+//     of spreads is the most whose cost stays within `risk` of the running capital.
+//   * Close the spread on the first of: it is worth `take_profit` of its width
+//     (its most possible value); it lost `stop_loss` of what it cost; the close
+//     falls below the trend average; `exit_days` or fewer are left to expiry.
+//   * After a close, if the trend still holds and the stop loss did not fire, open
+//     a fresh spread at the new price straight away (a roll). Otherwise wait for
+//     the next breakout.
+//
+// Bullish only and long only: a spread is bought, never sold short on its own.
+// It keeps its own running capital (starting at `capital`, plus closed-trade
+// profits) and prints every entry and exit to the log.
+//
+// What to expect: the spread caps the gain at its width, so in a strong rise it
+// earns less than holding the shares would, and time decay costs it whenever the
+// price stalls. In return no single trade can lose more than `risk` of capital.
+// Options run in Studio's runtime only. In a backtest they are priced with the
+// Black-Scholes model on the symbol's recent volatility, with no bid/ask spread,
+// which flatters any strategy that buys options. See
+// docs/strategies/trend_spreads.md, and paper-trade before using real money.
+
+use std::*;
+
+machine TrendCallSpread {
+    param equities: Vec<Symbol> as "Equities";
+    param account: Account = SandBox as "Brokerage Account";
+    param capital: float = 100000.0 as "Capital per symbol ($)";
+    param trend_bars: int = 50 as "Trend average (bars)";
+    param entry_bars: int = 20 as "Breakout: beat the highest close of (bars)";
+    param risk: float = 0.05 as "Share of capital paid for one trade (0 to 1)";
+    param days_out: duration = 45 days as "Time to expiry when buying";
+    param spread_width: float = 0.05 as "Sold strike above the bought one (share of price)";
+    param take_profit: float = 0.8 as "Close when worth this share of the spread's width";
+    param stop_loss: float = 0.5 as "Close after losing this share of the cost";
+    param exit_days: float = 10 as "Close this many days before expiry";
+    param contract_size: float = 100 as "Shares per contract";
+
+    init { launch (trade(sym), OUT) for sym in equities; }
+
+    process trade(sym: Symbol) every 1 day {
+        let low: Symbol;
+        let high: Symbol;
+        let entry: Order;
+        let leave: Order;
+        let equity = capital;
+        let spreads = 0.0;
+        let width = 0.0;
+        let cost = 0.0;
+        let roll = false;
+
+        listen Tickers[sym];
+
+        state OUT: goto ENTER on bar_index() > trend_bars
+            && Tickers[sym].close > Tickers[sym].sma(trend_bars)
+            && Tickers[sym].close > Tickers[sym].highest(entry_bars)[-1];
+
+        state ENTER: goto ENTERING {
+            low = account.call_option(sym, Tickers[sym].close, days_out);
+            high = account.call_option(sym, low.strike() * (1 + spread_width), days_out);
+            width = high.strike() - low.strike();
+            cost = account.ask(low) - account.bid(high);
+            spreads = 0;
+            if width > 0 && cost > 0 && cost < width {
+                spreads = floor(equity * clamp(risk, 0, 1) / (cost * contract_size));
+            }
+            if spreads > 0 {
+                entry = account.buy_spread(low, high, spreads, cost);
+                printf("%s buy %d spreads %.2f/%.2f for %.2f (equity %.0f)", sym, spreads, low.strike(), high.strike(), cost, equity);
+            }
+        }
+
+        state ENTERING:
+            goto OUT on spreads <= 0,                      // too dear for the risk budget
+            goto OPEN on entry.is_filled(),
+            goto OUT on !entry.is_open();                  // refused or cancelled
+
+        state OPEN:
+            goto CLOSE on account.last(low) - account.last(high) >= take_profit * width,
+            goto CLOSE on account.last(low) - account.last(high) <= abs(entry.price()) * (1 - stop_loss),
+            goto CLOSE on Tickers[sym].close < Tickers[sym].sma(trend_bars),
+            goto CLOSE on low.days_left() <= exit_days;
+
+        // Selling the spread back: sell the bought call, buy back the sold one.
+        state CLOSE: goto CLOSING {
+            roll = Tickers[sym].close > Tickers[sym].sma(trend_bars)
+                && account.last(low) - account.last(high) > abs(entry.price()) * (1 - stop_loss);
+            leave = account.sell_spread(low, high, spreads, account.bid(low) - account.ask(high));
+        }
+
+        state CLOSING:
+            goto DONE on leave.is_filled(),
+            goto CLOSE on !leave.is_open();                // try again at the new prices
+
+        state DONE: goto ENTER on roll, goto OUT {
+            // A brokerage may report the closing credit as a negative net price: use its size.
+            equity = equity + (abs(leave.price()) - abs(entry.price())) * spreads * contract_size;
+            printf("%s sell %d spreads for %.2f (equity %.0f)", sym, spreads, abs(leave.price()), equity);
+        }
+    }
+}

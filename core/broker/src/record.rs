@@ -86,6 +86,10 @@ impl<B: Broker> Broker for Recording<B> {
     fn option_strikes(&mut self, underlying: &str, expiry: &str) -> Result<Vec<f64>> {
         recorded!(self, "option_strikes", &format!("{underlying} {expiry}"), self.inner.option_strikes(underlying, expiry))
     }
+    // A chain is only shown to people, never used by a strategy, so it is not part of the record.
+    fn option_chain(&mut self, underlying: &str, expiry: &str) -> Result<Vec<OptionQuote>> {
+        self.inner.option_chain(underlying, expiry)
+    }
     fn on_clock(&mut self, now: f64) {
         self.inner.on_clock(now)
     }
@@ -275,6 +279,10 @@ impl<B: Broker> Broker for Replay<B> {
     }
     fn option_strikes(&mut self, underlying: &str, expiry: &str) -> Result<Vec<f64>> {
         replayed!(self, "option_strikes", &format!("{underlying} {expiry}"), self.inner.option_strikes(underlying, expiry))
+    }
+    // A chain is only shown to people, never used by a strategy, so it is not part of the record.
+    fn option_chain(&mut self, underlying: &str, expiry: &str) -> Result<Vec<OptionQuote>> {
+        self.inner.option_chain(underlying, expiry)
     }
     fn on_clock(&mut self, now: f64) {
         self.inner.on_clock(now)

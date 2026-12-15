@@ -73,6 +73,14 @@ pub struct Mapping {
     /// Optional: the strikes listed for `{underlying}` expiring on `{expiry}`; `at` is the list of strikes.
     #[serde(default)]
     pub option_strikes: Option<Endpoint>,
+    /// Optional: every contract of `{underlying}` expiring on `{expiry}` in one request;
+    /// `at` is the list of contracts. `map` keys: `symbol` (OCC), `strike`, `right`
+    /// (`call`/`put`, `C`/`P`), `bid`, `ask`, `last`, `volume`, `open_interest`,
+    /// `contract_size`, `iv` (a fraction: 0.25 = 25%), `delta`, `gamma`, `theta` (per day),
+    /// `vega` (per volatility point). Without it, a chain is built from `option_strikes`
+    /// and one `quote` per contract.
+    #[serde(default)]
+    pub option_chain: Option<Endpoint>,
     pub order_map: OrderMap,
     /// Brokerage status text (lower-cased) -> `open | partially_filled | filled | canceled | rejected | expired`.
     pub states: BTreeMap<String, OrderState>,
@@ -629,6 +637,9 @@ impl Mapping {
         if let Some(e) = &self.option_strikes {
             paths.push(("option_strikes", &e.path, &e.method));
         }
+        if let Some(e) = &self.option_chain {
+            paths.push(("option_chain", &e.path, &e.method));
+        }
         for (what, path, method) in paths {
             Method::from_bytes(method.to_uppercase().as_bytes()).map_err(|_| format!("`{what}.method` is not an HTTP method"))?;
             if !(path.starts_with('/') || path.starts_with("{url.")) {
@@ -720,6 +731,7 @@ impl Mapping {
                 "multileg": self.supports_multileg(),
                 "lookup_by_client_id": self.order_by_client_id.is_some(),
                 "option_listings": self.option_expirations.is_some() && self.option_strikes.is_some(),
+                "option_chain": self.option_chain.is_some(),
             },
         })
     }

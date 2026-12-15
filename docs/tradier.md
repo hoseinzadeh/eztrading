@@ -103,7 +103,7 @@ Live trading needs all of these, on purpose:
   time of day comes from `expiry_hour_utc` (4 pm New York).
 * **Index weeklies are not listed.** `call_option` asks for the underlying's own
   root, so `SPXW`-style roots are not offered for `SPX`.
-* The option endpoints (expirations, strikes, multi-leg orders) are tested against
+* The option endpoints (expirations, strikes, chains with greeks, multi-leg orders) are tested against
   a stand-in server built from Tradier's documentation, not against the sandbox.
 * No streaming (Tradier's streaming API is a separate session API); quotes are polled.
 * No OCO/OTO/bracket orders, no order changes (cancel and re-place instead).

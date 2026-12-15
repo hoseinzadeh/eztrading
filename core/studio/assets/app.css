@@ -371,3 +371,16 @@ td.st-filled { color: var(--good); } td.st-rejected, td.st-canceled, td.st-expir
 #cmp-notes { white-space: pre-line; margin-top: 10px; }
 @media (max-width: 800px) { .compare { grid-template-columns: 1fr; overflow: auto; } .cmp-side { max-height: 240px; } }
 #cmp-table th:first-child, #cmp-table td:first-child { text-align: left; }
+
+/* Options view */
+.options { flex: 1; min-height: 0; overflow: auto; }
+.opt-main { padding: 14px 20px 40px; min-width: 0; }
+.opt-head { margin: 14px 0 4px; font-size: 13px; }
+.opt-table-wrap { max-height: 60vh; }
+.opt-chain th, .opt-chain td { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.opt-chain th.opt-side { text-align: center; color: var(--muted); }
+.opt-chain td.opt-strike, .opt-chain th.opt-strike { text-align: center; font-weight: 600; background: var(--panel-2); }
+.opt-chain td.itm { background: rgba(232, 118, 26, .08); }
+.opt-chain tr.atm td.opt-strike { color: var(--accent); }
+.opt-chain tr.spot-line td { border-top: 2px solid var(--accent); }
+.opt-chain .model { color: var(--muted); }

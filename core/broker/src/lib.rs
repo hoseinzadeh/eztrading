@@ -24,7 +24,7 @@ pub use fills::{Fill, FillTracker};
 pub use guard::{Guarded, KillSwitch, Limits};
 pub use paper::PaperBroker;
 pub use record::{Call, Recording, Replay, ReplayGate, Sink};
-pub use options::{Leg, MultiLegRequest, NetPrice};
+pub use options::{Greeks, Leg, MultiLegRequest, NetPrice, OptionQuote};
 pub use rest::RestBroker;
 pub use types::*;
 
@@ -74,6 +74,14 @@ pub trait Broker: Send {
     /// The strikes listed for an underlying's options expiring on `expiry` (`YYYY-MM-DD`).
     fn option_strikes(&mut self, underlying: &str, expiry: &str) -> Result<Vec<f64>> {
         Err(BrokerError::unsupported(format!("{} does not list options (asked for `{underlying}` {expiry})", self.name())))
+    }
+
+    /// Every listed contract (calls and puts) of an underlying expiring on `expiry`
+    /// (`YYYY-MM-DD`), with prices and, when the brokerage gives them, volume, open
+    /// interest, implied volatility and greeks. By default it is built from
+    /// [`Broker::option_strikes`] and one quote per contract.
+    fn option_chain(&mut self, underlying: &str, expiry: &str) -> Result<Vec<OptionQuote>> {
+        options::chain_from_quotes(self, underlying, expiry)
     }
 
     /// The time of the bar about to be processed, in days since 1970-01-01 (UTC).
@@ -132,6 +140,9 @@ impl Broker for Box<dyn Broker> {
     }
     fn option_strikes(&mut self, underlying: &str, expiry: &str) -> Result<Vec<f64>> {
         (**self).option_strikes(underlying, expiry)
+    }
+    fn option_chain(&mut self, underlying: &str, expiry: &str) -> Result<Vec<OptionQuote>> {
+        (**self).option_chain(underlying, expiry)
     }
     fn on_clock(&mut self, now: f64) {
         (**self).on_clock(now)

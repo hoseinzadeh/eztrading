@@ -336,6 +336,9 @@ impl<B: Broker> Broker for Guarded<B> {
     fn option_strikes(&mut self, underlying: &str, expiry: &str) -> Result<Vec<f64>> {
         self.inner.option_strikes(underlying, expiry)
     }
+    fn option_chain(&mut self, underlying: &str, expiry: &str) -> Result<Vec<OptionQuote>> {
+        self.inner.option_chain(underlying, expiry)
+    }
     fn on_clock(&mut self, now: f64) {
         self.inner.on_clock(now)
     }

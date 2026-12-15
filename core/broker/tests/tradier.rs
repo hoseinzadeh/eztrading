@@ -173,6 +173,20 @@ fn route(st: &Arc<Mutex<State>>, method: &str, path: &str, query: &BTreeMap<Stri
             (Some("SPY"), Some("2025-01-17")) => (200, json!({"strikes": {"strike": [490.0, 495.0, 500.0, 505.0, 510.0]}})),
             _ => (200, json!({"strikes": "null"})),
         },
+        ("GET", "/v1/markets/options/chains") => match (query.get("symbol").map(String::as_str), query.get("expiration").map(String::as_str), query.get("greeks").map(String::as_str)) {
+            (Some("SPY"), Some("2025-01-17"), Some("true")) => (
+                200,
+                json!({"options": {"option": [
+                    {"symbol": "SPY250117P00500000", "strike": 500.0, "option_type": "put", "bid": 4.1, "ask": 4.3, "last": 4.2, "volume": 120, "open_interest": 3400, "contract_size": 100, "expiration_date": "2025-01-17",
+                     "greeks": {"delta": -0.48, "gamma": 0.03, "theta": -0.21, "vega": 0.35, "mid_iv": 0.182, "smv_vol": 0.18}},
+                    {"symbol": "SPY250117C00500000", "strike": 500.0, "option_type": "call", "bid": 5.0, "ask": 5.2, "last": 5.1, "volume": 300, "open_interest": 5100, "contract_size": 100, "expiration_date": "2025-01-17",
+                     "greeks": {"delta": 0.52, "gamma": 0.03, "theta": -0.22, "vega": 0.35, "mid_iv": 0.179}},
+                    {"symbol": "SPY250117C00495000", "strike": 495.0, "option_type": "call", "bid": 8.0, "ask": 8.4, "last": 0, "volume": 0, "open_interest": 10, "contract_size": 100, "expiration_date": "2025-01-17", "greeks": null}
+                ]}}),
+            ),
+            (Some("ONE"), Some("2025-01-17"), _) => (200, json!({"options": {"option": {"symbol": "ONE250117C00010000", "strike": 10.0, "option_type": "call", "bid": 1.0, "ask": 1.1, "last": 1.05}}})),
+            _ => (200, json!({"options": "null"})),
+        },
         ("GET", p) if p == format!("{acct}/balances") => (
             200,
             json!({"balances": {"total_cash": 10000.0, "total_equity": 12000.0, "account_type": "margin", "margin": {"stock_buying_power": 20000.0, "option_buying_power": 10000.0}}}),
@@ -481,4 +495,24 @@ fn expirations_and_strikes_come_from_the_option_endpoints() {
     let log = m.log();
     assert!(log.iter().any(|l| l.starts_with("GET /v1/markets/options/strikes?") && l.contains("symbol=SPY") && l.contains("expiration=2025-01-17")), "{log:?}");
     assert!(log.iter().all(|l| l.starts_with("GET")));
+}
+
+#[test]
+fn the_option_chain_comes_from_one_request_with_greeks() {
+    let m = Mock::start();
+    let mut b = m.broker();
+    let chain = b.option_chain("SPY", "2025-01-17").unwrap();
+    let syms: Vec<&str> = chain.iter().map(|q| q.symbol.as_str()).collect();
+    assert_eq!(syms, ["SPY250117C00495000", "SPY250117C00500000", "SPY250117P00500000"], "sorted by strike, calls first");
+    let call = &chain[1];
+    assert_eq!((call.right, call.strike, call.bid, call.ask, call.volume, call.open_interest), (options::Right::Call, 500.0, 5.0, 5.2, Some(300.0), Some(5100.0)));
+    assert_eq!((call.iv, call.greeks.unwrap().delta, call.greeks_source.as_str()), (Some(0.179), 0.52, "broker"));
+    assert_eq!(chain[2].greeks.unwrap().theta, -0.21);
+    // No greeks from the brokerage: none are made up here.
+    assert_eq!((chain[0].iv, chain[0].greeks, chain[0].last, chain[0].greeks_source.as_str()), (None, None, 0.0, ""));
+    // A lone contract is still a chain; nothing listed is an empty one.
+    assert_eq!(b.option_chain("ONE", "2025-01-17").unwrap().len(), 1);
+    assert!(b.option_chain("NONE", "2025-01-17").unwrap().is_empty());
+    assert_eq!(b.option_chain("SPY", "soon").unwrap_err().kind, ErrorKind::Rejected);
+    assert!(m.log().iter().any(|l| l.starts_with("GET /v1/markets/options/chains?") && l.contains("greeks=true")));
 }
