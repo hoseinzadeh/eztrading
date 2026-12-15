@@ -217,7 +217,7 @@ theta (per day); hover over a row for gamma and vega. The table keeps the
 through a brokerage) and, when a brokerage connection is picked as the source, by
 that account, with contracts, average cost, last price, the underlying's price,
 value and unrealised P&L. Backtest trades and the deployment views show option
-symbols as `SPY 21 Feb 25 500 call` rather than their OCC code.
+symbols as `SPY 2025-02-21 500 call` rather than their OCC code.
 
 [`examples/trend_spreads.sm`](../examples/trend_spreads.sm) is an options strategy
 to try it with; its backtests are in

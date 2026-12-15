@@ -45,6 +45,15 @@ function optionSourceChanged() {
   const sim = $('opt-source').value === 'simulated';
   document.querySelectorAll('.opt-sim').forEach((n) => { n.hidden = !sim; });
   $('opt-expiry').value = '';
+  $('opt-spot').value = '';
+}
+
+// A price typed for one underlying must not be sent for another: it would centre the
+// chain far from the real price. (Changing the source clears it, see above.)
+let lastUnderlying = '';
+function forgetPriceOfOtherUnderlying(symbol) {
+  if (lastUnderlying && symbol !== lastUnderlying) $('opt-spot').value = '';
+  lastUnderlying = symbol;
 }
 
 function optMsg(text) { $('opt-msg').textContent = text || ''; }
@@ -57,6 +66,7 @@ function numberOrNull(id) {
 async function loadChain() {
   const symbol = $('opt-symbol').value.trim().toUpperCase();
   if (!symbol) { optMsg('Enter the underlying, e.g. SPY.'); return; }
+  forgetPriceOfOtherUnderlying(symbol);
   const vol = numberOrNull('opt-vol');
   const body = {
     source: $('opt-source').value,
@@ -93,7 +103,9 @@ function drawChain(c) {
   if (c.volatility) parts.push(`priced at ${fmtNum(c.volatility * 100, 1)}% volatility`);
   parts.push(c.rows.length < c.strikes_total ? `${c.rows.length} of ${c.strikes_total} strikes` : `${c.strikes_total} strikes`);
   $('opt-head').textContent = parts.join(' · ');
-  $('opt-notes').textContent = (c.notes || []).join(' ');
+  const notes = $('opt-notes');
+  notes.textContent = '';
+  for (const n of c.notes || []) notes.append(el('div', { textContent: n }));
 
   const body = document.querySelector('#opt-chain tbody');
   body.textContent = '';
