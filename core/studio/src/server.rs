@@ -221,6 +221,7 @@ pub fn configure(cfg: &mut web::ServiceConfig, state: web::Data<AppState>) {
                 .route("/api/inference/connections/{name}", web::put().to(inference_save))
                 .route("/api/inference/connections/{name}", web::delete().to(inference_delete))
                 .route("/api/inference/connections/{name}/test", web::post().to(inference_test))
+                .route("/api/inference/test", web::post().to(inference_try))
                 .route("/api/settings", web::get().to(settings_get))
                 // before `{section}`: these names are taken, no section may use them
                 .route("/api/settings/export", web::get().to(settings_export))
@@ -1978,7 +1979,8 @@ async fn inference_provider_get(state: web::Data<AppState>, name: web::Path<Stri
 }
 
 /// Adds or replaces a provider mapping (the mapping's JSON is the body).
-async fn inference_provider_save(state: web::Data<AppState>, name: web::Path<String>, body: web::Json<Value>) -> ApiResult {
+async fn inference_provider_save(state: web::Data<AppState>, req: HttpRequest, name: web::Path<String>, body: web::Json<Value>) -> ApiResult {
+    may_write(&state, &req)?;
     let name = name.into_inner();
     let mapping = body.into_inner();
     if mapping.get("name").and_then(Value::as_str) != Some(name.as_str()) {
@@ -1989,7 +1991,8 @@ async fn inference_provider_save(state: web::Data<AppState>, name: web::Path<Str
     Ok(HttpResponse::Ok().json(json!({ "provider": { "name": spec.name, "description": spec.description, "base_url": spec.base_url } })))
 }
 
-async fn inference_provider_delete(state: web::Data<AppState>, name: web::Path<String>) -> ApiResult {
+async fn inference_provider_delete(state: web::Data<AppState>, req: HttpRequest, name: web::Path<String>) -> ApiResult {
+    may_write(&state, &req)?;
     let name = name.into_inner();
     let reg = state.live.inference().clone();
     if reg.provider_record(&name).is_none() {
@@ -2008,7 +2011,8 @@ async fn inference_export(state: web::Data<AppState>) -> ApiResult {
 
 /// Imports provider mappings and connections from JSON (see
 /// `Registry::import`): the database's configuration file or bare records.
-async fn inference_import(state: web::Data<AppState>, body: web::Json<Value>) -> ApiResult {
+async fn inference_import(state: web::Data<AppState>, req: HttpRequest, body: web::Json<Value>) -> ApiResult {
+    may_write(&state, &req)?;
     let reg = state.live.inference().clone();
     let doc = body.into_inner();
     let got = web::block(move || reg.import(&doc)).await.map_err(|e| ApiError::internal(e.to_string()))?.map_err(ApiError::bad)?;
@@ -2032,7 +2036,8 @@ struct SaveConnection {
     clear_key: bool,
 }
 
-async fn inference_save(state: web::Data<AppState>, name: web::Path<String>, body: web::Json<SaveConnection>) -> ApiResult {
+async fn inference_save(state: web::Data<AppState>, req: HttpRequest, name: web::Path<String>, body: web::Json<SaveConnection>) -> ApiResult {
+    may_write(&state, &req)?;
     let name = name.into_inner();
     let body = body.into_inner();
     if body.connection.name != name {
@@ -2049,7 +2054,8 @@ async fn inference_save(state: web::Data<AppState>, name: web::Path<String>, bod
     Ok(HttpResponse::Ok().json(json!({ "connection": view })))
 }
 
-async fn inference_delete(state: web::Data<AppState>, name: web::Path<String>) -> ApiResult {
+async fn inference_delete(state: web::Data<AppState>, req: HttpRequest, name: web::Path<String>) -> ApiResult {
+    may_write(&state, &req)?;
     let name = name.into_inner();
     let reg = state.live.inference().clone();
     if reg.get(&name).filter(|c| c.name == name).is_none() {
@@ -2066,7 +2072,9 @@ struct InferenceTest {
 }
 
 /// Sends one short question through the connection (it counts toward its limits).
-async fn inference_test(state: web::Data<AppState>, name: web::Path<String>, body: web::Json<InferenceTest>) -> ApiResult {
+async fn inference_test(state: web::Data<AppState>, req: HttpRequest, name: web::Path<String>, body: web::Json<InferenceTest>) -> ApiResult {
+    // A test sends the saved key out, so it is guarded like a change.
+    may_write(&state, &req)?;
     let name = name.into_inner();
     let reg = state.live.inference().clone();
     if reg.get(&name).filter(|c| c.name == name).is_none() {
@@ -2078,6 +2086,42 @@ async fn inference_test(state: web::Data<AppState>, name: web::Path<String>, bod
     }
     let started = std::time::Instant::now();
     let r = web::block(move || reg.complete(&name, &ezt_inference::Prompt { system: String::new(), prompt })).await.map_err(|e| ApiError::internal(e.to_string()))?;
+    let ms = started.elapsed().as_millis() as u64;
+    Ok(HttpResponse::Ok().json(match r {
+        Ok(a) => json!({ "ok": true, "text": a.text.chars().take(500).collect::<String>(), "input_tokens": a.input_tokens, "output_tokens": a.output_tokens, "ms": ms }),
+        Err(e) => json!({ "ok": false, "error": e.to_string(), "ms": ms }),
+    }))
+}
+
+#[derive(Deserialize)]
+struct TryConnection {
+    #[serde(flatten)]
+    connection: ezt_inference::ConnectionConfig,
+    /// A key to try instead of the saved one; never stored.
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    prompt: Option<String>,
+}
+
+/// Asks one short question with values that may not be saved yet (the Test button of
+/// the connection form). A saved key is only used if the values still talk to the host it
+/// was saved for. Not counted toward the connection's limits.
+async fn inference_try(state: web::Data<AppState>, req: HttpRequest, body: web::Json<TryConnection>) -> ApiResult {
+    may_write(&state, &req)?;
+    let body = body.into_inner();
+    let key = body.api_key.filter(|k| !k.trim().is_empty());
+    if key.as_ref().is_some_and(|k| k.len() > 4096 || k.chars().any(char::is_control)) {
+        return Err(ApiError::bad("the API key is not valid"));
+    }
+    let prompt = body.prompt.filter(|p| !p.trim().is_empty()).unwrap_or_else(|| "Reply with the single word OK.".into());
+    if prompt.chars().count() > 2000 {
+        return Err(ApiError::bad("the test prompt is too long"));
+    }
+    let reg = state.live.inference().clone();
+    let c = body.connection;
+    let started = std::time::Instant::now();
+    let r = web::block(move || reg.try_config(&c, key.as_deref(), &ezt_inference::Prompt { system: String::new(), prompt })).await.map_err(|e| ApiError::internal(e.to_string()))?;
     let ms = started.elapsed().as_millis() as u64;
     Ok(HttpResponse::Ok().json(match r {
         Ok(a) => json!({ "ok": true, "text": a.text.chars().take(500).collect::<String>(), "input_tokens": a.input_tokens, "output_tokens": a.output_tokens, "ms": ms }),
@@ -2686,6 +2730,57 @@ mod tests {
             self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(ezt_inference::Answer { text: format!("echo {}", p.prompt), input_tokens: 3, output_tokens: 2 })
         }
+    }
+
+    #[actix_web::test]
+    async fn ai_settings_need_write_access_and_unsaved_values_can_be_tried() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path());
+        let app = app!(st);
+        let req = |m: atest::TestRequest, uri: &str, body: Value| m.uri(uri).insert_header((header::HOST, "localhost")).set_json(body).to_request();
+        let example: Value = serde_json::from_str(include_str!("../../../examples/inference-providers/anthropic.json")).unwrap();
+        let mapping = example["configs"][0]["body"].clone();
+        let conn = json!({"name": "probe", "provider": "anthropic", "model": "m", "api_key": "sk-probe"});
+
+        // Like every other setting: refused when Studio listens beyond loopback without a token.
+        st.settings.set_write_policy(false, None);
+        for (m, uri, body) in [
+            (atest::TestRequest::post(), "/api/inference/import", example.clone()),
+            (atest::TestRequest::put(), "/api/inference/providers/anthropic", mapping.clone()),
+            (atest::TestRequest::put(), "/api/inference/connections/probe", conn.clone()),
+            (atest::TestRequest::post(), "/api/inference/connections/probe/test", json!({})),
+            (atest::TestRequest::post(), "/api/inference/test", conn.clone()),
+            (atest::TestRequest::delete(), "/api/inference/connections/probe", json!({})),
+            (atest::TestRequest::delete(), "/api/inference/providers/anthropic", json!({})),
+        ] {
+            assert_eq!(atest::call_service(&app, req(m, uri, body)).await.status(), StatusCode::FORBIDDEN, "{uri}");
+        }
+        st.settings.set_write_policy(false, Some("tok".into()));
+        let with_token = atest::TestRequest::post().insert_header(("X-Settings-Token", "tok"));
+        assert_eq!(atest::call_service(&app, req(with_token, "/api/inference/import", example)).await.status(), StatusCode::OK);
+        st.settings.set_write_policy(true, None);
+
+        // A copy of a mapping for another server can't take the environment's key with it.
+        let mut copy = mapping.clone();
+        copy["name"] = json!("elsewhere");
+        copy["base_url"] = json!("https://llm.example.net");
+        let r = atest::call_service(&app, req(atest::TestRequest::put(), "/api/inference/providers/elsewhere", copy.clone())).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        copy["key"] = json!({"required": true});
+        assert_eq!(atest::call_service(&app, req(atest::TestRequest::put(), "/api/inference/providers/elsewhere", copy)).await.status(), StatusCode::OK);
+
+        // The form's Test button: values that are not saved, and a key that is not kept.
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        st.live.inference().fake("probe", Arc::new(Echo(calls.clone())));
+        let t: Value = atest::call_and_read_body_json(&app, req(atest::TestRequest::post(), "/api/inference/test", json!({"name": "probe", "provider": "elsewhere", "model": "m", "api_key": "sk-probe", "prompt": "hi"}))).await;
+        assert_eq!((t["ok"].clone(), t["text"].clone()), (json!(true), json!("echo hi")), "{t}");
+        assert!(st.live.inference().get("probe").is_none(), "trying saves nothing");
+        assert!(!dir.path().join(".secrets").join("inference--probe--api_key.json").exists());
+        let t: Value = atest::call_and_read_body_json(&app, req(atest::TestRequest::post(), "/api/inference/test", json!({"name": "nokey", "provider": "elsewhere", "model": "m"}))).await;
+        assert_eq!(t["ok"], false, "{t}");
+        let bad = req(atest::TestRequest::post(), "/api/inference/test", json!({"name": "x", "provider": "elsewhere", "model": "m", "base_url": "http://example.com"}));
+        let t: Value = atest::call_and_read_body_json(&app, bad).await;
+        assert!(t["error"].as_str().unwrap().contains("https"), "{t}");
     }
 
     #[actix_web::test]

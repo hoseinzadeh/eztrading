@@ -237,8 +237,62 @@ impl Registry {
     pub fn save_provider(&self, mapping: &Value) -> Result<ProviderSpec, String> {
         check_provider_body(mapping)?;
         let spec = ProviderSpec::parse(&mapping.to_string())?;
+        self.check_key_env_hosts(std::slice::from_ref(&spec))?;
+        self.keep_keys_on_their_host(&spec)?;
         self.store.put(store::PROVIDER, &spec.name, mapping)?;
         Ok(spec)
+    }
+
+    /// A key from the server's environment goes to one host only: refuses mappings that
+    /// would send the same environment variable to two hosts, or move it to another host
+    /// when a mapping's address changes. `incoming` are the mappings about to be saved.
+    fn check_key_env_hosts(&self, incoming: &[ProviderSpec]) -> Result<(), String> {
+        let (stored, _) = self.providers();
+        let mut seen: BTreeMap<String, (String, String)> = BTreeMap::new(); // env -> (host, mapping)
+        let incoming_names: Vec<&str> = incoming.iter().map(|s| s.name.as_str()).collect();
+        let others = stored.values().filter(|s| !incoming_names.contains(&s.name.as_str()));
+        for spec in others.chain(incoming.iter()) {
+            let (Some(env), Some(host)) = (spec.key.env.as_deref().filter(|e| !e.is_empty()), host_of(&spec.base_url)) else { continue };
+            if let Some((h, other)) = seen.get(env) {
+                if *h != host {
+                    return Err(format!(
+                        "the environment variable {env} already holds the key for {h} (mapping `{other}`), so it can't also be used for {host}; leave the mapping's key variable empty and enter the key on each connection, or name another variable"
+                    ));
+                }
+            }
+            seen.insert(env.to_owned(), (host, spec.name.clone()));
+        }
+        for spec in incoming {
+            let (Some(old), Some(env)) = (stored.get(&spec.name), spec.key.env.as_deref().filter(|e| !e.is_empty())) else { continue };
+            let (old_host, new_host) = (host_of(&old.base_url), host_of(&spec.base_url));
+            if old.key.env.as_deref() == Some(env) && old_host != new_host {
+                return Err(format!(
+                    "the key in {env} was for {}; to point `{}` at {}, leave its key variable empty and enter the key on each connection, or name another variable",
+                    old_host.unwrap_or_default(),
+                    spec.name,
+                    new_host.unwrap_or_default()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Before a mapping's address changes: a saved key that was bound to the mapping's own
+    /// host (a record without `key_host`) stays bound to the old host, so the key is not sent
+    /// to the new one. The connection then shows that it needs its key again.
+    fn keep_keys_on_their_host(&self, spec: &ProviderSpec) -> Result<(), String> {
+        let Some(old) = self.provider(&spec.name) else { return Ok(()) };
+        let Some(old_host) = host_of(&old.base_url) else { return Ok(()) };
+        if host_of(&spec.base_url).as_deref() == Some(old_host.as_str()) {
+            return Ok(());
+        }
+        for (name, mut body) in self.store.list(store::CONNECTION)? {
+            if body.get("provider").and_then(Value::as_str) == Some(spec.name.as_str()) && body.get(KEY_FIELD).is_some() && body.get(KEY_HOST_FIELD).is_none() {
+                body[KEY_HOST_FIELD] = json!(old_host);
+                self.store.put(store::CONNECTION, &name, &body)?;
+            }
+        }
+        Ok(())
     }
 
     /// Removes a provider mapping that no connection uses.
@@ -385,8 +439,11 @@ impl Registry {
                 return Err(format!("secret `{name}` is not the key of a connection in this file"));
             }
         }
+        let incoming: Vec<ProviderSpec> = specs.values().map(|(s, _)| s.clone()).collect();
+        self.check_key_env_hosts(&incoming)?;
         let mut out = Imported::default();
-        for (name, (_, raw)) in &specs {
+        for (name, (spec, raw)) in &specs {
+            self.keep_keys_on_their_host(spec)?;
             self.store.put(store::PROVIDER, name, raw)?;
             out.providers.push(name.clone());
         }
@@ -836,6 +893,50 @@ mod tests {
         let mut bound = conn(Some(&url));
         bound["key_host"] = json!(host_of(&url).unwrap());
         reg.import(&file(bound)).unwrap();
+        assert_eq!(reg.view(&reg.get("c").unwrap())["key_source"], "saved");
+    }
+
+    #[test]
+    fn editing_a_mapping_never_moves_a_key_to_another_host() {
+        let reg = Registry::in_memory(env_with("OPENAI_API_KEY", "env-key"));
+        let openai = crate::example_mapping("openai-chat");
+        // A key imported without a host is bound to the mapping's own host.
+        reg.import(&json!({"format": "eztrading-config", "configs": [
+            {"kind": "inference_provider", "name": "openai-chat", "body": openai},
+            {"kind": "inference_connection", "name": "c", "body": {"name": "c", "provider": "openai-chat", "model": "m", "api_key": {"$secret": "inference/c/api_key"}}}],
+            "secrets": {"inference/c/api_key": "sk-for-openai"}})).unwrap();
+        assert_eq!(reg.view(&reg.get("c").unwrap())["key_source"], "saved");
+        let (url, rx) = stand_in(200, r#"{"choices":[{"message":{"content":"ok"}}]}"#, Duration::ZERO);
+
+        // The environment's key can't follow the mapping to another address...
+        let mut moved = openai.clone();
+        moved["base_url"] = json!(url);
+        assert!(reg.save_provider(&moved).unwrap_err().contains("OPENAI_API_KEY"));
+        // ...nor be shared with a copy of the mapping that talks to another server.
+        let mut copy = moved.clone();
+        copy["name"] = json!("deepseek");
+        assert!(reg.save_provider(&copy).unwrap_err().contains("OPENAI_API_KEY"));
+        let mut imported = copy.clone();
+        imported["name"] = json!("other");
+        assert!(reg.import(&json!({"providers": [imported]})).unwrap_err().contains("OPENAI_API_KEY"));
+        assert!(reg.provider("deepseek").is_none() && reg.provider("other").is_none());
+
+        // Without the variable the copy is fine, and a key entered for it goes only there.
+        copy["key"] = json!({"required": true});
+        reg.save_provider(&copy).unwrap();
+        let ds = conn("ds", "deepseek", None);
+        reg.save(&ds, Some("sk-for-deepseek"), false).unwrap();
+        assert_eq!(reg.view(&ds)["key_source"], "saved");
+        assert_eq!(reg.complete("ds", &Prompt { system: String::new(), prompt: "hi".into() }).unwrap().text, "ok");
+        assert!(rx.recv().unwrap().0.contains("authorization: Bearer sk-for-deepseek"));
+
+        // Moving the mapping itself keeps the saved key on the old host: it needs entering again.
+        moved["key"] = json!({"required": false});
+        reg.save_provider(&moved).unwrap();
+        assert_eq!(reg.record("c").unwrap()[KEY_HOST_FIELD], "api.openai.com");
+        assert_eq!(reg.view(&reg.get("c").unwrap())["key_source"], "none");
+        // Back on its own host, the key is used again.
+        reg.save_provider(&openai).unwrap();
         assert_eq!(reg.view(&reg.get("c").unwrap())["key_source"], "saved");
     }
 

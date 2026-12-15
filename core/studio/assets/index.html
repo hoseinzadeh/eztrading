@@ -480,6 +480,54 @@
   </form>
 </div>
 
+<div id="ai-conn-modal" class="modal" hidden>
+  <form id="ai-conn-form" class="modal-box wide" autocomplete="off">
+    <h2 id="aic-title">Add an AI connection</h2>
+    <div class="grid">
+      <label>Name <input id="aic-name" maxlength="64" required pattern="[A-Za-z0-9_\-]+" title="Letters, digits, - and _"></label>
+      <label>Provider <select id="aic-provider"></select></label>
+    </div>
+    <p id="aic-provider-desc" class="hint"></p>
+    <div class="set-fields">
+      <div class="set-field">
+        <label class="fl" for="aic-key">API key</label>
+        <div class="fi"><input id="aic-key" type="password" autocomplete="new-password" spellcheck="false"><label id="aic-clear-wrap" class="inline" hidden><input id="aic-clear" type="checkbox"> Remove the saved key</label></div>
+        <div class="fh" id="aic-key-help"></div>
+      </div>
+    </div>
+    <div id="aic-fields" class="set-fields"></div>
+    <ul id="aic-steps" class="bt-steps"></ul>
+    <div id="aic-error" class="error-box" hidden></div>
+    <div class="row"><button type="submit" id="aic-save" class="btn primary">Save</button><button type="button" id="aic-test" class="btn" title="Ask one short question with these values (it may cost a little)">Test</button><button type="button" id="aic-cancel" class="btn">Cancel</button></div>
+  </form>
+</div>
+
+<div id="ai-prov-modal" class="modal" hidden>
+  <form id="ai-prov-form" class="modal-box wide" autocomplete="off">
+    <h2 id="aip-title">Add an AI provider</h2>
+    <p class="hint">A provider is a JSON mapping that says how to call one kind of API: its address, headers, request body and where the answer is in the reply. A server that speaks the same API as a provider you already have (many speak OpenAI's chat API) only needs a copy of that provider with its own address.</p>
+    <div class="grid" id="aip-from-row">
+      <label>Start from <select id="aip-from"></select></label>
+    </div>
+    <div class="grid">
+      <label>Name <input id="aip-name" maxlength="64" required pattern="[A-Za-z0-9_\-]+" title="Letters, digits, - and _"></label>
+      <label>Server address <input id="aip-base" type="text" spellcheck="false" placeholder="https://api.example.com" required></label>
+      <label>Path <input id="aip-path" type="text" spellcheck="false" placeholder="/v1/chat/completions" required></label>
+      <label>Key environment variable <input id="aip-env" type="text" spellcheck="false" placeholder="none" title="An environment variable on the server that may hold the key. Leave empty to enter keys on each connection."></label>
+      <label class="check"><input id="aip-required" type="checkbox"> A key is required</label>
+    </div>
+    <label>Description <input id="aip-desc" type="text" spellcheck="false"></label>
+    <p id="aip-note" class="hint"></p>
+    <details id="aip-advanced">
+      <summary>The whole mapping as JSON</summary>
+      <p class="hint">Headers, request body, where the answer is, and the conversation format for the assistant. The fields above replace the same fields here when you save. Placeholders: {{model}}, {{system}}, {{prompt}}, {{max_tokens}}, {{temperature}}, and {{key}} in headers only. See docs/inference.md.</p>
+      <textarea id="aip-json" rows="16" spellcheck="false"></textarea>
+    </details>
+    <div id="aip-error" class="error-box" hidden></div>
+    <div class="row"><button type="submit" id="aip-save" class="btn primary">Save</button><button type="button" id="aip-cancel" class="btn">Cancel</button></div>
+  </form>
+</div>
+
 <div id="cluster-modal" class="modal" hidden>
   <form id="cluster-form" class="modal-box wide">
     <h2>Deploy to the server cluster</h2>
