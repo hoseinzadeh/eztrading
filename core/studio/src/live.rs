@@ -23,6 +23,7 @@ use crate::brokers::{Brokers, Disconnected};
 use crate::feed::{self, Feed, FeedSpec, Opened, Poll};
 use crate::market::Bar;
 use crate::model::{self, Severity};
+use crate::paper::{self, PaperResults};
 use crate::sim::{Clock, Config, Engine, PositionInfo, ProcessInfo, Risk, SimError, Stats, StepReport, Timeline, Trade};
 use ezt_broker as bk;
 use serde::{Deserialize, Serialize};
@@ -31,7 +32,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -194,6 +195,32 @@ pub struct DeployRequest {
     pub start: bool,
     #[serde(default)]
     pub execution: Execution,
+    /// A paper run: orders only go to the simulated account or a sandbox connection (see
+    /// [`paper::check_sandbox`]), and the results of every bar are saved in the database.
+    #[serde(default)]
+    pub paper: bool,
+    /// Past bars to give the strategy before its first live bar, so indicators that need history
+    /// (a 50-day average) work from the start. Only for a market-data feed with a bar size.
+    #[serde(default)]
+    pub warmup_bars: Option<usize>,
+}
+
+impl DeployRequest {
+    /// The brokerage connection orders go to, if any.
+    fn execution_broker(&self) -> Option<&str> {
+        match &self.execution {
+            Execution::Broker { broker, .. } => Some(broker),
+            Execution::Simulated => None,
+        }
+    }
+
+    /// The brokerage connection prices come from, if any.
+    fn feed_broker(&self) -> Option<&str> {
+        match &self.feed {
+            FeedSpec::Broker { broker, .. } => Some(broker),
+            _ => None,
+        }
+    }
 }
 
 fn default_cash() -> f64 {
@@ -227,6 +254,7 @@ fn read_log(dir: &Path) -> Vec<Entry> {
 fn replay(engine: &mut Engine, entries: Vec<Entry>) -> Option<String> {
     for entry in entries {
         let r = match entry {
+            Entry::Seed { bars } => bars.iter().try_for_each(|b| engine.seed(b)),
             Entry::Bar { bars } => engine.step(&bars).map(|_| ()),
             Entry::Tick { bars, at_ms, fresh } => engine.step_at(&bars, at_ms, fresh).map(|_| ()),
             Entry::Flatten => engine.flatten().map(|_| ()),
@@ -315,6 +343,9 @@ struct Stored {
     options: bk::options::SimulatedOptions,
     #[serde(default)]
     execution: Execution,
+    /// A paper run (see [`DeployRequest::paper`]).
+    #[serde(default)]
+    paper: bool,
     created_ms: u64,
     status: Status,
     reason: String,
@@ -325,6 +356,8 @@ struct Stored {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 enum Entry {
+    /// Past bars given to the strategy before it started (see [`DeployRequest::warmup_bars`]).
+    Seed { bars: Vec<BTreeMap<String, Bar>> },
     Bar { bars: BTreeMap<String, Bar> },
     /// A step on the wall clock (a stream): its time in Unix ms, and whether a new price arrived
     /// (otherwise a timed process was due). Replayed with the same time after a restart.
@@ -372,7 +405,16 @@ struct Inner {
     notifier: Arc<crate::notify::Notifier>,
     /// Streams: how long each price took from arrival to waking the strategy.
     latency: push::Latency,
+    /// Where paper runs save their results (set once Studio has opened the database).
+    results: Results,
+    /// The last error saving paper results, so it is reported once rather than every bar.
+    paper_error: Option<String>,
+    /// Fills made outside a bar (a manual flatten), saved with the next bar's results.
+    pending_fills: Vec<paper::Fill>,
 }
+
+/// Where paper runs keep their results; empty until [`Manager::set_results`].
+type Results = Arc<OnceLock<Arc<PaperResults>>>;
 
 pub struct Deployment {
     pub id: String,
@@ -396,6 +438,10 @@ pub struct Summary {
     /// `simulated`, or the name of the brokerage connection.
     pub execution: String,
     pub environment: Option<bk::Environment>,
+    /// A paper run: sandbox only, results saved in the database.
+    pub paper: bool,
+    /// Past bars the strategy was given before it started (included in `bars`).
+    pub warmup_bars: usize,
     pub symbols: Vec<String>,
     pub created_ms: u64,
     pub started_ms: Option<u64>,
@@ -507,6 +553,9 @@ pub struct Manager {
     limits: SharedLimits,
     /// The account's notification channels.
     notifier: Arc<crate::notify::Notifier>,
+    results: Results,
+    /// Every new deployment is a paper run (`ezt-studio --paper-only`).
+    paper_only: AtomicBool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -593,6 +642,8 @@ impl Manager {
             data,
             inference,
             limits: Arc::new(std::sync::RwLock::new(limits)),
+            results: Arc::new(OnceLock::new()),
+            paper_only: AtomicBool::new(false),
         });
         let entries = std::fs::read_dir(&m.root).map_err(|e| e.to_string())?;
         for entry in entries.flatten() {
@@ -639,6 +690,25 @@ impl Manager {
 
     pub fn limits(&self) -> LiveLimits {
         read_limits(&self.limits)
+    }
+
+    /// Where paper runs save their results. Set once; paper runs restored before it was set save
+    /// from their next bar on.
+    pub fn set_results(&self, results: Arc<PaperResults>) {
+        let _ = self.results.set(results);
+    }
+
+    pub fn results(&self) -> Option<Arc<PaperResults>> {
+        self.results.get().cloned()
+    }
+
+    /// Makes every new deployment a paper run.
+    pub fn set_paper_only(&self, on: bool) {
+        self.paper_only.store(on, Ordering::SeqCst);
+    }
+
+    pub fn paper_only(&self) -> bool {
+        self.paper_only.load(Ordering::SeqCst)
     }
 
     /// Applies new limits to the manager and every deployment.
@@ -708,8 +778,33 @@ impl Manager {
             return Err(LiveError::Invalid(format!("fix {} error(s) before deploying; first: line {}: {}", errors.len(), first.line, first.message)));
         }
         req.feed.validate().map_err(LiveError::Invalid)?;
+        let paper = req.paper || self.paper_only();
+        if paper {
+            for name in [req.execution_broker(), req.feed_broker()].into_iter().flatten() {
+                let spec = self.brokers.spec(name).map_err(LiveError::Invalid)?;
+                paper::check_sandbox(&spec).map_err(LiveError::Invalid)?;
+            }
+        }
         let bar_seconds = req.bar_seconds.unwrap_or_else(|| req.feed.default_bar_seconds());
-        let feed = feed::open_any(&req.feed, bar_seconds, Some(&self.brokers), Some(&self.data)).map_err(LiveError::Invalid)?;
+        let mut feed = feed::open_any(&req.feed, bar_seconds, Some(&self.brokers), Some(&self.data)).map_err(LiveError::Invalid)?;
+        let wanted = req.warmup_bars.unwrap_or(0);
+        let seeds = if wanted == 0 {
+            vec![]
+        } else {
+            let FeedSpec::Data { provider, symbols, bar_size: Some(size), .. } = &req.feed else {
+                return Err(LiveError::Invalid("past bars need a market-data feed with a bar size".into()));
+            };
+            let now = (now_ms() / 1000) as i64;
+            feed::past_bars(&self.data, provider, symbols, *size, wanted, now).map_err(LiveError::Invalid)?
+        };
+        if let Some(newest) = seeds.last().and_then(|b| b.values().next()) {
+            // Live bars start after the newest past one: it is not applied twice, and a day that
+            // finishes before the first poll is not missed.
+            match crate::market::parse_iso_timestamp(&newest.label) {
+                Some(t) => feed.resume_after(t),
+                None => feed.skip(1),
+            }
+        }
         let risk = Risk { max_position_value: req.max_position_value };
         let id = self.new_id();
         let dir = self.root.join(&id);
@@ -746,7 +841,7 @@ impl Manager {
             Some(b) => Engine::with_broker(strategy, &req.feed.symbols(), bar_seconds, &cfg, b),
             None => Engine::new(strategy, &req.feed.symbols(), bar_seconds, &cfg),
         };
-        let mut engine = match engine {
+        let mut engine = match engine.and_then(|mut e| seeds.iter().try_for_each(|b| e.seed(b)).map(|_| e)) {
             Ok(e) => e,
             Err(e) => {
                 let _ = std::fs::remove_dir_all(&dir);
@@ -777,6 +872,7 @@ impl Manager {
             max_drawdown_pct: req.max_drawdown_pct,
             options: req.options,
             execution,
+            paper,
             created_ms: now_ms(),
             status: if req.start { Status::Running } else { Status::Paused },
             reason: if req.start { String::new() } else { "deployed paused; resume it to start".into() },
@@ -788,6 +884,17 @@ impl Manager {
             let mut g = dep.lock();
             let msg = format!("deployed from {}", g.stored.strategy_file.clone().unwrap_or_else(|| "the editor".into()));
             g.event("deployed", msg, None);
+            if !seeds.is_empty() {
+                g.append(&Entry::Seed { bars: seeds.clone() }).map_err(LiveError::Internal)?;
+                let (from, to) = (seeds[0].values().next().map(|b| b.label.clone()).unwrap_or_default(), seeds[seeds.len() - 1].values().next().map(|b| b.label.clone()).unwrap_or_default());
+                let short = if seeds.len() < wanted { format!(" (the provider had only {} of the {wanted} asked for)", seeds.len()) } else { String::new() };
+                g.event("warmup", format!("started with {} past bars, {} to {}{short}", seeds.len(), &from[..from.len().min(10)], &to[..to.len().min(10)]), None);
+            }
+            if paper {
+                let where_ = if self.results().is_some() { "the database" } else { "nowhere yet (no database is open)" };
+                g.event("paper", format!("paper run: orders only go to a sandbox or the simulated account; results are saved in {where_}"), None);
+                g.save_paper_run();
+            }
             if let Some(w) = warning {
                 g.event("warning", w, None);
             }
@@ -819,6 +926,9 @@ impl Manager {
             limits: self.limits.clone(),
             notifier: self.notifier.clone(),
             latency: push::Latency::default(),
+            results: self.results.clone(),
+            paper_error: None,
+            pending_fills: vec![],
         };
         Ok(Arc::new(Deployment { id: stored.id, inner: Mutex::new(inner), kill: self.brokers.kill_switch(), shutdown: self.shutdown.clone() }))
     }
@@ -855,7 +965,13 @@ impl Manager {
                     Ok(spec) => spec.environment() == bk::Environment::Live,
                     Err(_) => false,
                 };
-                let effective = self.brokers.spec(broker).map(|spec| Brokers::effective_limits(&spec, limits));
+                let effective = self.brokers.spec(broker).and_then(|spec| {
+                    if stored.paper {
+                        // checked again: the connection may have been edited since the run started
+                        paper::check_sandbox(&spec)?;
+                    }
+                    Ok(Brokers::effective_limits(&spec, limits))
+                });
                 let made = effective.and_then(|l| self.brokers.trading(broker, l, sink.clone(), calls.clone(), gate.clone()));
                 let b: Box<dyn bk::Broker> = match made {
                     Ok(b) => b,
@@ -876,6 +992,7 @@ impl Manager {
         }
 
         // Replay the log: this restores positions, cash and every process state.
+        // Brokerage calls are answered from the recorded ones, nothing is sent again.
         let replay_error = replay(&mut engine, entries);
         let mut events: VecDeque<Event> = VecDeque::new();
         let mut next_seq = 1;
@@ -914,6 +1031,14 @@ impl Manager {
             match feed::open_any(&stored.feed, stored.bar_seconds, Some(&self.brokers), Some(&self.data)) {
                 Ok(mut f) => {
                     f.skip(engine.bar_count());
+                    // A paper run picks up after the last day it has, so a day that finished
+                    // while Studio was down is applied rather than taken as already seen.
+                    if stored.paper {
+                        let newest = stored.feed.symbols().first().and_then(|s| engine.bars(s).last()).and_then(|b| crate::market::parse_iso_timestamp(&b.label));
+                        if let Some(t) = newest {
+                            f.resume_after(t);
+                        }
+                    }
                     Some(f)
                 }
                 Err(e) => {
@@ -997,6 +1122,78 @@ impl Inner {
             self.stored.ended_ms = Some(now_ms());
         }
         let _ = self.persist();
+        self.save_paper_run();
+    }
+
+    // ---- paper runs ----------------------------------------------------------
+
+    fn paper_run(&self) -> paper::Run {
+        let s = &self.stored;
+        let status = serde_json::to_value(s.status).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
+        paper::Run {
+            id: s.id.clone(),
+            name: s.name.clone(),
+            strategy_file: s.strategy_file.clone(),
+            machine: self.engine.machine_name().to_owned(),
+            symbols: s.feed.symbols(),
+            execution: s.execution.describe(),
+            feed: s.feed.describe(),
+            initial_cash: s.initial_cash,
+            created_ms: s.created_ms,
+            warmup_bars: self.engine.warmup_bars(),
+            status,
+            reason: s.reason.clone(),
+            updated_ms: now_ms(),
+        }
+    }
+
+    fn paper_saved(&mut self, r: Result<(), String>) {
+        match r {
+            Ok(()) => self.paper_error = None,
+            Err(e) => {
+                if self.paper_error.as_deref() != Some(e.as_str()) {
+                    self.event("warning", format!("could not save the paper results: {e}"), None);
+                }
+                self.paper_error = Some(e);
+            }
+        }
+    }
+
+    /// Saves the run's description (on deploy and on every status change).
+    fn save_paper_run(&mut self) {
+        if !self.stored.paper {
+            return;
+        }
+        let Some(db) = self.results.get().cloned() else { return };
+        let r = db.save_run(&self.paper_run());
+        self.paper_saved(r);
+    }
+
+    /// Saves the run's state after a bar.
+    fn save_paper_point(&mut self, report: &StepReport) {
+        if !self.stored.paper {
+            return;
+        }
+        let Some(db) = self.results.get().cloned() else { return };
+        let closes = self.stored.feed.symbols().into_iter().filter_map(|s| self.engine.bars(&s).last().map(|b| (s, b.close))).collect();
+        let mut fills = std::mem::take(&mut self.pending_fills);
+        fills.extend(report.trades.iter().map(paper::Fill::from));
+        let point = paper::Point {
+            run: self.stored.id.clone(),
+            label: report.label.clone(),
+            ts_ms: now_ms(),
+            equity: report.equity,
+            cash: self.engine.cash(),
+            closes,
+            positions: self.engine.positions().iter().filter(|p| p.shares != 0.0).map(paper::Holding::from).collect(),
+            fills,
+        };
+        let mut r = db.save_point(&point);
+        if r.is_ok() && self.engine.bar_count() == self.engine.warmup_bars() + 1 {
+            // the first live bar: the run record is there already, but say what it starts from
+            r = db.save_run(&self.paper_run());
+        }
+        self.paper_saved(r);
     }
 
     fn trade_events(&mut self, trades: &[Trade]) {
@@ -1011,6 +1208,7 @@ impl Inner {
     fn after_step(&mut self, report: &StepReport) {
         self.last_bar_ms = Some(now_ms());
         self.feed_failures = 0;
+        self.save_paper_point(report);
         self.trade_events(&report.trades);
         for t in &report.transitions {
             self.event("state", format!("{}: {} → {}", t.process, t.from, t.to), serde_json::to_value(t).ok());
@@ -1078,6 +1276,9 @@ impl Inner {
         } else {
             self.event("flatten", format!("closed {} position(s) at the latest price", trades.len()), None);
             self.trade_events(&trades);
+            if self.stored.paper {
+                self.pending_fills.extend(trades.iter().map(paper::Fill::from));
+            }
         }
         Ok(())
     }
@@ -1105,6 +1306,8 @@ impl Inner {
             feed: self.stored.feed.describe(),
             execution: self.stored.execution.describe(),
             environment: self.broker_env(),
+            paper: self.stored.paper,
+            warmup_bars: self.engine.warmup_bars(),
             symbols: self.stored.feed.symbols(),
             created_ms: self.stored.created_ms,
             started_ms: self.stored.started_ms,
@@ -1184,7 +1387,7 @@ impl Deployment {
             },
             orders: g.engine.recent_orders(50),
             feed_health: FeedHealth { consecutive_failures: g.feed_failures, last_error: g.last_feed_error.clone(), latency: g.latency.view() },
-            first_close: bars.first().map(|b| b.close),
+            first_close: bars.get(g.engine.warmup_bars()).map(|b| b.close),
             series: Series {
                 from,
                 labels: bars[from..].iter().map(|b| b.label.clone()).collect(),
@@ -1464,6 +1667,8 @@ mod tests {
             max_drawdown_pct: None,
             start: true,
             execution: Execution::Simulated,
+            paper: false,
+            warmup_bars: None,
         }
     }
 
@@ -2207,6 +2412,171 @@ mod tests {
             assert!(m.deploy(live(None, lim.clone(), quotes())).unwrap_err().to_string().contains("type its name"));
             assert!(m.deploy(live(Some("real"), bk::Limits::default(), quotes())).unwrap_err().to_string().contains("max_order_value"));
             assert!(m.deploy(live(Some("real"), lim, csv_feed(&[1.0, 2.0], 50))).unwrap_err().to_string().contains("real prices"));
+            m.shutdown();
+        }
+    }
+
+    // ---- paper runs -------------------------------------------------------------
+
+    mod paper_runs {
+        use super::*;
+        use crate::brokers::tests::{add_live_connection, workspace_with};
+        use ezt_broker::fake::{FakeServer, Flavor};
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::Mutex;
+
+        const KEY: &str = "PAPER-KEY-0123";
+
+        /// A stand-in for a market-data provider (the Twelve Data mapping) serving daily bars. The
+        /// bars end three days ago; each close pushed to `extra` adds the next day, as if it had
+        /// just finished (two at most, the last one yesterday).
+        struct FakeDays {
+            base: String,
+            extra: Arc<Mutex<Vec<f64>>>,
+        }
+
+        fn fake_days(closes: Vec<f64>) -> FakeDays {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let extra: Arc<Mutex<Vec<f64>>> = Arc::default();
+            let more = extra.clone();
+            std::thread::spawn(move || {
+                for sock in listener.incoming() {
+                    let Ok(mut sock) = sock else { continue };
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).unwrap_or(0);
+                    let line = String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("").to_owned();
+                    let today = (now_ms() / 1000) as i64 / 86_400 * 86_400;
+                    let day = |t: i64| crate::market::iso_timestamp(t)[..10].to_owned();
+                    let mut values = vec![];
+                    for (i, c) in more.lock().unwrap().iter().enumerate().rev() {
+                        let t = today - (2 - i as i64) * 86_400;
+                        values.push(serde_json::json!({"datetime": day(t), "open": c.to_string(), "high": c.to_string(), "low": c.to_string(), "close": c.to_string(), "volume": "1000"}));
+                    }
+                    for (i, c) in closes.iter().rev().enumerate() {
+                        let t = today - 3 * 86_400 - i as i64 * 86_400;
+                        values.push(serde_json::json!({"datetime": day(t), "open": c.to_string(), "high": c.to_string(), "low": c.to_string(), "close": c.to_string(), "volume": "1000"}));
+                    }
+                    let body = if !line.contains(&format!("apikey={KEY}")) {
+                        r#"{"code":401,"message":"apikey is incorrect","status":"error"}"#.to_owned()
+                    } else if line.contains("/time_series") {
+                        serde_json::json!({"meta": {"symbol": "AAPL"}, "status": "ok", "values": values}).to_string()
+                    } else {
+                        r#"{"price":100.0}"#.to_owned()
+                    };
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = sock.write_all(resp.as_bytes());
+                }
+            });
+            FakeDays { base, extra }
+        }
+
+        fn data_registry(base: &str) -> Arc<ezt_data::Registry> {
+            let base = base.to_owned();
+            let env: ezt_data::keys::EnvFn = Arc::new(move |n| match n {
+                "TWELVEDATA_API_URL" => Some(base.clone()),
+                "TWELVEDATA_API_KEY" => Some(KEY.into()),
+                "EZT_DATA_KEYS" => Some("TWELVEDATA_API_KEY".into()),
+                _ => None,
+            });
+            let reg = ezt_data::Registry::new(ezt_data::MemoryConfig::new(), ezt_data::Keys::new(env));
+            reg.import_file(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/data-providers/twelvedata.json")).unwrap();
+            Arc::new(reg)
+        }
+
+        fn manager(dir: &Path, brokers: Arc<Brokers>, data: &Arc<ezt_data::Registry>, results: &Arc<PaperResults>) -> Arc<Manager> {
+            let inference = Arc::new(ezt_inference::Registry::in_workspace(dir, Arc::new(|_: &str| None)));
+            let m = Manager::open_full(dir, brokers, inference, LiveLimits::default(), data.clone()).unwrap();
+            m.set_results(results.clone());
+            m
+        }
+
+        fn paper_request(warmup: usize) -> DeployRequest {
+            let feed = FeedSpec::Data { provider: "twelvedata".into(), symbols: vec!["AAPL".into()], bar_size: Some("1day".parse().unwrap()), interval_secs: 5 };
+            let mut r = request(THRESHOLD, feed);
+            r.paper = true;
+            r.warmup_bars = Some(warmup);
+            r
+        }
+
+        #[test]
+        fn a_paper_run_starts_warm_saves_each_day_and_keeps_its_history_after_a_restart() {
+            let fake = fake_days((0..60).map(|i| 100.0 + (i % 5) as f64).collect());
+            let dir = tempfile::tempdir().unwrap();
+            let data = data_registry(&fake.base);
+            let results = Arc::new(PaperResults::in_memory());
+            let brokers = Arc::new(crate::brokers::tests::reopen(dir.path(), false, Arc::new(|_: &str| None)));
+            let m = manager(dir.path(), brokers.clone(), &data, &results);
+            let s = m.deploy(paper_request(40)).unwrap();
+            assert!(s.paper);
+            assert_eq!(s.warmup_bars, 40, "the strategy starts with 40 past days");
+            let run = results.run(&s.id).unwrap().expect("the run is saved when it starts");
+            assert_eq!((run.symbols.clone(), run.warmup_bars), (vec!["AAPL".to_string()], 40));
+            // The newest past day is not delivered again as a live one (the first poll is at 5 s).
+            std::thread::sleep(Duration::from_millis(5600));
+            assert_eq!(results.points(&s.id).unwrap().len(), 0);
+            let dep = m.get(&s.id).unwrap();
+            assert_eq!(bars(&dep), 40);
+
+            // A new day finishes below the floor; the strategy buys and the order fills on the next day.
+            fake.extra.lock().unwrap().push(90.0);
+            wait_until("the new day to be saved", || results.points(&s.id).unwrap().len() == 1);
+            assert_eq!(results.report(&s.id, true).unwrap().unwrap().summary.days, 1);
+            fake.extra.lock().unwrap().push(91.0);
+            wait_until("the second day to be saved", || results.points(&s.id).unwrap().len() == 2);
+            let report = results.report(&s.id, true).unwrap().unwrap();
+            assert_eq!(report.labels.len(), 2);
+            assert!(report.labels[0] < report.labels[1]);
+            assert!(report.fills.iter().any(|f| f.side.eq_ignore_ascii_case("buy") && f.symbol == "AAPL"), "{:?}", report.fills);
+            assert!(report.positions.iter().any(|p| p.symbol == "AAPL" && p.shares > 0.0));
+            m.shutdown();
+
+            // After a restart the past days are replayed from the log, not fetched again as live ones.
+            let m2 = manager(dir.path(), brokers, &data, &results);
+            let dep = m2.get(&s.id).unwrap();
+            assert_eq!(dep.summary().warmup_bars, 40);
+            assert_eq!(bars(&dep), 42);
+            std::thread::sleep(Duration::from_millis(5600));
+            assert_eq!(results.points(&s.id).unwrap().len(), 2, "the same day is not saved twice");
+            m2.shutdown();
+            // Results outlive the deployment.
+            assert_eq!(results.summaries(&|_| false).unwrap().len(), 1);
+        }
+
+        #[test]
+        fn paper_runs_refuse_real_money_connections_and_paper_only_studios_refuse_everything_else() {
+            let fake = FakeServer::start(Flavor::Alpaca, "key-123", "", 50_000.0);
+            fake.price("ACME", 100.0);
+            let (dir, brokers) = workspace_with("alpaca-paper.json", &fake.url());
+            let m = Manager::open_with(dir.path(), Arc::new(brokers)).unwrap();
+            add_live_connection(m.brokers());
+            let quotes = |broker: &str| FeedSpec::Broker { broker: broker.into(), symbols: vec!["ACME".into()], tick_ms: 250 };
+            let mut r = request(THRESHOLD, quotes("real"));
+            r.paper = true;
+            r.execution = Execution::Broker { broker: "real".into(), limits: bk::Limits::default(), confirm: Some("real".into()) };
+            let e = m.deploy(r).unwrap_err().to_string();
+            assert!(e.contains("real money"), "{e}");
+            // Quotes from a real-money connection are refused too.
+            let mut r = request(THRESHOLD, quotes("real"));
+            r.paper = true;
+            assert!(m.deploy(r).unwrap_err().to_string().contains("real money"));
+            // A sandbox connection is fine.
+            let mut r = request(THRESHOLD, quotes("alpaca-paper"));
+            r.paper = true;
+            r.execution = Execution::Broker { broker: "alpaca-paper".into(), limits: bk::Limits::default(), confirm: None };
+            let s = m.deploy(r).unwrap();
+            assert!(s.paper);
+            // Warm-up needs daily bars from a data provider.
+            let mut r = request(THRESHOLD, quotes("alpaca-paper"));
+            r.warmup_bars = Some(10);
+            assert!(m.deploy(r).unwrap_err().to_string().contains("past bars"));
+            // With --paper-only every deployment is a paper run, even one that does not ask.
+            m.set_paper_only(true);
+            let mut r = request(THRESHOLD, quotes("real"));
+            r.execution = Execution::Broker { broker: "real".into(), limits: bk::Limits::default(), confirm: Some("real".into()) };
+            assert!(m.deploy(r).unwrap_err().to_string().contains("real money"));
+            assert!(m.deploy(request(THRESHOLD, csv_feed(&[100.0, 101.0], 50))).unwrap().paper);
             m.shutdown();
         }
     }

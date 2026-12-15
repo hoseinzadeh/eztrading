@@ -19,6 +19,7 @@ pub mod market;
 pub mod model;
 pub mod passkeys;
 pub mod options_view;
+pub mod paper;
 pub mod server;
 pub mod settings;
 pub mod sim;

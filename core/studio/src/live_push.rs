@@ -338,6 +338,8 @@ mod tests {
             max_drawdown_pct: None,
             start: true,
             execution: Execution::Simulated,
+            paper: false,
+            warmup_bars: None,
         }
     }
 

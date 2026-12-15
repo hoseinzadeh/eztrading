@@ -39,6 +39,9 @@ pub const COMPARE_JS: &str = include_str!("../assets/compare.js");
 pub const CHARTS_JS: &str = include_str!("../assets/charts.js");
 pub const NOTIFY_JS: &str = include_str!("../assets/notify.js");
 pub const OPTIONS_JS: &str = include_str!("../assets/options.js");
+pub const PAPER_JS: &str = include_str!("../assets/paper.js");
+/// The strategy a new paper run starts with unless another is picked.
+pub const TREND_RIDER: &str = include_str!("../../../examples/trend_rider.sm");
 
 
 pub type SharedLlm = Arc<dyn Llm>;
@@ -146,6 +149,7 @@ pub fn configure(cfg: &mut web::ServiceConfig, state: web::Data<AppState>) {
                 .route("/charts.js", web::get().to(|| async { page("text/javascript; charset=utf-8", CHARTS_JS) }))
                 .route("/compare.js", web::get().to(|| async { page("text/javascript; charset=utf-8", COMPARE_JS) }))
                 .route("/options.js", web::get().to(|| async { page("text/javascript; charset=utf-8", OPTIONS_JS) }))
+                .route("/paper.js", web::get().to(|| async { page("text/javascript; charset=utf-8", PAPER_JS) }))
                 .route("/sml-language.js", web::get().to(|| async { page("text/javascript; charset=utf-8", SML_JS) }))
                 .route("/favicon.ico", web::get().to(|| async { HttpResponse::NoContent().finish() }))
                 .route("/api/health", web::get().to(health))
@@ -195,6 +199,9 @@ pub fn configure(cfg: &mut web::ServiceConfig, state: web::Data<AppState>) {
                 .route("/api/options/sources", web::get().to(options_sources))
                 .route("/api/options/chain", web::post().to(options_chain))
                 .route("/api/options/positions", web::get().to(options_positions))
+                .route("/api/paper", web::get().to(paper_list))
+                .route("/api/paper/{id}", web::get().to(paper_report))
+                .route("/api/paper/{id}", web::delete().to(paper_delete))
                 .route("/api/live", web::get().to(live_list))
                 .route("/api/live", web::post().to(live_deploy))
                 .route("/api/live/emergency-stop", web::post().to(live_emergency))
@@ -1409,7 +1416,82 @@ async fn live_list(state: web::Data<AppState>) -> ApiResult {
         "max_bars": state.live.limits().max_bars,
         "data_providers": state.live.data().list(),
         "kill_switch": state.live.brokers().kill_switch().is_tripped(),
+        "paper_only": state.live.paper_only(),
     })))
+}
+
+// ---- paper runs ----------------------------------------------------------------
+
+fn paper_store(state: &AppState) -> Result<Arc<crate::paper::PaperResults>, ApiError> {
+    state.live.results().ok_or_else(|| ApiError::conflict("paper results are not available: Studio has no database open"))
+}
+
+/// Paper runs with their results so far, and what a new one can use: connections that pass the
+/// sandbox check, providers with daily history, and the default strategy.
+async fn paper_list(state: web::Data<AppState>) -> ApiResult {
+    let live = state.live.clone();
+    let store = state.live.results();
+    let v = web::block(move || -> Result<Value, String> {
+        let ids: std::collections::BTreeSet<String> = live.list().into_iter().map(|d| d.id).collect();
+        let (runs, storage) = match &store {
+            Some(s) => (s.summaries(&|id| ids.contains(id))?, Some(s.describe())),
+            None => (vec![], None),
+        };
+        let connections: Vec<Value> = live
+            .brokers()
+            .list()
+            .into_iter()
+            .map(|b| {
+                let check = live.brokers().spec(&b.name).and_then(|spec| crate::paper::check_sandbox(&spec));
+                json!({ "name": b.name, "description": b.description, "ready": b.ready, "sandbox": check.is_ok(), "why": check.err() })
+            })
+            .collect();
+        let providers: Vec<Value> = live
+            .data()
+            .list()
+            .into_iter()
+            .filter(|p| p.history && p.bar_sizes.iter().any(|s| s == "1day"))
+            .map(|p| json!({ "name": p.name, "description": p.description, "ready": p.ready }))
+            .collect();
+        Ok(json!({
+            "runs": runs,
+            "storage": storage,
+            "paper_only": live.paper_only(),
+            "connections": connections,
+            "providers": providers,
+            "default_strategy": { "name": "trend_rider.sm", "source": TREND_RIDER },
+        }))
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?
+    .map_err(ApiError::internal)?;
+    Ok(HttpResponse::Ok().json(v))
+}
+
+async fn paper_report(state: web::Data<AppState>, id: web::Path<String>) -> ApiResult {
+    let store = paper_store(&state)?;
+    let deployed = state.live.get(&id).is_ok();
+    let id = id.into_inner();
+    let r = web::block(move || store.report(&id, deployed)).await.map_err(|e| ApiError::internal(e.to_string()))?.map_err(ApiError::internal)?;
+    match r {
+        Some(r) => Ok(HttpResponse::Ok().json(r)),
+        None => Err(ApiError::not_found("no such paper run")),
+    }
+}
+
+/// Removes a run's saved results. A run whose deployment is still there must be deleted from the
+/// Live view first, so results are never removed from under a running deployment.
+async fn paper_delete(state: web::Data<AppState>, id: web::Path<String>) -> ApiResult {
+    let store = paper_store(&state)?;
+    if state.live.get(&id).is_ok() {
+        return Err(ApiError::conflict("stop and delete the deployment in the Live view first; its results stay here until you delete them"));
+    }
+    let id = id.into_inner();
+    let removed = web::block(move || store.delete(&id)).await.map_err(|e| ApiError::internal(e.to_string()))?.map_err(ApiError::internal)?;
+    if !removed {
+        return Err(ApiError::not_found("no such paper run"));
+    }
+    Ok(HttpResponse::Ok().json(json!({ "ok": true })))
 }
 
 // ---- the server cluster (srvman) -------------------------------------------
@@ -3152,6 +3234,51 @@ mod tests {
         let del = atest::TestRequest::delete().uri(&format!("/api/live/{id}")).insert_header((header::HOST, "localhost")).to_request();
         assert_eq!(atest::call_service(&app, del).await.status(), StatusCode::OK);
         assert_eq!(atest::call_service(&app, get(&format!("/api/live/{id}")).to_request()).await.status(), StatusCode::NOT_FOUND);
+        st.live.shutdown();
+    }
+
+    #[actix_web::test]
+    async fn paper_runs_over_http() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path());
+        let app = app!(st);
+        // Without a database there is nothing to list yet, and nothing to read.
+        let p: Value = atest::call_and_read_body_json(&app, get("/api/paper").to_request()).await;
+        assert_eq!((p["runs"].clone(), p["storage"].clone(), p["paper_only"].clone()), (json!([]), Value::Null, json!(false)));
+        assert!(p["default_strategy"]["source"].as_str().unwrap().contains("machine"));
+        assert_eq!(atest::call_service(&app, get("/api/paper/x").to_request()).await.status(), StatusCode::CONFLICT);
+        assert_eq!(atest::call_service(&app, get("/paper.js").to_request()).await.status(), StatusCode::OK);
+
+        st.live.set_results(Arc::new(crate::paper::PaperResults::in_memory()));
+        let prices: Vec<String> = (0..30).map(|i| format!("{}", 100 + (i % 7) * 2 - 6)).collect();
+        let feed = json!({"kind": "replay", "data": {"source": "csv", "csv": format!("close\n{}", prices.join("\n"))}, "tick_ms": 20});
+        let mut body = deploy_body(feed);
+        body["paper"] = json!(true);
+        let s: Value = atest::call_and_read_body_json(&app, post("/api/live", body).to_request()).await;
+        assert_eq!(s["paper"], true, "{s}");
+        let id = s["id"].as_str().unwrap().to_owned();
+        let mut days = 0;
+        for _ in 0..500 {
+            let p: Value = atest::call_and_read_body_json(&app, get("/api/paper").to_request()).await;
+            days = p["runs"][0]["days"].as_u64().unwrap_or(0);
+            if days >= 30 { break; }
+            actix_web::rt::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(days, 30);
+        let r: Value = atest::call_and_read_body_json(&app, get(&format!("/api/paper/{id}")).to_request()).await;
+        assert_eq!(r["labels"].as_array().unwrap().len(), 30);
+        assert_eq!(r["buy_hold"].as_array().unwrap().len(), 30);
+        assert_eq!(r["summary"]["deployed"], true);
+        assert!(!r["fills"].as_array().unwrap().is_empty(), "the threshold strategy trades on these prices");
+
+        // Results stay until the deployment is gone and they are deleted on purpose.
+        assert_eq!(atest::call_service(&app, delete_at(&format!("/api/paper/{id}")).to_request()).await.status(), StatusCode::CONFLICT);
+        let _ = atest::call_service(&app, post(&format!("/api/live/{id}/stop"), json!({})).to_request()).await;
+        assert_eq!(atest::call_service(&app, delete_at(&format!("/api/live/{id}")).to_request()).await.status(), StatusCode::OK);
+        let r: Value = atest::call_and_read_body_json(&app, get(&format!("/api/paper/{id}")).to_request()).await;
+        assert_eq!(r["summary"]["deployed"], false);
+        assert_eq!(atest::call_service(&app, delete_at(&format!("/api/paper/{id}")).to_request()).await.status(), StatusCode::OK);
+        assert_eq!(atest::call_service(&app, get(&format!("/api/paper/{id}")).to_request()).await.status(), StatusCode::NOT_FOUND);
         st.live.shutdown();
     }
 

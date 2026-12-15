@@ -370,6 +370,15 @@ td.st-filled { color: var(--good); } td.st-rejected, td.st-canceled, td.st-expir
 .cmp-bad { color: var(--bad); }
 #cmp-notes { white-space: pre-line; margin-top: 10px; }
 #cmp-provider-why { white-space: pre-line; margin-top: 8px; }
+.pp-list { list-style: none; margin: 0; padding: 0; }
+.pp-run { display: flex; flex-direction: column; padding: 7px 8px; border-radius: 6px; cursor: pointer; }
+.pp-run:hover, .pp-run.active { background: var(--line); }
+.pp-run b { font-weight: 600; font-size: 13px; color: var(--text); }
+.pp-run small { color: var(--muted); font-size: 11.5px; }
+.pp-kpis { display: grid; grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: 8px; margin: 10px 0 14px; }
+.pp-kpi { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; display: flex; flex-direction: column; }
+.pp-kpi small { color: var(--muted); font-size: 11.5px; }
+.pp-kpi b { font-size: 16px; }
 @media (max-width: 800px) { .compare { grid-template-columns: 1fr; overflow: auto; } .cmp-side { max-height: 240px; } }
 #cmp-table th:first-child, #cmp-table td:first-child { text-align: left; }
 
