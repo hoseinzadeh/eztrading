@@ -1,6 +1,6 @@
 [Unit]
 Description=EZTrading Strategy Studio
-After=network-online.target mysql.service
+After=network-online.target mysql.service mysqld.service mariadb.service
 Wants=network-online.target
 
 [Service]

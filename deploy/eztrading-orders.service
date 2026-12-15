@@ -1,6 +1,6 @@
 [Unit]
 Description=EZTrading order server (the only program that places bots' real orders)
-After=network-online.target mysql.service
+After=network-online.target mysql.service mysqld.service mariadb.service
 Wants=network-online.target
 
 [Service]

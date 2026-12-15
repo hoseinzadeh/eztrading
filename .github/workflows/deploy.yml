@@ -14,6 +14,10 @@ on:
         description: Install even if the replay check finds a difference
         type: boolean
         default: false
+      install:
+        description: Install on the server (off only builds the release)
+        type: boolean
+        default: true
 
 # One deploy at a time, and never cancel one half way.
 concurrency:
@@ -24,7 +28,7 @@ permissions:
   contents: read
 
 jobs:
-  build:
+  test:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -35,10 +39,29 @@ jobs:
           cargo build --workspace
           cargo test --workspace
           scripts/check-cpp.sh
-      - name: Build the release
+
+  build:
+    needs: test
+    runs-on: ubuntu-24.04
+    # Built on the server's own system, so the programs find the same system libraries there.
+    # The repository variable DEPLOY_BUILD_IMAGE names it (ubuntu:24.04 for an Ubuntu server).
+    container: ${{ vars.DEPLOY_BUILD_IMAGE || 'almalinux:8' }}
+    steps:
+      - name: Git, for the checkout
+        shell: bash
         run: |
-          cargo build --release --workspace
-          deploy/bundle.sh target/release eztrading.tar.gz
+          if command -v dnf >/dev/null; then dnf install -y git tar gzip
+          else apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -yq git ca-certificates; fi
+      - uses: actions/checkout@v4
+      - name: Compilers and Rust
+        shell: bash
+        run: deploy/build-release.sh --deps-only
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ vars.DEPLOY_BUILD_IMAGE || 'almalinux:8' }}
+      - name: Build the release
+        shell: bash
+        run: deploy/build-release.sh eztrading.tar.gz
       - uses: actions/upload-artifact@v4
         with:
           name: release
@@ -47,6 +70,7 @@ jobs:
 
   deploy:
     needs: build
+    if: github.event_name != 'workflow_dispatch' || inputs.install
     runs-on: ubuntu-24.04
     # Add required reviewers to this environment to approve each deploy by hand.
     environment: production
@@ -57,6 +81,7 @@ jobs:
       - name: Install on the server
         env:
           HOST: ${{ secrets.DEPLOY_HOST }}
+          PORT: ${{ vars.DEPLOY_SSH_PORT || '22' }}
           KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
           CLUSTER: ${{ inputs.cluster && '--cluster' || '' }}
@@ -65,5 +90,5 @@ jobs:
           install -d -m 700 ~/.ssh
           (umask 077; printf '%s\n' "$KEY" > ~/.ssh/deploy)
           printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
-          scp -i ~/.ssh/deploy -o BatchMode=yes eztrading.tar.gz "deploy@$HOST:eztrading.tar.gz"
-          ssh -i ~/.ssh/deploy -o BatchMode=yes "deploy@$HOST" "sudo /usr/local/sbin/eztrading-deploy /home/deploy/eztrading.tar.gz $CLUSTER $FORCE"
+          scp -P "$PORT" -i ~/.ssh/deploy -o BatchMode=yes eztrading.tar.gz "deploy@$HOST:eztrading.tar.gz"
+          ssh -p "$PORT" -i ~/.ssh/deploy -o BatchMode=yes "deploy@$HOST" "sudo /usr/local/sbin/eztrading-deploy /home/deploy/eztrading.tar.gz $CLUSTER $FORCE"

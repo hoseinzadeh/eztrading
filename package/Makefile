@@ -3,7 +3,7 @@
 CC=c++
 CFLAGS=--std=c++20 -g3 -O0
 CARGO=cargo
-CLANG=clang
+CLANG?=clang
 CLANGFLAGS=-dynamiclib --std=c++20 -lstdc++
 # Path to the SML compiler (the `compile` binary built from core/transpiler)
 SML?=compile

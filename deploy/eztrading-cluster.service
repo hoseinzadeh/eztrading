@@ -1,6 +1,6 @@
 [Unit]
 Description=EZTrading cluster (srvman and the servers it starts)
-After=network-online.target mysql.service ssh.service eztrading-orders.service
+After=network-online.target mysql.service mysqld.service mariadb.service ssh.service sshd.service eztrading-orders.service
 Wants=network-online.target eztrading-orders.service
 
 [Service]
