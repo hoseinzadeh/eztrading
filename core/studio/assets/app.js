@@ -794,7 +794,7 @@ function showCharts(prefix, ids, data) {
   holder.identity = identity;
   const xy = (values) => values.map((y, x) => ({ x, y }));
   const many = data.symbols && data.symbols.length > 1;
-  const text = (t) => `${t.side} ${fmtNum(t.shares, 4)}${many || t.symbol !== data.symbol ? ' ' + t.symbol : ''} @ ${fmtNum(t.price, 4)}` + (t.pnl === null || t.pnl === undefined ? '' : `  P&L ${fmtNum(t.pnl)}`);
+  const text = (t) => `${t.side} ${fmtNum(t.shares, 4)}${many || t.symbol !== data.symbol ? ' ' + symbolLabel(t.symbol) : ''} @ ${fmtNum(t.price, 4)}` + (t.pnl === null || t.pnl === undefined ? '' : `  P&L ${fmtNum(t.pnl)}`);
   const visible = data.trades.filter((t) => t.bar >= data.offset);
   const xmax = Math.max(data.labels.length - 1, 1);
 
@@ -806,10 +806,22 @@ function showCharts(prefix, ids, data) {
   const dd = state.charts[prefix + 'dd'];
   dd.data.datasets[0].data = xy(data.drawdown);
   const mark = (t, y) => ({ x: t.bar - data.offset, y, side: t.side, text: text(t) });
-  // The price chart takes its stock's trades. Trades with no price chart here (options, or
-  // another stock of a live run) are marked on the equity chart, so every one can be seen.
-  holder.kit.setMarkers(price, visible.filter((t) => t.symbol === data.symbol).map((t) => mark(t, t.price)));
-  const elsewhere = visible.filter((t) => !(data.symbols || [data.symbol]).includes(t.symbol));
+  // The price chart takes its stock's trades at their price, and the option trades on that
+  // stock at the stock's close on that bar (the contract and its price are in the hover text).
+  // Trades with no price chart here (another stock of a live run) are marked on the equity
+  // chart, so every one can be seen.
+  const underlying = (t) => (parseOption(t.symbol) || {}).root || t.symbol;
+  const onPrice = [];
+  for (const t of visible) {
+    if (t.symbol === data.symbol) onPrice.push(mark(t, t.price));
+    else if (underlying(t) === data.symbol) {
+      const y = data.close[t.bar - data.offset];
+      if (y !== undefined && y !== null) onPrice.push(mark(t, y));
+    }
+  }
+  holder.kit.setMarkers(price, onPrice);
+  const charted = data.symbols || [data.symbol];
+  const elsewhere = visible.filter((t) => !charted.includes(underlying(t)));
   holder.kit.setMarkers(eq, elsewhere.map((t) => mark(t, data.equity[Math.min(t.bar - data.offset, data.equity.length - 1)])));
   // A backtest run over other dates is shown whole; one over the same dates keeps the zoom.
   holder.kit.setData(0, xmax, prefix === 'bt' ? `${data.labels[0]}|${data.labels[data.labels.length - 1]}|${data.labels.length}` : undefined);
