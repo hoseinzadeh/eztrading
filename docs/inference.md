@@ -138,6 +138,47 @@ question-size limit (`max_prompt_chars`) does not apply to them, since their
 requests carry the language reference; their own size limits are in the
 assistant settings (the AI assistant section of Studio's Settings page). See [ezt-agent](agent.md#choosing-the-provider-and-model).
 
+## The settings page
+
+Studio's **Settings** page has an **AI connections** section, right after the
+AI assistant section. It lists:
+
+* **Connections**: provider, model, server, where the key comes from, whether
+  it is ready, today's usage and the daily cost limit, with **Test**, **Edit**
+  and **Remove**. **Add connection** opens a form built from the provider's
+  fields. Under the key box the form says which host the key will be sent to.
+  **Test** in the form asks one short question with the values in the form,
+  before anything is saved.
+* **Providers**: the mappings, with **Edit**, **Copy** and **Remove** (a
+  mapping in use can't be removed), **Add provider** and **Import JSON…**. The
+  provider form has the name, address, path, key environment variable and
+  description, and the whole mapping as JSON under *Advanced*.
+
+### Adding an OpenAI-compatible provider (for example DeepSeek)
+
+1. Import `examples/inference-providers/openai-chat.json` if it isn't there.
+2. Under Providers, press **Copy** on `openai-chat`. Name it `deepseek`, set the
+   address to `https://api.deepseek.com` and the path to `/chat/completions`.
+   The copy's key environment variable starts empty; leave it empty or give a
+   new one (for example `DEEPSEEK_API_KEY`).
+3. Save. The connection form opens: give a model (for example
+   `deepseek-chat`), paste the key, press **Test**, then **Save**.
+
+If DeepSeek refuses the assistant's requests, leave *reasoning effort* empty in
+the AI assistant section.
+
+### Rules that keep a key on its host
+
+* An environment variable can feed only one host. Saving or importing a mapping
+  that would send the same variable to a second host is refused; leave the
+  variable empty in a copy, or name another.
+* When a mapping's address changes, connections that use it with a saved key
+  and no `key_host` keep that key bound to the old host, so it is not sent to
+  the new one (enter it again for the new host).
+* Every change and every test needs the same write access as the rest of the
+  settings: loopback, or the `X-Settings-Token` header (see
+  [Who can change settings](settings.md#who-can-change-settings)).
+
 ## Studio's API
 
 | Endpoint | |
@@ -153,9 +194,11 @@ assistant settings (the AI assistant section of Studio's Settings page). See [ez
 | `PUT /api/inference/connections/{name}` | Create or change a connection. `api_key` sets the key, `clear_key: true` removes it. |
 | `DELETE /api/inference/connections/{name}` | Remove the connection and its key. |
 | `POST /api/inference/connections/{name}/test` | Ask one short question (`{"prompt": "..."}`, optional). It counts toward the limits. |
+| `POST /api/inference/test` | Try connection values before saving them: the connection fields plus optional `api_key` and `prompt`. Nothing is saved. |
 
 Like the rest of Studio's API, these answer only on this machine's own address,
-and changes are accepted only as `application/json`.
+and changes are accepted only as `application/json`. Changes and tests need
+settings write access (loopback, or `X-Settings-Token`).
 
 ## Backtests
 

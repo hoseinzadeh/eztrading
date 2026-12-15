@@ -44,7 +44,8 @@ function el(tag, props, ...children) {
 async function api(method, path, body) {
   const headers = body === undefined ? {} : { 'Content-Type': 'application/json' };
   // A Studio that listens beyond loopback can require a token to change settings.
-  const token = path.startsWith('/api/settings') && (method !== 'GET' || path === '/api/settings/export') ? sessionStorage.getItem('ezt-settings-token') : null;
+  const guarded = (path.startsWith('/api/settings') && (method !== 'GET' || path === '/api/settings/export')) || (path.startsWith('/api/inference/') && method !== 'GET');
+  const token = guarded ? sessionStorage.getItem('ezt-settings-token') : null;
   if (token) headers['X-Settings-Token'] = token;
   const res = await fetch(path, {
     method,
@@ -1403,9 +1404,10 @@ async function loadSettings() {
 
 async function openSettings(sectionId) {
   try { await loadSettings(); } catch (e) { say('Cannot load the settings: ' + e.message, 'err'); return; }
+  try { await loadAi(); } catch (e) { aiUi.loadError = e.message; }
   const sections = settingsUi.data.schema;
   if (!sections.length) return;
-  if (sectionId || (settingsUi.section !== SAVED_SECRETS && !settingsSection(settingsUi.section))) settingsUi.section = sectionId || sections[0].id;
+  if (sectionId || (settingsUi.section !== SAVED_SECRETS && settingsUi.section !== AI_SECTION && !settingsSection(settingsUi.section))) settingsUi.section = sectionId || sections[0].id;
   renderSettings();
 }
 
@@ -1520,7 +1522,9 @@ function renderSettings() {
     if (s.kind === 'connections') b.append(el('span', { className: 'count', textContent: String((d.sections[s.id].connections || []).length) }));
     b.addEventListener('click', () => { settingsUi.section = s.id; renderSettings(); });
     nav.append(el('li', {}, b));
+    if (s.id === 'assistant') nav.append(aiNavItem());
   }
+  if (!d.schema.some((s) => s.id === 'assistant')) nav.append(aiNavItem());
   const sb = el('button', { type: 'button', className: settingsUi.section === SAVED_SECRETS ? 'active' : '', textContent: 'Saved secrets' });
   sb.append(el('span', { className: 'count', textContent: String((d.saved_secrets || []).length) }));
   sb.addEventListener('click', () => { settingsUi.section = SAVED_SECRETS; renderSettings(); });
@@ -1529,11 +1533,19 @@ function renderSettings() {
   const body = $('set-body');
   body.textContent = '';
   if (settingsUi.section === SAVED_SECRETS) { renderSavedSecrets(body); return; }
+  if (settingsUi.section === AI_SECTION) { renderAi(body); return; }
   const s = settingsSection(settingsUi.section);
   body.append(el('h2', { textContent: s.title }));
   if (s.description) body.append(el('p', { className: 'hint', textContent: s.description }));
   if (s.kind === 'single') renderSingleSection(s, body);
   else renderConnectionSection(s, body);
+}
+
+function aiNavItem() {
+  const b = el('button', { type: 'button', className: settingsUi.section === AI_SECTION ? 'active' : '', textContent: 'AI connections' });
+  b.append(el('span', { className: 'count', textContent: String(aiUi.connections.length) }));
+  b.addEventListener('click', () => { settingsUi.section = AI_SECTION; renderSettings(); });
+  return el('li', {}, b);
 }
 
 function renderSingleSection(s, body) {
@@ -1739,6 +1751,353 @@ async function removeConnection(s, c) {
     await api('DELETE', `/api/settings/${encodeURIComponent(s.id)}/connections/${encodeURIComponent(c.name)}`);
     say(`Removed ${c.name}.`, 'ok');
     await openSettings(s.id);
+  } catch (e) { say(e.message, 'err'); }
+}
+
+// ---- AI connections (Settings) ------------------------------------------------------------
+// AI providers (JSON mappings that say how to call one kind of API) and the connections that
+// use them, kept in the config store like every other connection. Nothing is built in. Keys
+// are write-only and are only ever sent to the host they were entered for.
+
+const AI_SECTION = '@ai';
+const aiUi = { schema: null, providers: [], errors: [], connections: [], storage: '', loadError: '', edit: null, provEdit: null };
+
+function hostOf(url) {
+  try { return new URL(url).host.toLowerCase(); } catch { return ''; }
+}
+
+async function loadAi() {
+  const [schema, prov, conns] = await Promise.all([
+    api('GET', '/api/inference/schema'),
+    api('GET', '/api/inference/providers'),
+    api('GET', '/api/inference/connections'),
+  ]);
+  aiUi.schema = schema;
+  aiUi.providers = prov.providers || [];
+  aiUi.errors = prov.errors || [];
+  aiUi.connections = conns.connections || [];
+  aiUi.storage = conns.storage || '';
+  aiUi.loadError = '';
+}
+
+function aiProvider(name) { return aiUi.providers.find((p) => p.name === name); }
+
+function aiKeyText(v) {
+  if (v.key_source === 'saved') return 'key saved for ' + (v.host || 'its server');
+  if (v.key_source === 'environment') return 'key from ${' + v.key_env + '} on the server';
+  return 'no key';
+}
+
+function aiResult(ul, r) {
+  ul.textContent = '';
+  const li = el('li');
+  if (r.ok) {
+    li.append(el('b', { className: 'ok', textContent: '✓' }), el('span', { textContent: `answered in ${(r.ms / 1000).toFixed(1)} s (${r.input_tokens} tokens in, ${r.output_tokens} out)` }));
+    li.append(el('div', { className: 'ai-answer', textContent: r.text }));
+  } else {
+    li.append(el('b', { className: 'no', textContent: '✖' }), el('span', { textContent: r.error }));
+  }
+  ul.append(li);
+}
+
+function renderAi(body) {
+  const editable = settingsUi.data.editable;
+  body.append(el('h2', { textContent: 'AI connections' }),
+    el('p', { className: 'hint', textContent: 'The AI models that strategies (AI.ask, AI.choose, ...) and the strategy assistant use. Each connection picks a provider, a model and its limits. A provider is a JSON mapping that says how to call one kind of API; nothing is built in. Keys are kept encrypted on this server, never shown again, and sent only to the address they were entered for.' }));
+  if (aiUi.loadError) { body.append(el('div', { className: 'error-box', textContent: 'Cannot load the AI connections: ' + aiUi.loadError })); return; }
+  if (aiUi.storage) body.append(el('p', { className: 'hint', textContent: 'Kept in ' + aiUi.storage + '.' }));
+
+  // Connections
+  const ul = el('ul', { className: 'conn-list' });
+  if (!aiUi.connections.length) ul.append(el('li', { className: 'muted', textContent: aiUi.providers.length ? 'No AI connections yet.' : 'No AI connections yet. Add a provider first (below).' }));
+  for (const v of aiUi.connections) {
+    const c = v.config;
+    const li = el('li');
+    const head = el('div', { className: 'cn' }, el('span', { textContent: c.name }), el('span', { className: 'badge', textContent: c.provider }));
+    if (c.default || aiUi.connections.length === 1) head.append(el('span', { className: 'badge set', textContent: 'default' }));
+    head.append(el('span', { className: v.ready ? 'badge set' : 'badge warn', textContent: v.ready ? 'ready' : 'not ready' }), el('span', { className: 'grow' }));
+    const steps = el('ul', { className: 'bt-steps' });
+    if (editable) {
+      const test = el('button', { type: 'button', className: 'btn', textContent: 'Test', title: 'Ask one short question (counts toward its limits, and may cost a little)' });
+      test.addEventListener('click', async () => {
+        steps.textContent = '';
+        steps.append(el('li', { className: 'muted', textContent: 'Asking…' }));
+        test.disabled = true;
+        try { aiResult(steps, await api('POST', `/api/inference/connections/${encodeURIComponent(c.name)}/test`, {})); } catch (e) { aiResult(steps, { ok: false, error: e.message }); } finally { test.disabled = false; }
+      });
+      const edit = el('button', { type: 'button', className: 'btn', textContent: 'Edit' });
+      edit.addEventListener('click', () => openAiConnection(v));
+      const remove = el('button', { type: 'button', className: 'btn danger', textContent: 'Remove' });
+      remove.addEventListener('click', () => removeAiConnection(c.name));
+      head.append(test, edit, remove);
+    }
+    const u = v.usage || {};
+    const parts = [`Model: ${c.model}`, `Server: ${v.host || '?'}`, aiKeyText(v)];
+    if (u.calls_today) parts.push(`today: ${u.calls_today} call${u.calls_today === 1 ? '' : 's'}` + (c.input_cost_per_mtok != null && c.output_cost_per_mtok != null ? `, about ${fmtNum(u.cost_today, 4)} spent` : ''));
+    if (c.max_cost_per_day != null) parts.push(`at most ${fmtNum(c.max_cost_per_day)} a day`);
+    li.append(head, el('div', { className: 'cd', textContent: parts.join(' · ') }));
+    if (v.problem) li.append(el('div', { className: 'cd', textContent: 'Problem: ' + v.problem }));
+    if (u.last_error) li.append(el('div', { className: 'cd', textContent: 'Last error: ' + u.last_error }));
+    li.append(steps);
+    ul.append(li);
+  }
+  body.append(ul);
+  if (editable) {
+    const add = el('button', { type: 'button', className: 'btn primary', textContent: 'Add connection', disabled: !aiUi.providers.length });
+    add.addEventListener('click', () => openAiConnection(null));
+    body.append(el('div', { className: 'row' }, add));
+  }
+  const assistant = settingsSection('assistant');
+  if (assistant) {
+    const val = settingsUi.data.sections.assistant && settingsUi.data.sections.assistant.values.connection;
+    const name = val && val.value ? val.value : '';
+    const go = el('button', { type: 'button', className: 'linkish', textContent: 'Change in AI assistant' });
+    go.addEventListener('click', () => { settingsUi.section = 'assistant'; renderSettings(); });
+    body.append(el('p', { className: 'hint' }, `The strategy assistant uses ${name ? 'the connection ' + name : 'the default connection'}; its model override, reasoning effort and limits are in the AI assistant section. `, go));
+  }
+
+  // Providers
+  body.append(el('h3', { textContent: 'Providers' }));
+  const pl = el('ul', { className: 'conn-list' });
+  if (!aiUi.providers.length) pl.append(el('li', { className: 'muted', textContent: 'No providers yet. Add one here, or import a provider file such as examples/inference-providers/openai-chat.json from the project folder with Import JSON.' }));
+  for (const p of aiUi.providers) {
+    const users = aiUi.connections.filter((v) => v.config.provider === p.name).map((v) => v.config.name);
+    const li = el('li');
+    const head = el('div', { className: 'cn' }, el('span', { textContent: p.name }), el('span', { className: 'grow' }));
+    if (editable) {
+      const edit = el('button', { type: 'button', className: 'btn', textContent: 'Edit' });
+      edit.addEventListener('click', () => openAiProvider(p.name, false));
+      const copy = el('button', { type: 'button', className: 'btn', textContent: 'Copy', title: 'A new provider for another server that speaks the same API' });
+      copy.addEventListener('click', () => openAiProvider(p.name, true));
+      const remove = el('button', { type: 'button', className: 'btn danger', textContent: 'Remove', disabled: users.length > 0, title: users.length ? 'Used by ' + users.join(', ') : '' });
+      remove.addEventListener('click', () => removeAiProvider(p.name));
+      head.append(edit, copy, remove);
+    }
+    const key = p.key_env ? 'key from ${' + p.key_env + '} or entered on each connection' : 'key entered on each connection';
+    const parts = [p.base_url, key + (p.key_required ? ' (required)' : ' (optional)'), users.length ? 'used by ' + users.join(', ') : 'not used yet'];
+    li.append(head);
+    if (p.description) li.append(el('div', { className: 'cd', textContent: p.description }));
+    li.append(el('div', { className: 'cd', textContent: parts.join(' · ') }));
+    pl.append(li);
+  }
+  body.append(pl);
+  for (const e of aiUi.errors) body.append(el('div', { className: 'warn-box', textContent: 'A stored provider is not valid: ' + e }));
+  if (editable) {
+    const add = el('button', { type: 'button', className: 'btn primary', textContent: 'Add provider' });
+    add.addEventListener('click', () => openAiProvider(aiUi.providers.length ? aiUi.providers[0].name : '', true));
+    const imp = el('button', { type: 'button', className: 'btn', textContent: 'Import JSON…' });
+    imp.addEventListener('click', () => $('set-import-file').click());
+    body.append(el('div', { className: 'row' }, add, imp));
+  }
+}
+
+// -- connection form --
+
+function aiFormConnection() {
+  const conn = { name: $('aic-name').value.trim(), provider: $('aic-provider').value };
+  for (const i of aiUi.edit.inputs) {
+    const v = i.read();
+    if (v !== undefined && v !== null) conn[i.key] = v;
+  }
+  return conn;
+}
+
+function aiKeyHelp() {
+  const { existing } = aiUi.edit;
+  const p = aiProvider($('aic-provider').value);
+  const help = $('aic-key-help');
+  help.className = 'fh';
+  if (!p) { help.textContent = ''; return; }
+  const baseInput = aiUi.edit.inputs.find((i) => i.key === 'base_url');
+  const base = (baseInput && baseInput.read()) || p.base_url;
+  const host = hostOf(base);
+  const typed = $('aic-key').value.trim() !== '';
+  const saved = existing && existing.key_source === 'saved' && !$('aic-clear').checked;
+  if (typed) {
+    help.textContent = host ? `This key will be sent only to ${host}.` : 'Enter a valid server address first.';
+    help.className = 'fh ok';
+  } else if (saved && existing.host === host) {
+    help.textContent = `A key is saved for ${host}. Leave this empty to keep it.`;
+  } else if (saved) {
+    help.textContent = `The address changed, so the key saved for ${existing.host} will be removed rather than sent to ${host || 'the new address'}. Enter the key for ${host || 'the new address'}.`;
+  } else if (p.key_env && host === hostOf(p.base_url)) {
+    help.textContent = `Leave empty to use the server's environment variable ${p.key_env}, if it is set. A key entered here will be sent only to ${host}.`;
+  } else {
+    help.textContent = (p.key_required ? 'This provider needs a key. ' : 'Optional. ') + (host ? `It will be sent only to ${host}.` : '');
+  }
+}
+
+function renderAiConnectionFields() {
+  const { existing } = aiUi.edit;
+  const c = existing ? existing.config : {};
+  const p = aiProvider($('aic-provider').value);
+  $('aic-provider-desc').textContent = p ? `${p.description ? p.description + '. ' : ''}Server: ${p.base_url}` : '';
+  if (aiUi.edit.inputs.length) return; // the fields don't depend on the provider; keep what was typed
+  const box = $('aic-fields');
+  box.textContent = '';
+  aiUi.edit.inputs = (aiUi.schema.common || []).map((f) => settingsInput(f, existing ? { value: c[f.key] } : undefined, { always: true }));
+  aiUi.edit.inputs.forEach((i) => box.append(i.row));
+  const base = aiUi.edit.inputs.find((i) => i.key === 'base_url');
+  if (base) base.row.addEventListener('input', aiKeyHelp);
+}
+
+function openAiConnection(existing, provider) {
+  aiUi.edit = { existing, inputs: [] };
+  $('aic-title').textContent = existing ? `Edit ${existing.config.name}` : 'Add an AI connection';
+  const sel = $('aic-provider');
+  sel.textContent = '';
+  for (const p of aiUi.providers) sel.append(el('option', { value: p.name, textContent: p.name }));
+  if (existing && !aiProvider(existing.config.provider)) sel.append(el('option', { value: existing.config.provider, textContent: existing.config.provider + ' (missing)' }));
+  sel.value = existing ? existing.config.provider : (provider || (aiUi.providers[0] && aiUi.providers[0].name) || '');
+  $('aic-name').value = existing ? existing.config.name : '';
+  $('aic-name').readOnly = !!existing;
+  $('aic-key').value = '';
+  $('aic-key').placeholder = existing && existing.key_source === 'saved' ? 'saved: leave empty to keep' : 'not set';
+  $('aic-clear').checked = false;
+  $('aic-clear-wrap').hidden = !(existing && existing.key_source === 'saved');
+  $('aic-steps').textContent = '';
+  $('aic-error').hidden = true;
+  renderAiConnectionFields();
+  aiKeyHelp();
+  $('ai-conn-modal').hidden = false;
+  (existing ? $('aic-key') : $('aic-name')).focus();
+}
+
+async function saveAiConnection(ev) {
+  ev.preventDefault();
+  const { existing } = aiUi.edit;
+  const conn = aiFormConnection();
+  const key = $('aic-key').value.trim();
+  const clear = $('aic-clear').checked;
+  $('aic-error').hidden = true;
+  $('aic-save').disabled = true;
+  try {
+    const r = await api('PUT', `/api/inference/connections/${encodeURIComponent(conn.name)}`, { ...conn, api_key: key || undefined, clear_key: clear || undefined });
+    $('aic-key').value = '';
+    $('ai-conn-modal').hidden = true;
+    const v = r.connection || {};
+    const dropped = existing && existing.key_source === 'saved' && !key && !clear && v.key_source !== 'saved';
+    say(dropped ? `Saved ${conn.name}. Enter its key again: it now talks to ${v.host}, so the key saved for ${existing.host} was removed.` : `Saved ${conn.name}.` + (v.ready ? ' Press Test to check it.' : (v.problem ? ' It is not ready: ' + v.problem + '.' : '')), dropped ? 'err' : 'ok');
+    await openSettings(AI_SECTION);
+  } catch (e) {
+    $('aic-error').textContent = e.message;
+    $('aic-error').hidden = false;
+  } finally { $('aic-save').disabled = false; }
+}
+
+async function testAiConnection() {
+  const ul = $('aic-steps');
+  ul.textContent = '';
+  ul.append(el('li', { className: 'muted', textContent: 'Asking…' }));
+  $('aic-test').disabled = true;
+  try {
+    const key = $('aic-key').value.trim();
+    aiResult(ul, await api('POST', '/api/inference/test', { ...aiFormConnection(), api_key: key || undefined }));
+  } catch (e) { aiResult(ul, { ok: false, error: e.message }); } finally { $('aic-test').disabled = false; }
+}
+
+async function removeAiConnection(name) {
+  const ok = await choose({ title: `Remove the AI connection ${name}?`, text: 'Its saved key is deleted too. Strategies and the assistant that use it fall back or stop working until you add it again.', options: [{ id: 'remove', label: 'Remove', cls: 'danger' }] });
+  if (!ok) return;
+  try {
+    await api('DELETE', `/api/inference/connections/${encodeURIComponent(name)}`);
+    say(`Removed ${name}.`, 'ok');
+    await openSettings(AI_SECTION);
+  } catch (e) { say(e.message, 'err'); }
+}
+
+// -- provider form --
+
+/** A blank mapping to fill in: every field a mapping needs, nothing filled in for any provider. */
+const BLANK_MAPPING = { name: '', description: '', base_url: '', path: '', key: { required: true }, headers: {}, body: { model: '{{model}}', prompt: '{{prompt}}' }, response: { text: '' } };
+
+function aiFillProvider(m, copy) {
+  $('aip-name').value = copy ? '' : (m.name || '');
+  $('aip-base').value = m.base_url || '';
+  $('aip-path').value = m.path || '';
+  $('aip-desc').value = m.description || '';
+  $('aip-required').checked = !!(m.key && m.key.required);
+  const env = (m.key && m.key.env) || '';
+  $('aip-env').value = copy ? '' : env;
+  const note = [];
+  if (copy && env) note.push(`The copy does not use ${env}: a key from the server's environment stays with ${m.name}'s address. Enter the key on the connection instead.`);
+  if (copy) note.push('Give it a name and the other server\'s address (and path, if it differs).');
+  else note.push('If you change the address, connections that use this provider keep their keys for the old address only: enter their keys again.');
+  $('aip-note').textContent = note.join(' ');
+  $('aip-json').value = JSON.stringify({ ...m, name: copy ? '' : m.name }, null, 2);
+}
+
+async function aiProviderFrom() {
+  const from = $('aip-from').value;
+  $('aip-error').hidden = true;
+  if (!from) { aiFillProvider(BLANK_MAPPING, true); $('aip-note').textContent = 'Fill in the whole mapping below. docs/inference.md describes each field, and examples/inference-providers/ has examples.'; $('aip-advanced').open = true; return; }
+  try {
+    const r = await api('GET', `/api/inference/providers/${encodeURIComponent(from)}`);
+    aiFillProvider(r.mapping, true);
+  } catch (e) { $('aip-error').textContent = e.message; $('aip-error').hidden = false; }
+}
+
+async function openAiProvider(name, copy) {
+  aiUi.provEdit = { name: copy ? null : name };
+  $('aip-title').textContent = copy ? 'Add an AI provider' : `Edit ${name}`;
+  $('aip-from-row').hidden = !copy;
+  const sel = $('aip-from');
+  sel.textContent = '';
+  for (const p of aiUi.providers) sel.append(el('option', { value: p.name, textContent: 'A copy of ' + p.name }));
+  sel.append(el('option', { value: '', textContent: 'Blank (write the mapping)' }));
+  sel.value = copy ? (name || '') : '';
+  $('aip-name').readOnly = !copy;
+  $('aip-error').hidden = true;
+  $('aip-advanced').open = false;
+  if (copy) await aiProviderFrom();
+  else {
+    try {
+      const r = await api('GET', `/api/inference/providers/${encodeURIComponent(name)}`);
+      aiFillProvider(r.mapping, false);
+    } catch (e) { say(e.message, 'err'); return; }
+  }
+  $('ai-prov-modal').hidden = false;
+  $('aip-name').focus();
+}
+
+async function saveAiProvider(ev) {
+  ev.preventDefault();
+  $('aip-error').hidden = true;
+  let m;
+  try { m = JSON.parse($('aip-json').value); } catch (e) { $('aip-error').textContent = 'The mapping JSON is not valid: ' + e.message; $('aip-error').hidden = false; $('aip-advanced').open = true; return; }
+  if (!m || typeof m !== 'object' || Array.isArray(m)) { $('aip-error').textContent = 'The mapping JSON must be an object.'; $('aip-error').hidden = false; return; }
+  const name = $('aip-name').value.trim();
+  m.name = name;
+  m.base_url = $('aip-base').value.trim();
+  m.path = $('aip-path').value.trim();
+  const desc = $('aip-desc').value.trim();
+  if (desc) m.description = desc; else delete m.description;
+  const env = $('aip-env').value.trim();
+  m.key = { required: $('aip-required').checked };
+  if (env) m.key.env = env;
+  const isNew = !aiUi.provEdit.name;
+  if (isNew && aiProvider(name)) { $('aip-error').textContent = `There is already a provider named ${name}. Pick another name, or edit that one.`; $('aip-error').hidden = false; return; }
+  $('aip-save').disabled = true;
+  try {
+    await api('PUT', `/api/inference/providers/${encodeURIComponent(name)}`, m);
+    $('ai-prov-modal').hidden = true;
+    say(`Saved the provider ${name}.`, 'ok');
+    await openSettings(AI_SECTION);
+    // A new provider is only useful with a connection: open one for it.
+    if (isNew && !aiUi.connections.some((v) => v.config.provider === name) && aiProvider(name)) openAiConnection(null, name);
+  } catch (e) {
+    $('aip-error').textContent = e.message;
+    $('aip-error').hidden = false;
+  } finally { $('aip-save').disabled = false; }
+}
+
+async function removeAiProvider(name) {
+  const ok = await choose({ title: `Remove the AI provider ${name}?`, text: 'Its mapping is deleted. You can add it again by importing its file.', options: [{ id: 'remove', label: 'Remove', cls: 'danger' }] });
+  if (!ok) return;
+  try {
+    await api('DELETE', `/api/inference/providers/${encodeURIComponent(name)}`);
+    say(`Removed ${name}.`, 'ok');
+    await openSettings(AI_SECTION);
   } catch (e) { say(e.message, 'err'); }
 }
 
@@ -3085,6 +3444,15 @@ function wire() {
   $('cn-type').addEventListener('change', renderConnectionFields);
   $('cn-test').addEventListener('click', testConnection);
   $('cn-cancel').addEventListener('click', () => { $('conn-modal').hidden = true; });
+  $('ai-conn-form').addEventListener('submit', saveAiConnection);
+  $('aic-provider').addEventListener('change', () => { renderAiConnectionFields(); aiKeyHelp(); });
+  $('aic-key').addEventListener('input', aiKeyHelp);
+  $('aic-clear').addEventListener('change', () => { $('aic-key').disabled = $('aic-clear').checked; if ($('aic-clear').checked) $('aic-key').value = ''; aiKeyHelp(); });
+  $('aic-test').addEventListener('click', testAiConnection);
+  $('aic-cancel').addEventListener('click', () => { $('aic-key').value = ''; $('ai-conn-modal').hidden = true; });
+  $('ai-prov-form').addEventListener('submit', saveAiProvider);
+  $('aip-from').addEventListener('change', aiProviderFrom);
+  $('aip-cancel').addEventListener('click', () => { $('ai-prov-modal').hidden = true; });
   $('cluster-form').addEventListener('submit', submitClusterDeploy);
   $('cluster-perf-close').addEventListener('click', () => { cluster.perfOpen = null; $('cluster-perf-wrap').hidden = true; });
   $('cluster-perf-csv').addEventListener('click', () => {
@@ -3156,6 +3524,8 @@ function wire() {
       if (!$('bt-modal').hidden) $('bt-close').click();
       if (!$('cluster-modal').hidden) $('cl-cancel').click();
       if (!$('conn-modal').hidden) $('cn-cancel').click();
+      if (!$('ai-conn-modal').hidden) $('aic-cancel').click();
+      if (!$('ai-prov-modal').hidden) $('aip-cancel').click();
       if (!$('choice-modal').hidden && live.cancelChoice) live.cancelChoice();
     }
   });

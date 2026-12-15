@@ -29,6 +29,7 @@ sections are waiting for a restart. Everything else applies at once.
 | Limits | largest strategy or test file (256 KiB), tests per file (200), deployments kept (50), deployments running at once (10), bars per deployment, activity events kept in memory, feed failures in a row before pausing, largest deployed strategy. Applied at once. |
 | Service cluster | srvman address (`EZT_SRVMAN`), request timeout (20 s), build timeout (300 s), deploy tasks kept (50), subscription length (365 days). Has a **Test** button. |
 | AI assistant | on/off, AI connection (empty = the default one), model (empty = the connection's), longest answer per turn (16000 tokens), temperature, reasoning effort, timeout (600 s), retries, wait for the connection's rate limit, turns per task, largest strategy, longest description (8000 characters), prompts folder. Applied to the next request. Keys belong to the [AI connections](inference.md), not to this section. |
+| AI connections | The AI providers (provider mappings) and the connections that use them: add, edit, copy, remove and test them, and see each connection's key source, today's usage and cost limit. Keys are entered here and never shown again. See [AI connections](inference.md#the-settings-page). |
 | Compiler | compiler path (`EZT_COMPILER`), standard library folder (`EZT_STDLIB`, `package/libs`), compile timeout (30 s). Restart. |
 
 The defaults are the values that used to be in the code, so an existing setup behaves the same.
