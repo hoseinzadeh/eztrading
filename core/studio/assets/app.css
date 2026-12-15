@@ -24,7 +24,7 @@ body {
   font: 13.5px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   display: flex;
   flex-direction: column;
-  min-width: 1040px;
+  min-width: 320px;
 }
 h2 { font-size: 11px; letter-spacing: .09em; text-transform: uppercase; color: var(--muted); margin: 0 0 8px; font-weight: 600; }
 h3 { font-size: 13px; margin: 18px 0 8px; }
@@ -35,7 +35,7 @@ code { background: var(--panel-2); padding: 1px 5px; border-radius: 4px; font-si
 
 /* header */
 .top {
-  display: flex; align-items: center; gap: 22px;
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px 22px;
   padding: 8px 16px; background: var(--panel); border-bottom: 1px solid var(--line);
 }
 .brand { font-weight: 800; font-size: 20px; letter-spacing: -.02em; white-space: nowrap; }
@@ -455,3 +455,71 @@ body.login-page { align-items: center; justify-content: center; }
 .opt-chain tr.atm td.opt-strike { color: var(--accent); }
 .opt-chain tr.spot-line td { border-top: 2px solid var(--accent); }
 .opt-chain .model { color: var(--muted); }
+
+/* ---- pane switch (Code / Results), shown only on narrow windows ---- */
+.pane-switch { display: none; }
+.views { max-width: 100%; overflow-x: auto; scrollbar-width: none; }
+.views::-webkit-scrollbar { display: none; }
+.view { white-space: nowrap; }
+td[colspan] { text-align: left; }
+
+/* ---- responsive ---- */
+/* laptops and tablets: editor and results take turns instead of sitting side by side */
+@media (max-width: 1100px) {
+  .layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto minmax(0, 1fr); }
+  .layout > .pane-switch { order: -2; } .layout > .files { order: -1; }
+  .files { border-right: 0; border-bottom: 1px solid var(--line); padding: 8px 12px; display: flex; align-items: center; gap: 10px; overflow-x: auto; overflow-y: hidden; }
+  .files h2, .files .hint { display: none; }
+  .files ul { display: flex; gap: 4px; }
+  .files li { white-space: nowrap; }
+  .pane-switch { display: flex; gap: 2px; padding: 6px 12px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  .pane-switch button { flex: 1; background: none; border: 1px solid var(--line); color: var(--muted); border-radius: 6px; padding: 6px 12px; font: inherit; cursor: pointer; }
+  .pane-switch button.active { background: var(--panel-2); color: var(--accent); border-color: var(--accent); font-weight: 600; }
+  .layout.show-code .right, .layout.show-results .center { display: none; }
+  .right { border-left: 0; }
+  .editor { min-height: 0; }
+  .live-grid { grid-template-columns: minmax(0, 1fr); }
+  .status { max-width: none; flex: 1 1 100%; order: 10; text-align: left; margin-left: 0; }
+}
+
+/* tablets in portrait and large phones: sidebars stack above their content */
+@media (max-width: 900px) {
+  .live, .settings, .compare { display: block; overflow: auto; }
+  .live-list, .set-nav, .cmp-side { border-right: 0; border-bottom: 1px solid var(--line); max-height: 220px; }
+  .live-main, .set-main, .cmp-main { overflow: visible; max-width: none; }
+  .set-list { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); }
+  .cluster { padding: 12px; }
+  .brand-sub { display: none; }
+  .file-actions, .run-actions { flex-wrap: wrap; }
+}
+
+/* phones */
+@media (max-width: 640px) {
+  .top { padding: 8px 10px; gap: 8px; }
+  .top > .views { flex: 1 1 100%; order: 5; }
+  .file-actions { flex: 1 1 100%; }
+  .run-actions { flex: 1 1 100%; }
+  .run-actions { flex-wrap: nowrap; gap: 6px; }
+  .run-actions .btn { flex: 1 1 0; padding: 5px 4px; white-space: nowrap; }
+  .btn.account { margin-left: auto; order: 1; }
+  .brand { order: 0; }
+  .btn, .view, .tab, .chip { min-height: 36px; }
+  .view { padding: 4px 12px; }
+  .tab { padding: 10px 12px; }
+  .tabs { overflow-x: auto; }
+  .tab { white-space: nowrap; }
+  .panel { padding: 12px 10px 24px; }
+  .live-main, .cmp-main, .opt-main, .set-main { padding-left: 12px; padding-right: 12px; }
+  .set-field { grid-template-columns: minmax(0, 1fr); }
+  .set-field .fh { grid-column: 1; }
+  .set-field .fi input:not([type=checkbox]), .set-field .fi select, .set-field .fi textarea { min-width: 0; }
+  .span2, .cmp-wide { grid-column: 1 / -1; }
+  .grid { grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); }
+  .modal-box, .modal-box.wide { width: calc(100vw - 20px); max-width: 100%; }
+  .dep-head { gap: 10px; }
+  .cluster-log { max-height: 240px; }
+  .chart-box { height: 200px; }
+  .chart-box.cmp-tall { height: 240px; }
+  input, select, textarea { font-size: 16px; } /* stops iOS zooming into fields */
+  .live-empty { margin: 40px auto; }
+}

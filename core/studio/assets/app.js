@@ -343,7 +343,7 @@ async function openFile(name) {
   state.testsDirty = false;
   $('test-results').textContent = '';
   setTestsPill(null);
-  if (isTests) switchTab('tests');
+  if (isTests) switchTab('tests', false);
   await loadFiles();
 }
 
@@ -444,7 +444,17 @@ async function compile() {
 
 // ---- backtest ----------------------------------------------------------------
 
-function switchTab(name) {
+// On narrow windows the editor and the results take turns (see .pane-switch in app.css).
+function showPane(which) {
+  const layout = document.querySelector('.layout');
+  layout.classList.toggle('show-code', which === 'code');
+  layout.classList.toggle('show-results', which === 'results');
+  $('pane-code').classList.toggle('active', which === 'code');
+  $('pane-results').classList.toggle('active', which === 'results');
+}
+
+function switchTab(name, reveal = true) {
+  if (reveal) showPane('results');
   document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.tab === name));
   document.querySelectorAll('.panel').forEach((p) => p.classList.toggle('active', p.id === 'tab-' + name));
 }
@@ -3032,6 +3042,8 @@ function wire() {
   $('btn-save').addEventListener('click', () => saveFile());
   $('btn-new').addEventListener('click', () => createFile(NEW_TEMPLATE));
   $('btn-compile').addEventListener('click', compile);
+  $('pane-code').addEventListener('click', () => showPane('code'));
+  $('pane-results').addEventListener('click', () => showPane('results'));
   $('btn-run').addEventListener('click', runBacktest);
   $('btn-run2').addEventListener('click', runBacktest);
   $('btn-tests').addEventListener('click', () => runTests(true));

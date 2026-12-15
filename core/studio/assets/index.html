@@ -34,7 +34,11 @@
   <button id="btn-account" class="btn account" hidden title="Your account: password, sessions, sign out"></button>
 </header>
 
-<main class="layout">
+<main class="layout show-code">
+  <nav class="pane-switch" id="pane-switch" aria-label="Editor or results">
+    <button id="pane-code" class="active" type="button">Code</button>
+    <button id="pane-results" type="button">Results</button>
+  </nav>
   <aside class="files" aria-label="Files">
     <h2>Workspace</h2>
     <ul id="file-list"></ul>
