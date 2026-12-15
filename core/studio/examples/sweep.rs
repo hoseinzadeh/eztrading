@@ -11,7 +11,8 @@
 //! Options: `--kinds` (comma list of `random_walk,sine,trend_up,trend_down,crash`),
 //! `--seeds` (`1-20` or `1,4,9`), `--bars`, `--vol` (per bar, e.g. 0.015),
 //! `--period`, `--amplitude`, `--drift`, `--fee-bps`, `--params` (JSON object of
-//! parameter overrides), `--symbol`, `--detail` (one line per run).
+//! parameter overrides), `--options` (JSON object of simulated option settings,
+//! e.g. `{"volatility": 0.4}`), `--symbol`, `--detail` (one line per run).
 //!
 //! `--csv a.csv,b.csv` backtests on price files instead (any format Studio's
 //! backtest accepts, such as `date,open,high,low,close,volume`), one line per file.
@@ -78,7 +79,8 @@ fn main() {
     let params: BTreeMap<String, serde_json::Value> = arg(&args, "--params").map_or_else(BTreeMap::new, |p| serde_json::from_str(p).expect("--params must be a JSON object"));
     let detail = args.iter().any(|a| a == "--detail");
 
-    let cfg = Config { params: params.clone(), fee_bps: fee, ..Default::default() };
+    let options: ezt_broker::options::SimulatedOptions = arg(&args, "--options").map_or_else(Default::default, |o| serde_json::from_str(o).expect("--options must be a JSON object of simulated option settings"));
+    let cfg = Config { params: params.clone(), fee_bps: fee, options, ..Default::default() };
     let header = || {
         println!(
             "{:<12} {:>9} {:>9} {:>9} {:>9} {:>8} {:>8} {:>7} {:>6} {:>7}",

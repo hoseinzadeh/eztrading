@@ -216,6 +216,37 @@ have checked by eye.
 The same files are checked in CI for the shipped examples
 (`cargo test -p studio`).
 
+## Options
+
+The **Options** tab shows an option chain and the option positions you hold.
+
+**Chain.** Pick where it comes from, a symbol and an expiry, then **Load**:
+
+* **Simulated**: the chain a backtest would trade, priced with the Black–Scholes
+  model. Enter the underlying's price, or pick a data provider to read the last
+  close from, and the volatility to price with (blank: measured from the last 64
+  daily closes, else 30%).
+* **A brokerage connection** (the Tradier sandbox, for example): the brokerage's
+  own expiries, strikes, bids, asks, volume and open interest, with its implied
+  volatility and greeks where it sends them. Greeks it does not send are worked out
+  from the mid price and marked with `*`. Reading a chain never places an order.
+
+Calls are on the left, puts on the right, strikes in the middle, and the line in
+the table marks the underlying's price. In-the-money contracts are shaded. Each
+side shows bid, ask, last, volume, open interest, implied volatility, delta and
+theta (per day); hover over a row for gamma and vega. The table keeps the
+`strikes around` nearest strikes on each side of the price (default 15).
+
+**Positions** lists the option contracts held by every deployment (simulated or
+through a brokerage) and, when a brokerage connection is picked as the source, by
+that account, with contracts, average cost, last price, the underlying's price,
+value and unrealised P&L. Backtest trades and the deployment views show option
+symbols as `SPY 2025-02-21 500 call` rather than their OCC code.
+
+[`examples/trend_spreads.sm`](../examples/trend_spreads.sm) is an options strategy
+to try it with; its backtests are in
+[strategies/trend_spreads.md](strategies/trend_spreads.md).
+
 ## AI tab
 
 Once an [AI connection](inference.md) is set up (any provider whose mapping
@@ -298,6 +329,9 @@ endpoints are in [live.md](live.md#http-api)):
 | `POST /api/backtest` `{source, params, data, bar_seconds, initial_cash, fee_bps}` | Simulate; returns the backtest and a captured test. `data` is `{"kind": "generate", symbol, generator}`, `{"kind": "csv", symbol, csv}` or `{"kind": "provider", provider, symbol, bar_size, start, end?, time_zone?, refresh?}` (or `bars: N` in place of `start`); provider history also returns `data` with the range loaded and how many bars were saved (`from_cache`) or fetched |
 | `POST /api/test` `{source, tests}` | Run a `.test.json` document against a strategy |
 | `GET /api/ai/status`, `POST /api/ai/{generate,fix,explain}` | AI features |
+| `GET /api/options/sources` | Where a chain can come from: `simulated`, the brokerage connections and the data providers |
+| `POST /api/options/chain` `{source, symbol, expiry?, spot?, volatility?, provider?, strikes_around?}` | One expiry's chain with greeks; `source` is `simulated` or a connection name. Read-only |
+| `GET /api/options/positions?source=` | Option positions of every deployment, and of the named connection's account |
 | `GET /api/settings` and the routes in [settings.md](settings.md#http-api) | Settings |
 
 Domain errors (a strategy that cannot be simulated) come back as HTTP 200 with
@@ -308,6 +342,7 @@ Domain errors (a strategy that cannot be simulated) come back as HTTP 200 with
 `core/studio/src`: `syntax.rs` (the compiler's grammar, reused), `ast.rs` /
 `model.rs` (strategy structure), `analyze.rs`, `diagram.rs`, `market.rs` (CSV and
 generators), `sim.rs` (interpreter, the incremental `Engine`, backtest), `testing.rs`,
-`feed.rs` and `live.rs` (price feeds and the deployment manager), `server.rs`
-(API); the UI is `core/studio/assets/` (`index.html`, `app.js`, `app.css`,
+`feed.rs` and `live.rs` (price feeds and the deployment manager), `options_view.rs`
+(option chains and positions for the Options tab), `server.rs` (API); the UI is
+`core/studio/assets/` (`index.html`, `app.js`, `options.js`, `app.css`,
 `sml-language.js`), embedded in the binary.

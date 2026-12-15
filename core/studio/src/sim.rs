@@ -1751,11 +1751,32 @@ pub struct StepReport {
 #[derive(Debug, Clone, Serialize)]
 pub struct PositionInfo {
     pub symbol: String,
+    /// Shares, or contracts for an option (negative: a sold spread leg).
     pub shares: f64,
+    /// Per share, also for an option (one contract is `contract.contract_size` shares).
     pub avg_cost: f64,
     pub last_price: f64,
     pub value: f64,
     pub unrealized_pnl: f64,
+    /// For an option: what the contract is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contract: Option<ContractInfo>,
+}
+
+/// An option position's contract, for display.
+#[derive(Debug, Clone, Serialize)]
+pub struct ContractInfo {
+    pub underlying: String,
+    pub right: options::Right,
+    pub strike: f64,
+    /// `YYYY-MM-DD`.
+    pub expiry: String,
+    /// Days until it stops trading (fractional, 0 once expired).
+    pub days_left: f64,
+    pub contract_size: f64,
+    /// The underlying's latest price, when the run has it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub underlying_price: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2264,6 +2285,15 @@ impl Engine {
             .map(|(sym, h)| {
                 let price = self.market.series.get(sym).and_then(|s| s.get(last)).map_or(h.mark, |b| b.close);
                 let mult = self.st.opts.multiplier(sym);
+                let contract = options::OptionSymbol::parse(sym).map(|o| ContractInfo {
+                    days_left: (self.st.opts.expires_at(&o) - self.st.now).max(0.0),
+                    underlying_price: self.market.series.get(&o.root).and_then(|s| s.get(last)).map(|b| b.close),
+                    underlying: o.root,
+                    right: o.right,
+                    strike: o.strike,
+                    expiry: o.expiry,
+                    contract_size: mult,
+                });
                 PositionInfo {
                     symbol: sym.clone(),
                     shares: h.shares,
@@ -2271,6 +2301,7 @@ impl Engine {
                     last_price: price,
                     value: h.shares * price * mult,
                     unrealized_pnl: (price - h.avg_cost) * h.shares * mult,
+                    contract,
                 }
             })
             .collect()
@@ -2759,6 +2790,7 @@ mod example_tests {
             (include_str!("../../../examples/bracket.sm"), include_str!("../../../examples/bracket.test.json")),
             (include_str!("../../../examples/regime_switch.sm"), include_str!("../../../examples/regime_switch.test.json")),
             (include_str!("../../../examples/trend_rider.sm"), include_str!("../../../examples/trend_rider.test.json")),
+            (include_str!("../../../examples/trend_spreads.sm"), include_str!("../../../examples/trend_spreads.test.json")),
         ] {
             let results = testing::run_tests(&parse(src).unwrap(), &testing::parse_tests(tests).unwrap());
             for r in &results {
@@ -2973,6 +3005,10 @@ machine T {{
         let p = &e.positions()[0];
         assert_eq!((p.symbol.as_str(), p.shares), ("TEST240202C00100000", 2.0));
         assert!((p.value - 200.0 * t.price).abs() < 1e-6);
+        let c = p.contract.as_ref().expect("an option position says which contract it is");
+        assert_eq!((c.underlying.as_str(), c.right, c.strike, c.expiry.as_str(), c.contract_size), ("TEST", options::Right::Call, 100.0, "2024-02-02", 100.0));
+        assert!(c.days_left >= 30.0 && c.days_left < 38.0, "the first expiry 30 days or more out: {}", c.days_left);
+        assert_eq!(c.underlying_price, Some(100.0));
         // The underlying rallies: the call gains, and selling it books the profit ×100.
         e.step(&bar_of(110.0, 1)).unwrap();
         let ts = e.flatten().unwrap();

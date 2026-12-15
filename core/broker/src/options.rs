@@ -462,8 +462,206 @@ pub fn model_price(right: Right, spot: f64, strike: f64, years: f64, vol: f64, r
     v.max(0.0)
 }
 
+/// Standard normal density.
+fn norm_pdf(x: f64) -> f64 {
+    (-x * x / 2.0).exp() / (2.0 * std::f64::consts::PI).sqrt()
+}
+
+/// How an option's model value moves, per share: `delta` per 1 of the underlying,
+/// `gamma` per 1 of the underlying squared, `theta` per calendar day and `vega` per
+/// one point (0.01) of yearly volatility. The same units brokerages usually report.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct Greeks {
+    pub delta: f64,
+    pub gamma: f64,
+    pub theta: f64,
+    pub vega: f64,
+}
+
+/// Black–Scholes greeks of a European option (see [`model_price`] for the inputs).
+/// `None` at or past expiry, or when an input is not positive.
+pub fn model_greeks(right: Right, spot: f64, strike: f64, years: f64, vol: f64, rate: f64) -> Option<Greeks> {
+    if !(years > 0.0 && vol > 0.0 && spot > 0.0 && strike > 0.0) {
+        return None;
+    }
+    let sd = vol * years.sqrt();
+    let d1 = ((spot / strike).ln() + (rate + vol * vol / 2.0) * years) / sd;
+    let d2 = d1 - sd;
+    let disc = strike * (-rate * years).exp();
+    let decay = -spot * norm_pdf(d1) * vol / (2.0 * years.sqrt());
+    let (delta, theta_year) = match right {
+        Right::Call => (norm_cdf(d1), decay - rate * disc * norm_cdf(d2)),
+        Right::Put => (norm_cdf(d1) - 1.0, decay + rate * disc * norm_cdf(-d2)),
+    };
+    Some(Greeks { delta, gamma: norm_pdf(d1) / (spot * sd), theta: theta_year / 365.0, vega: spot * norm_pdf(d1) * years.sqrt() / 100.0 })
+}
+
+/// The yearly volatility at which [`model_price`] equals `price` (per share), found by
+/// bisection between 0.1% and 500%. `None` when no volatility gives that price: at or
+/// past expiry, or a price below the option's discounted intrinsic value or above its ceiling.
+pub fn implied_vol(right: Right, price: f64, spot: f64, strike: f64, years: f64, rate: f64) -> Option<f64> {
+    if !(price > 0.0 && years > 0.0 && spot > 0.0 && strike > 0.0) {
+        return None;
+    }
+    let (mut lo, mut hi) = (0.001, 5.0);
+    let (at_lo, at_hi) = (model_price(right, spot, strike, years, lo, rate), model_price(right, spot, strike, years, hi, rate));
+    if price < at_lo - 1e-9 || price > at_hi + 1e-9 {
+        return None;
+    }
+    for _ in 0..100 {
+        let mid = (lo + hi) / 2.0;
+        if model_price(right, spot, strike, years, mid, rate) < price {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+        if hi - lo < 1e-6 {
+            break;
+        }
+    }
+    Some((lo + hi) / 2.0)
+}
+
+/// One contract in an option chain, as a brokerage (or the simulated account) quotes it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OptionQuote {
+    /// OCC symbol, the one the order calls take.
+    pub symbol: String,
+    pub underlying: String,
+    /// `YYYY-MM-DD`.
+    pub expiry: String,
+    pub right: Right,
+    pub strike: f64,
+    /// Per share; 0 when there is none.
+    pub bid: f64,
+    pub ask: f64,
+    pub last: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_interest: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract_size: Option<f64>,
+    /// Implied yearly volatility (0.25 = 25%).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iv: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub greeks: Option<Greeks>,
+    /// Where `iv` and `greeks` come from: `broker` (the brokerage reported them) or
+    /// `model` (worked out here with Black–Scholes); empty when there are none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub greeks_source: String,
+}
+
+impl OptionQuote {
+    /// A chain row from a contract and an ordinary quote (no volume, volatility or greeks).
+    pub fn from_quote(o: &OptionSymbol, q: &Quote) -> OptionQuote {
+        OptionQuote {
+            symbol: o.occ(),
+            underlying: o.root.clone(),
+            expiry: o.expiry.clone(),
+            right: o.right,
+            strike: o.strike,
+            bid: q.bid,
+            ask: q.ask,
+            last: q.last,
+            volume: None,
+            open_interest: None,
+            contract_size: q.contract_size,
+            iv: None,
+            greeks: None,
+            greeks_source: String::new(),
+        }
+    }
+
+    /// The middle of bid and ask when both are there, else the last trade.
+    pub fn mid(&self) -> f64 {
+        if self.bid > 0.0 && self.ask >= self.bid {
+            (self.bid + self.ask) / 2.0
+        } else {
+            self.last
+        }
+    }
+
+    /// Fills in what the brokerage left out: the implied volatility from the mid price,
+    /// then the greeks at that volatility (marked `model`). `spot` is the underlying's
+    /// price, `now` the time in days since 1970-01-01 (UTC). Anything the brokerage
+    /// reported is kept.
+    pub fn fill_model(&mut self, spot: f64, now: f64, expiry_hour_utc: f64, rate: f64) {
+        if self.iv.is_some() && self.greeks.is_some() {
+            return;
+        }
+        let Some(day) = day_of(&self.expiry) else { return };
+        let years = (day as f64 + expiry_hour_utc / 24.0 - now) / 365.25;
+        let iv = self.iv.or_else(|| implied_vol(self.right, self.mid(), spot, self.strike, years, rate));
+        let greeks = self.greeks.or_else(|| iv.and_then(|v| model_greeks(self.right, spot, self.strike, years, v, rate)));
+        if (iv.is_some() && self.iv.is_none()) || (greeks.is_some() && self.greeks.is_none()) {
+            self.greeks_source = "model".into();
+        }
+        self.iv = iv;
+        self.greeks = greeks;
+    }
+}
+
+/// An option chain built one contract at a time: the listed strikes, then a quote for
+/// the call and the put at each. For brokerages with no chain request of their own.
+/// Contracts the brokerage has no quote for are left out.
+pub fn chain_from_quotes<B: Broker + ?Sized>(b: &mut B, underlying: &str, expiry: &str) -> Result<Vec<OptionQuote>> {
+    let strikes = b.option_strikes(underlying, expiry)?;
+    let mut out = Vec::with_capacity(strikes.len() * 2);
+    for strike in strikes {
+        for right in [Right::Call, Right::Put] {
+            let o = OptionSymbol { root: underlying.to_owned(), expiry: expiry[..10.min(expiry.len())].to_owned(), right, strike };
+            match b.quote(&o.occ()) {
+                Ok(q) => out.push(OptionQuote::from_quote(&o, &q)),
+                Err(e) if e.kind == ErrorKind::Rejected => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn greeks_and_implied_volatility_agree_with_the_model() {
+        let (s, k, t, v, r) = (100.0, 105.0, 0.25, 0.3, 0.04);
+        let price = model_price(Right::Call, s, k, t, v, r);
+        let iv = implied_vol(Right::Call, price, s, k, t, r).unwrap();
+        assert!((iv - v).abs() < 1e-4, "{iv}");
+        let g = model_greeks(Right::Call, s, k, t, v, r).unwrap();
+        // Delta and vega against finite differences of the price.
+        let h = 0.01;
+        let fd_delta = (model_price(Right::Call, s + h, k, t, v, r) - model_price(Right::Call, s - h, k, t, v, r)) / (2.0 * h);
+        assert!((g.delta - fd_delta).abs() < 1e-4, "{} {fd_delta}", g.delta);
+        let fd_vega = model_price(Right::Call, s, k, t, v + 0.005, r) - model_price(Right::Call, s, k, t, v - 0.005, r);
+        assert!((g.vega - fd_vega).abs() < 1e-4, "{} {fd_vega}", g.vega);
+        let fd_theta = model_price(Right::Call, s, k, t - 1.0 / 365.0, v, r) - price;
+        assert!((g.theta - fd_theta).abs() < 2e-3, "{} {fd_theta}", g.theta);
+        let p = model_greeks(Right::Put, s, k, t, v, r).unwrap();
+        assert!((g.delta - p.delta - 1.0).abs() < 1e-9 && (g.gamma - p.gamma).abs() < 1e-12);
+        assert!(model_greeks(Right::Call, s, k, 0.0, v, r).is_none());
+        // A price under the intrinsic value has no volatility.
+        assert!(implied_vol(Right::Put, 1.0, 90.0, 100.0, 0.1, r).is_none());
+    }
+
+    #[test]
+    fn chain_rows_get_model_greeks_only_where_the_brokerage_gave_none() {
+        let o = OptionSymbol::parse("ACME240119C00100000").unwrap();
+        let now = day_of("2023-12-20").unwrap() as f64;
+        let years = (o.expires_at() - now) / 365.25;
+        let p = model_price(Right::Call, 100.0, 100.0, years, 0.4, 0.04);
+        let mut q = OptionQuote::from_quote(&o, &Quote::new(o.occ(), p - 0.05, p + 0.05, p));
+        q.fill_model(100.0, now, EXPIRY_HOUR_UTC, 0.04);
+        assert_eq!(q.greeks_source, "model");
+        assert!((q.iv.unwrap() - 0.4).abs() < 1e-3);
+        assert!((q.greeks.unwrap().delta - 0.53).abs() < 0.05);
+        let mut reported = OptionQuote { iv: Some(0.2), greeks: Some(Greeks { delta: 0.5, ..Default::default() }), greeks_source: "broker".into(), ..q.clone() };
+        reported.fill_model(100.0, now, EXPIRY_HOUR_UTC, 0.04);
+        assert_eq!((reported.iv, reported.greeks_source.as_str()), (Some(0.2), "broker"));
+    }
 
     #[test]
     fn reported_expiry_times_need_a_time_and_honour_offsets() {

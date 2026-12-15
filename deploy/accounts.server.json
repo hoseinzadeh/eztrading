@@ -222,6 +222,31 @@
         },
         "at": "strikes.strike"
       },
+      "option_chain": {
+        "path": "/v1/markets/options/chains",
+        "query": {
+          "symbol": "{underlying}",
+          "expiration": "{expiry}",
+          "greeks": "true"
+        },
+        "at": "options.option",
+        "map": {
+          "symbol": "symbol",
+          "strike": "strike",
+          "right": "option_type",
+          "bid": "bid",
+          "ask": "ask",
+          "last": "last",
+          "volume": "volume",
+          "open_interest": "open_interest",
+          "contract_size": "contract_size",
+          "iv": "greeks.mid_iv|greeks.smv_vol",
+          "delta": "greeks.delta",
+          "gamma": "greeks.gamma",
+          "theta": "greeks.theta",
+          "vega": "greeks.vega"
+        }
+      },
       "order_map": {
         "id": "id",
         "client_id": "tag",

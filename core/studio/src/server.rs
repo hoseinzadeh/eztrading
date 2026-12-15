@@ -38,6 +38,7 @@ pub const SML_JS: &str = include_str!("../assets/sml-language.js");
 pub const COMPARE_JS: &str = include_str!("../assets/compare.js");
 pub const CHARTS_JS: &str = include_str!("../assets/charts.js");
 pub const NOTIFY_JS: &str = include_str!("../assets/notify.js");
+pub const OPTIONS_JS: &str = include_str!("../assets/options.js");
 
 
 pub type SharedLlm = Arc<dyn Llm>;
@@ -144,6 +145,7 @@ pub fn configure(cfg: &mut web::ServiceConfig, state: web::Data<AppState>) {
                 .route("/notify.js", web::get().to(|| async { page("text/javascript; charset=utf-8", NOTIFY_JS) }))
                 .route("/charts.js", web::get().to(|| async { page("text/javascript; charset=utf-8", CHARTS_JS) }))
                 .route("/compare.js", web::get().to(|| async { page("text/javascript; charset=utf-8", COMPARE_JS) }))
+                .route("/options.js", web::get().to(|| async { page("text/javascript; charset=utf-8", OPTIONS_JS) }))
                 .route("/sml-language.js", web::get().to(|| async { page("text/javascript; charset=utf-8", SML_JS) }))
                 .route("/favicon.ico", web::get().to(|| async { HttpResponse::NoContent().finish() }))
                 .route("/api/health", web::get().to(health))
@@ -190,6 +192,9 @@ pub fn configure(cfg: &mut web::ServiceConfig, state: web::Data<AppState>) {
                 .route("/api/data-providers/{name}/test", web::post().to(data_test))
                 .route("/api/data-providers/{name}/keys/{key}", web::put().to(data_set_key))
                 .route("/api/data-providers/{name}/keys/{key}", web::delete().to(data_clear_key))
+                .route("/api/options/sources", web::get().to(options_sources))
+                .route("/api/options/chain", web::post().to(options_chain))
+                .route("/api/options/positions", web::get().to(options_positions))
                 .route("/api/live", web::get().to(live_list))
                 .route("/api/live", web::post().to(live_deploy))
                 .route("/api/live/emergency-stop", web::post().to(live_emergency))
@@ -1345,6 +1350,55 @@ fn live_err(e: LiveError) -> ApiError {
         LiveError::Conflict(m) => ApiError::conflict(m),
         LiveError::Internal(m) => ApiError::internal(m),
     }
+}
+
+// ---- options view ------------------------------------------------------------
+//
+// Option chains and option positions, read-only: nothing here places an order.
+
+/// Where chains can come from: the simulated account, every brokerage connection, and the
+/// market-data providers that can give the underlying's price.
+async fn options_sources(state: web::Data<AppState>) -> ApiResult {
+    let brokers: Vec<Value> = state
+        .live
+        .brokers()
+        .list()
+        .into_iter()
+        .map(|b| serde_json::to_value(&b).unwrap_or(Value::Null))
+        .collect();
+    Ok(HttpResponse::Ok().json(json!({
+        "simulated": crate::options_view::SIMULATED,
+        "brokers": brokers,
+        "data_providers": state.live.data().list(),
+    })))
+}
+
+async fn options_chain(state: web::Data<AppState>, body: web::Json<crate::options_view::ChainRequest>) -> ApiResult {
+    let source = body.source.trim();
+    if !source.is_empty() && source != crate::options_view::SIMULATED && !crate::brokers::valid_name(source) {
+        return Err(ApiError::bad("invalid connection name"));
+    }
+    let (brokers, data, req) = (state.live.brokers().clone(), state.live.data().clone(), body.into_inner());
+    let out = web::block(move || crate::options_view::chain(&brokers, &data, &req, unix_now())).await.map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(HttpResponse::Ok().json(out.map_err(ApiError::bad)?))
+}
+
+#[derive(Deserialize)]
+struct OptionsPositionsQuery {
+    #[serde(default)]
+    source: Option<String>,
+}
+
+async fn options_positions(state: web::Data<AppState>, q: web::Query<OptionsPositionsQuery>) -> ApiResult {
+    let source = q.into_inner().source.filter(|s| !s.trim().is_empty());
+    if let Some(s) = source.as_deref().filter(|s| *s != crate::options_view::SIMULATED) {
+        if !crate::brokers::valid_name(s) {
+            return Err(ApiError::bad("invalid connection name"));
+        }
+    }
+    let (live, brokers) = (state.live.clone(), state.live.brokers().clone());
+    let out = web::block(move || crate::options_view::positions(&live, &brokers, source.as_deref(), unix_now())).await.map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(HttpResponse::Ok().json(out))
 }
 
 async fn live_list(state: web::Data<AppState>) -> ApiResult {
@@ -2815,6 +2869,29 @@ mod tests {
         for bad in ["http://evil.com", "https://evil.com:8787", "null", "http://localhost.evil.com", "file://x", ""] {
             assert!(!origin_allowed(Some(bad), &allowed), "{bad}");
         }
+    }
+
+    #[actix_web::test]
+    async fn option_chains_and_positions_over_http() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path());
+        let app = app!(st);
+        let s: Value = atest::call_and_read_body_json(&app, get("/api/options/sources").to_request()).await;
+        assert_eq!((s["simulated"].as_str(), s["brokers"].as_array().map(Vec::len)), (Some("simulated"), Some(0)), "{s}");
+        let c: Value = atest::call_and_read_body_json(&app, post("/api/options/chain", json!({"source": "simulated", "symbol": "SPY", "spot": 500, "volatility": 0.2, "strikes_around": 5})).to_request()).await;
+        assert_eq!((c["symbol"].as_str(), c["rows"].as_array().map(Vec::len)), (Some("SPY"), Some(10)), "{c}");
+        let call = &c["rows"][5]["call"];
+        assert!(call["greeks"]["delta"].as_f64().unwrap() > 0.3 && call["iv"] == json!(0.2), "{call}");
+        assert!(call["symbol"].as_str().unwrap().starts_with("SPY"));
+        // Mistakes are explained, not 500s.
+        for bad in [json!({"symbol": "SPY"}), json!({"symbol": "SPY", "spot": 500, "source": "../x"}), json!({"symbol": "SPY", "spot": 500, "source": "nope"}), json!({"symbol": "", "spot": 1})] {
+            let r = atest::call_service(&app, post("/api/options/chain", bad.clone()).to_request()).await;
+            assert_eq!(r.status(), 400, "{bad}");
+        }
+        let p: Value = atest::call_and_read_body_json(&app, get("/api/options/positions").to_request()).await;
+        assert_eq!((p["deployments"].clone(), p["account"].clone()), (json!([]), Value::Null), "{p}");
+        let r = atest::call_service(&app, get("/options.js").to_request()).await;
+        assert_eq!(r.status(), 200);
     }
 
     #[actix_web::test]

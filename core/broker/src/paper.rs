@@ -552,6 +552,27 @@ impl Broker for PaperBroker {
         }
     }
 
+    /// Every listed contract at its model price, with the volatility the model uses
+    /// and the model's greeks. Bid, ask and last are all the model price.
+    fn option_chain(&mut self, underlying: &str, expiry: &str) -> Result<Vec<options::OptionQuote>> {
+        let strikes = self.option_strikes(underlying, expiry)?;
+        let expiry = &expiry[..10];
+        let (spot, now) = (self.last[underlying], self.now.unwrap_or(0.0));
+        let vol = self.volatility(underlying);
+        let mut out = Vec::with_capacity(strikes.len() * 2);
+        for strike in strikes {
+            for right in [Right::Call, Right::Put] {
+                let o = OptionSymbol { root: underlying.to_owned(), expiry: expiry.to_owned(), right, strike };
+                let years = (self.expires_at(&o) - now) / 365.25;
+                let p = model_price(right, spot, strike, years, vol, self.opts.rate);
+                let greeks = options::model_greeks(right, spot, strike, years, vol, self.opts.rate);
+                let row = options::OptionQuote::from_quote(&o, &Quote { contract_size: Some(self.mult(&o.occ())), ..Quote::new(o.occ(), p, p, p) });
+                out.push(options::OptionQuote { iv: greeks.map(|_| vol), greeks, greeks_source: if greeks.is_some() { "model".into() } else { String::new() }, ..row });
+            }
+        }
+        Ok(out)
+    }
+
     fn on_clock(&mut self, now: f64) {
         if !now.is_finite() {
             return;
@@ -787,6 +808,13 @@ mod tests {
         assert_eq!(b.option_expirations("ACME").unwrap()[0], "2024-01-05");
         assert!(b.option_strikes("ACME", "2024-01-19").unwrap().contains(&100.0));
         assert!(b.option_expirations("NOPE").is_err());
+        let chain = b.option_chain("ACME", "2024-01-19").unwrap();
+        let atm: Vec<_> = chain.iter().filter(|q| q.strike == 100.0).collect();
+        assert_eq!(atm.len(), 2);
+        let (call, put) = (atm.iter().find(|q| q.right == Right::Call).unwrap(), atm.iter().find(|q| q.right == Right::Put).unwrap());
+        assert!(call.last > 0.0 && put.last > 0.0 && call.greeks_source == "model");
+        assert!(call.greeks.unwrap().delta > 0.3 && put.greeks.unwrap().delta < -0.3);
+        assert_eq!(call.symbol, b.quote(&call.symbol).map(|q| q.symbol).unwrap());
         let o = b.place_order(&opt(Side::Buy, CALL, 2.0, Kind::Market, "c")).unwrap();
         assert_eq!((o.state, o.filled_qty), (OrderState::Filled, 2.0));
         assert!((b.account().unwrap().cash - (10_000.0 - 2.0 * 100.0 * q.last)).abs() < 1e-6, "cash moves by 100 per contract");

@@ -12,6 +12,7 @@
   <nav class="views" role="tablist" aria-label="Views">
     <button id="view-editor" class="view active" role="tab">Editor</button>
     <button id="view-compare" class="view" role="tab" title="Backtest several strategies side by side">Compare</button>
+    <button id="view-options" class="view" role="tab" title="Option chains with greeks, and the option positions your deployments and accounts hold">Options</button>
     <button id="view-live" class="view" role="tab">Live <span id="live-pill" class="pill" hidden></span></button>
     <button id="view-cluster" class="view" role="tab" hidden>Cluster <span id="cluster-pill" class="pill" hidden></span></button>
     <button id="view-settings" class="view" role="tab" title="Connections, servers, limits and the AI assistant">Settings <span id="settings-pill" class="pill" hidden></span></button>
@@ -295,6 +296,36 @@
   </section>
 </main>
 
+<main id="options-view" class="options" hidden>
+  <section class="opt-main">
+    <div class="card">
+      <div class="grid">
+        <label title="Where the chain comes from: the simulated account prices contracts the way backtests do; a brokerage connection shows its own listings">Chain from <select id="opt-source"></select></label>
+        <label>Underlying <input id="opt-symbol" value="SPY" spellcheck="false" autocapitalize="characters"></label>
+        <label title="Leave empty to use the brokerage's quote or the data provider's latest close">Price <input id="opt-spot" type="number" min="0" step="any" placeholder="from the source"></label>
+        <label title="Reads the underlying's recent daily closes: its latest close and, for the simulated account, its measured volatility">Prices from <select id="opt-provider"></select></label>
+        <label class="opt-sim" title="Yearly volatility every simulated contract is priced at; empty: measured from the data provider, else 30%">Volatility % <input id="opt-vol" type="number" min="1" max="500" step="any" placeholder="measured"></label>
+        <label>Expiry <select id="opt-expiry"><option value="">nearest, a week or more out</option></select></label>
+        <label title="Strikes shown above and below the price">Strikes each side <input id="opt-around" type="number" min="0" max="200" step="1" value="15"></label>
+      </div>
+      <div class="row"><button id="opt-load" class="btn primary">Show chain</button><span id="opt-msg" class="muted" role="status"></span></div>
+    </div>
+    <div id="opt-chain-box" hidden>
+      <p id="opt-head" class="opt-head"></p>
+      <div id="opt-notes" class="hint"></div>
+      <div class="table-wrap opt-table-wrap"><table id="opt-chain" class="opt-chain">
+        <thead>
+          <tr><th colspan="8" class="opt-side">Calls</th><th></th><th colspan="8" class="opt-side">Puts</th></tr>
+          <tr><th>Bid</th><th>Ask</th><th>Last</th><th>Vol</th><th>OI</th><th>IV</th><th>Delta</th><th>Theta</th><th class="opt-strike">Strike</th><th>Bid</th><th>Ask</th><th>Last</th><th>Vol</th><th>OI</th><th>IV</th><th>Delta</th><th>Theta</th></tr>
+        </thead><tbody></tbody></table></div>
+      <p class="hint">Prices are per share; one contract is usually 100 shares. Shaded cells are in the money. Theta is the value lost per day. Hover a row for gamma and vega. IV and greeks marked * are worked out here from the mid price, not reported by the source.</p>
+    </div>
+    <h3 class="side-h">Option positions <button id="opt-refresh" class="btn">Refresh</button></h3>
+    <div class="table-wrap"><table id="opt-positions"><thead><tr><th>Held by</th><th>Contract</th><th>Days left</th><th>Contracts</th><th>Avg cost</th><th>Last</th><th>Underlying</th><th>Value</th><th>Unrealised P&amp;L</th></tr></thead><tbody></tbody></table></div>
+    <p class="hint">From every deployment, and from the brokerage account picked above. Nothing on this page places an order.</p>
+  </section>
+</main>
+
 <main id="cluster-view" class="cluster" hidden>
   <div id="cluster-offline" class="warn-box" hidden></div>
   <section class="cluster-grid">
@@ -568,5 +599,6 @@
 <script src="/compare.js"></script>
 <script src="/notify.js"></script>
 <script src="/account.js" onerror="this.remove()"></script>
+<script src="/options.js"></script>
 </body>
 </html>

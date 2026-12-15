@@ -72,6 +72,18 @@ function fmtNum(x, digits = 2) {
   return x.toLocaleString(undefined, { minimumFractionDigits: digits, maximumFractionDigits: digits });
 }
 
+// An OCC option symbol (SPY250117C00500000) in words: "SPY 2025-01-17 500 call". Anything else as it is.
+function parseOption(sym) {
+  const m = /^([A-Z][A-Z0-9]{0,5})(\d{2})(\d{2})(\d{2})([CP])(\d{8})$/.exec(String(sym || '').replace(/\s+/g, ''));
+  if (!m) return null;
+  return { root: m[1], expiry: `20${m[2]}-${m[3]}-${m[4]}`, right: m[5] === 'C' ? 'call' : 'put', strike: Number(m[6]) / 1000 };
+}
+
+function symbolLabel(sym) {
+  const o = parseOption(sym);
+  return o ? `${o.root} ${o.expiry} ${fmtNum(o.strike, o.strike % 1 ? 2 : 0)} ${o.right}` : sym;
+}
+
 function fmtJson(obj) {
   // Pretty-print, but keep arrays of plain values (price series) on one line.
   return JSON.stringify(obj, null, 2).replace(/\[\s+([^\[\]{}]*?)\s+\]/g, (_m, inner) => '[' + inner.replace(/\s*\n\s*/g, ' ') + ']');
@@ -630,7 +642,7 @@ function renderBacktest(b) {
       $('bt-charts').scrollIntoView({ block: 'nearest' });
     };
     const cells = [
-      [String(t.bar)], [t.label], [b.symbols && b.symbols.length > 1 ? t.side + ' ' + t.symbol : t.side, t.side], [fmtNum(t.shares, 4)], [fmtNum(t.price, 4)], [t.process], [t.state],
+      [String(t.bar)], [t.label], [b.symbols && b.symbols.length > 1 || t.symbol !== b.symbol ? t.side + ' ' + symbolLabel(t.symbol) : t.side, t.side], [fmtNum(t.shares, 4)], [fmtNum(t.price, 4)], [t.process], [t.state],
       [t.pnl === null ? '' : fmtNum(t.pnl), t.pnl > 0 ? 'buy' : t.pnl < 0 ? 'sell' : ''],
     ];
     for (const [text, cls] of cells) tr.append(el('td', { textContent: text, className: cls || '' }));
@@ -1207,6 +1219,8 @@ function setView(view) {
   $('live-view').hidden = view !== 'live';
   $('compare-view').hidden = view !== 'compare';
   $('view-compare').classList.toggle('active', view === 'compare');
+  $('options-view').hidden = view !== 'options';
+  $('view-options').classList.toggle('active', view === 'options');
   $('cluster-view').hidden = view !== 'cluster';
   $('view-cluster').classList.toggle('active', view === 'cluster');
   $('settings-view').hidden = view !== 'settings';
@@ -1215,6 +1229,7 @@ function setView(view) {
   clearTimeout(cluster.timer);
   if (view === 'live') liveLoop(true);
   if (view === 'compare') openCompare();
+  if (view === 'options') openOptions();
   if (view === 'cluster') clusterLoop(true);
   if (view === 'settings') openSettings();
 }
@@ -2630,7 +2645,10 @@ function renderDetail(d, change) {
   pos.textContent = '';
   for (const p of d.positions) {
     const tr = el('tr');
-    for (const [t, c] of [[p.symbol], [fmtNum(p.shares, 4)], [fmtNum(p.avg_cost, 4)], [fmtNum(p.last_price, 4)], [fmtNum(p.value)], [fmtNum(p.unrealized_pnl), p.unrealized_pnl > 0 ? 'buy' : p.unrealized_pnl < 0 ? 'sell' : '']]) tr.append(el('td', { textContent: t, className: c || '' }));
+    // An option shows its contract, how long it has left, and contracts instead of shares.
+    const name = p.contract ? `${symbolLabel(p.symbol)} · ${fmtNum(p.contract.days_left, 0)}d left` : p.symbol;
+    const held = p.contract ? `${fmtNum(p.shares, 0)} ct` : fmtNum(p.shares, 4);
+    for (const [t, c] of [[name], [held], [fmtNum(p.avg_cost, 4)], [fmtNum(p.last_price, 4)], [fmtNum(p.value)], [fmtNum(p.unrealized_pnl), p.unrealized_pnl > 0 ? 'buy' : p.unrealized_pnl < 0 ? 'sell' : '']]) tr.append(el('td', { textContent: t, className: c || '' }));
     pos.append(tr);
   }
   if (!d.positions.length) { const tr = el('tr'); tr.append(el('td', { colSpan: 6, className: 'muted', textContent: 'flat' })); pos.append(tr); }
@@ -2696,7 +2714,7 @@ function renderTrades() {
   for (let i = trades.length - 1; i >= 0 && body.children.length < 2000; i--) {
     const t = trades[i];
     const tr = el('tr');
-    for (const [text, cls] of [[String(t.bar)], [t.label], [t.side, t.side], [fmtNum(t.shares, 4)], [fmtNum(t.price, 4)], [t.process], [t.state], [t.pnl === null ? '' : fmtNum(t.pnl), t.pnl > 0 ? 'buy' : t.pnl < 0 ? 'sell' : '']]) tr.append(el('td', { textContent: text, className: cls || '' }));
+    for (const [text, cls] of [[String(t.bar)], [t.label], [parseOption(t.symbol) ? `${t.side} ${symbolLabel(t.symbol)}` : t.side, t.side], [fmtNum(t.shares, 4)], [fmtNum(t.price, 4)], [t.process], [t.state], [t.pnl === null ? '' : fmtNum(t.pnl), t.pnl > 0 ? 'buy' : t.pnl < 0 ? 'sell' : '']]) tr.append(el('td', { textContent: text, className: cls || '' }));
     body.append(tr);
   }
   if (!trades.length) { const tr = el('tr'); tr.append(el('td', { colSpan: 8, className: 'muted', textContent: 'No trades yet.' })); body.append(tr); }
@@ -3027,6 +3045,7 @@ function wire() {
   });
   $('view-editor').addEventListener('click', () => setView('editor'));
   $('view-live').addEventListener('click', () => setView('live'));
+  $('view-options').addEventListener('click', () => setView('options'));
   $('btn-deploy').addEventListener('click', openDeploy);
   $('view-cluster').addEventListener('click', () => setView('cluster'));
   $('btn-cluster-deploy').addEventListener('click', openClusterDeploy);

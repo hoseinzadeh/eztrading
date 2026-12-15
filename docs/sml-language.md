@@ -372,6 +372,11 @@ not configuration**. `ezt-agent` refuses to produce it unless you pass
 * [`examples/trend_rider.sm`](../examples/trend_rider.sm) — trend following with a
   volatility target, a trailing stop and a hard stop; runs in Studio and the C++
   engine. Backtests: [strategies/trend_rider.md](strategies/trend_rider.md).
+* [`examples/options.sm`](../examples/options.sm) and
+  [`examples/trend_spreads.sm`](../examples/trend_spreads.sm) — options: a call and
+  a call spread on two up days, and the trend rider's signal traded with bull call
+  spreads (Studio's runtime only). Backtests:
+  [strategies/trend_spreads.md](strategies/trend_spreads.md).
 * [`examples/ai_news_gate.sm`](../examples/ai_news_gate.sm) — a moving-average
   crossover that asks AI whether to take each trade, with fixed sizing and exits.
 

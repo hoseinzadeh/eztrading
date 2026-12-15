@@ -18,7 +18,7 @@
 //!   expiry come from its quote when the mapping maps them.
 
 use crate::mapping::*;
-use crate::options::{is_option, underlying, Leg, MultiLegRequest, NetPrice, CONTRACT_SIZE};
+use crate::options::{is_option, underlying, Leg, MultiLegRequest, NetPrice, OptionSymbol, Right, CONTRACT_SIZE};
 use crate::*;
 use reqwest::blocking::Client;
 use reqwest::Method;
@@ -1186,6 +1186,73 @@ impl Broker for RestBroker {
             }
         }
         Ok(list_at(&reply, e.at.as_deref()).iter().filter_map(number).collect())
+    }
+
+    fn option_chain(&mut self, underlying: &str, expiry: &str) -> Result<Vec<OptionQuote>> {
+        let Some(e) = self.m.option_chain.clone() else {
+            return crate::options::chain_from_quotes(self, underlying, expiry);
+        };
+        check_root(underlying)?;
+        if crate::options::day_of(expiry).is_none() {
+            return Err(BrokerError::rejected(format!("`{expiry}` is not a date (YYYY-MM-DD)")));
+        }
+        let expiry = &expiry[..10];
+        let reply = self.call(&e, &vars([("underlying", underlying.to_owned()), ("symbol", underlying.to_owned()), ("expiry", expiry.to_owned())]))?;
+        if let Some(p) = &e.at {
+            if walk(&reply, p.split('|').next().unwrap_or(p).split('.').next().unwrap_or(p)).is_none() {
+                return Err(BrokerError::unavailable(format!("the option chain reply is not understood: {}", self.redact(short(&reply)))));
+            }
+        }
+        let mut out = Vec::new();
+        for item in list_at(&reply, e.at.as_deref()) {
+            let num = |k: &str| field_num(&item, &e.map, k);
+            // The contract: its OCC symbol, or built from the strike and the right.
+            let parsed = field_text(&item, &e.map, "symbol").and_then(|s| OptionSymbol::parse(&s));
+            let contract = match parsed {
+                Some(o) => o,
+                None => {
+                    let right = match field_text(&item, &e.map, "right").map(|r| r.to_lowercase()) {
+                        Some(r) if r.starts_with('c') => Right::Call,
+                        Some(r) if r.starts_with('p') => Right::Put,
+                        _ => continue,
+                    };
+                    let Some(strike) = num("strike") else { continue };
+                    OptionSymbol { root: underlying.to_owned(), expiry: expiry.to_owned(), right, strike }
+                }
+            };
+            if contract.expiry != expiry {
+                continue;
+            }
+            let (bid, ask) = (num("bid").filter(|x| *x > 0.0).unwrap_or(0.0), num("ask").filter(|x| *x > 0.0).unwrap_or(0.0));
+            let last = num("last").filter(|x| *x > 0.0).unwrap_or(0.0);
+            let greeks = match (num("delta"), num("gamma"), num("theta"), num("vega")) {
+                (None, None, None, None) => None,
+                (d, g, t, v) => Some(Greeks { delta: d.unwrap_or(0.0), gamma: g.unwrap_or(0.0), theta: t.unwrap_or(0.0), vega: v.unwrap_or(0.0) }),
+            };
+            let iv = num("iv").filter(|x| *x > 0.0);
+            let contract_size = num("contract_size").filter(|x| *x > 0.0);
+            if let Some(size) = contract_size {
+                self.sizes.insert(contract.occ(), size);
+            }
+            out.push(OptionQuote {
+                symbol: contract.occ(),
+                underlying: contract.root.clone(),
+                expiry: contract.expiry.clone(),
+                right: contract.right,
+                strike: contract.strike,
+                bid,
+                ask,
+                last,
+                volume: num("volume"),
+                open_interest: num("open_interest"),
+                contract_size,
+                greeks_source: if iv.is_some() || greeks.is_some() { "broker".into() } else { String::new() },
+                iv,
+                greeks,
+            });
+        }
+        out.sort_by(|a, b| a.strike.total_cmp(&b.strike).then((a.right == Right::Put).cmp(&(b.right == Right::Put))));
+        Ok(out)
     }
 
     fn drain_notes(&mut self) -> Vec<String> {
