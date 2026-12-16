@@ -25,7 +25,8 @@ You need a server, a host name that points at it, and ports 80 and 443 open (not
    | `DEPLOY_SSH_KEY` | The contents of `deploy_key` |
    | `DEPLOY_KNOWN_HOSTS` | The output of `ssh-keyscan trade.example.com`; compare it with the server's own key |
 
-4. Run *Actions → Deploy* (or push a tag such as `v1.0.0`).
+4. Run *Actions → Deploy*. After that, every merge to `main` deploys by itself, and so does a tag
+   such as `v1.0.0`.
 5. On the server: `sudo eztrading-owner <your name>`. It asks for a password, then switches the
    website on with a certificate. The site is off until then, so nobody else can claim it.
 6. Sign in, add a passkey, and add other people under the account button.
@@ -76,7 +77,8 @@ Studio and MySQL. Compiling a strategy is the largest use, about 400 MB while it
    the release before. `sudo eztrading-deploy --rollback` does that by hand.
 
 The cluster is left alone unless you tick *cluster* (`--cluster`), which also starts it the first
-time.
+time. For automatic deploys (a merge to `main` or a tag), set the Actions variable `DEPLOY_CLUSTER`
+to `true` to upgrade the cluster each time; without it they leave the cluster alone.
 
 ## What "without interrupting" means
 
@@ -113,8 +115,8 @@ key. There is no SMTP, and cluster bots don't send notifications.
 * Only ports 80, 443 and SSH should be reachable. Studio and the cluster listen on the server only.
 * Accounts keep the work of people who trust each other apart; they are **not** a sandbox against a
   hostile user ([studio.md](studio.md#accounts-and-sign-in)).
-* Anyone who can push a tag or run the workflow can run code on the server: protect the
-  `production` environment.
+* Anyone who can push to `main`, push a tag or run the workflow can run code on the server: protect
+  `main` and the `production` environment.
 * Real-money trading stays off unless you add `--allow-live` to `EZT_STUDIO_ARGS` in
   `/etc/eztrading/studio.env`.
 
