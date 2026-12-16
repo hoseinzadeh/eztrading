@@ -91,7 +91,7 @@ themselves:
 | `system.log_dir` | `~/.eztrading` | Folder on each server machine for logs (`<name>.out`, `.err`) and pid files |
 | `system.startup_grace` | 300 | Seconds a new server gets to send its first heartbeat |
 | `system.restart_grace` | 30 | Seconds a restarted server gets before it can be restarted again |
-| `system.ssh`, `system.ssh_options` | `ssh`, none | The ssh program and extra arguments (a key, `BatchMode=yes`, a port) |
+| `system.ssh`, `system.ssh_options` | `ssh`, none | The ssh program and extra arguments (a key, `BatchMode=yes`, a port). On one server, `deploy/eztrading-local-shell.sh` runs the servers on that machine without ssh, inside srvman's systemd unit and its limits ([deploy.md](deploy.md#add-the-cluster)) |
 | `system.tls_cert`, `system.tls_key` | `secret/cert.pem`, `secret/key.pem` | Certificate and key of srvman's HTTPS API |
 | `[database]` | MySQL on 127.0.0.1 | The database: backend, host, user, `password_file`, master key and more; see [database.md](database.md) |
 | `[env]` | | Environment variables for every server, e.g. `EZT_LISTEN_BACKLOG` |

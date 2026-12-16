@@ -10,7 +10,10 @@ interval = 30
 # Don't set this much lower: a slow server would be started a second time, with its bots.
 timeout = 300
 log_dir = "/var/lib/eztrading/cluster/logs"
-ssh_options = ["-o", "BatchMode=yes"]
+# Every server runs on this machine: srvman starts them with this stand-in for ssh, so they stay
+# inside eztrading-cluster.service and its limits. To add other machines, remove it (ssh is the
+# default), set up key-based ssh to them and see docs/cluster.md.
+ssh = "/usr/local/bin/eztrading-local-shell"
 tls_cert = "/etc/eztrading/srvman.pem"
 tls_key = "/etc/eztrading/srvman.key"
 # Studio must send this token to keep data providers on the cluster.
@@ -30,16 +33,21 @@ port = 2021
 user = "eztrading"
 exec = "/opt/eztrading/cluster-current/bin/datasrv"
 workspace = "/var/lib/eztrading/cluster/data"
+# What the data server streams until you pick a provider and symbols in Studio (Live > Market
+# data > Providers on: Cluster > Use for bots), which is kept in the database and wins over these.
+# The provider's API key is saved there too, encrypted with the master key.
 symbols = ["AAPL", "MSFT"]
 provider = "twelvedata"
 import = ["/opt/eztrading/cluster-current/examples/data-providers/twelvedata.json"]
-
-[servers.datasrv.keys]
-TWELVEDATA_API_KEY = { file = "/etc/eztrading/provider.key" }
+# To read the key from a file instead (readable by the eztrading user only):
+# [servers.datasrv.keys]
+# TWELVEDATA_API_KEY = { file = "/etc/eztrading/provider.key" }
 
 [servers.jobsrv.1]
 host = "127.0.0.1"
-# `cap` is how many threads run the bots; without it, one for each core.
+# How many threads run the bots (setup-server.sh sets half the cores, leaving the rest to Studio
+# and the database). Bots mostly wait for prices, so a few threads run many bots.
+cap = 2
 user = "eztrading"
 exec = "/opt/eztrading/cluster-current/bin/jobsrv"
 schlib = "/opt/eztrading/cluster-current/package/common/scheduler.so"
