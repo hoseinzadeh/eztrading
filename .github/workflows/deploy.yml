@@ -2,7 +2,9 @@
 name: Deploy
 
 on:
+  # Every merge to main deploys, and so does a version tag.
   push:
+    branches: [main]
     tags: ["v*"]
   workflow_dispatch:
     inputs:
@@ -88,7 +90,9 @@ jobs:
           HOST: ${{ secrets.DEPLOY_HOST }}
           KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
-          CLUSTER: ${{ inputs.cluster && '--cluster' || '' }}
+          # Run by hand: the cluster box. Automatic deploys: the DEPLOY_CLUSTER variable
+          # (Settings → Secrets and variables → Actions → Variables), off unless set to true.
+          CLUSTER: ${{ (github.event_name == 'workflow_dispatch' && inputs.cluster || github.event_name == 'push' && vars.DEPLOY_CLUSTER == 'true') && '--cluster' || '' }}
           FORCE: ${{ inputs.force && '--force' || '' }}
         run: |
           install -d -m 700 ~/.ssh
