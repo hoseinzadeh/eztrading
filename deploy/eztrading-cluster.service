@@ -7,11 +7,26 @@ Wants=network-online.target eztrading-orders.service
 User=eztrading
 WorkingDirectory=/var/lib/eztrading/cluster
 ExecStart=/opt/eztrading/cluster-current/bin/srvman /etc/eztrading/system.toml
-# The servers are started over SSH, outside this unit: stop them too, so bots save their state.
+# With `ssh = "/usr/local/bin/eztrading-local-shell"` in system.toml (one server), the servers run
+# inside this unit and get SIGTERM with it; job servers save their bots' state on it. Servers
+# started over real ssh are outside the unit: this stops those too.
 ExecStopPost=/usr/local/sbin/eztrading-cluster-stop
 TimeoutStopSec=60
 Restart=on-failure
 RestartSec=5
+
+# Limits, so the cluster can't starve Studio and the database on a small server. With the local
+# shell they cover srvman, the data, code and job servers and the compiler runs that build
+# strategies. Above MemoryHigh the cluster is slowed and its memory reclaimed; at MemoryMax the
+# kernel stops its largest process (often a compile) and srvman starts a stopped server again.
+# Change them with `systemctl edit eztrading-cluster`.
+MemoryHigh=40%
+MemoryMax=50%
+OOMPolicy=continue
+# When the CPU is busy, Studio, nginx and the database get twice the cluster's share.
+CPUWeight=50
+TasksMax=1024
+NoNewPrivileges=true
 
 [Install]
 WantedBy=multi-user.target

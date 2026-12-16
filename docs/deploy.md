@@ -32,6 +32,39 @@ You need a server, a host name that points at it, and ports 80 and 443 open (not
 
 **Back up `/etc/eztrading/master.key` somewhere else.** Without it, saved API keys can't be read.
 
+## Add the cluster
+
+Studio alone runs strategies too (up to 10 running and 50 deployments). The cluster adds **bots**:
+strategies compiled to native code that run all the time in job servers, keep their state across
+restarts and deploys, and can be moved to more machines later. To add it to a server that was set
+up without it:
+
+1. On the server, in an up-to-date copy of the repository, run setup again with the cluster:
+   `sudo ./setup-server.sh --domain trade.example.com --deploy-key deploy_key.pub --with-cluster`.
+   It keeps the secrets, the database, options added by hand to `EZT_STUDIO_ARGS`, and the nginx
+   site once certbot has added HTTPS to it. It adds the order server, the cluster's
+   `/etc/eztrading/system.toml`, the token Studio and the cluster share, and points Studio at the
+   cluster. It enables the cluster but doesn't start it.
+2. Deploy with *cluster* ticked (`gh workflow run deploy.yml --ref main -f cluster=true`). That
+   starts the cluster on the release Studio runs.
+3. In Studio, *Live → Market data*, choose *Providers on: Cluster*, save the provider's API key, then
+   *Use for bots* with the symbols the bots may trade, and `sudo systemctl restart eztrading-cluster`.
+4. Check: `systemctl status eztrading-cluster` and Studio's *Cluster* tab, which lists the data,
+   code and job servers.
+
+On one server, srvman starts the other servers with `eztrading-local-shell` instead of ssh, so they
+run inside `eztrading-cluster.service`, which limits them:
+
+| Limit | Setting | Meaning |
+|---|---|---|
+| Memory | `MemoryHigh=40%`, `MemoryMax=50%` of the server's memory | Past 40% the cluster is slowed; at 50% its largest process (often a strategy being compiled) is stopped, and srvman starts a stopped server again |
+| CPU | `CPUWeight=50` | When the CPU is busy, Studio, nginx and the database get twice the cluster's share |
+| Bot threads | `cap` in `/etc/eztrading/system.toml` | Set to half the cores. Bots mostly wait for prices, so a few threads run many bots |
+
+Change the first two with `sudo systemctl edit eztrading-cluster`, the last in `system.toml`, then
+restart the cluster. On a server with 4 GB, the cluster may use up to 2 GB and the rest stays for
+Studio and MySQL. Compiling a strategy is the largest use, about 400 MB while it runs.
+
 ## What a deploy does
 
 `eztrading-deploy` unpacks the release beside the running one and then:
@@ -42,7 +75,8 @@ You need a server, a host name that points at it, and ports 80 and 443 open (not
 3. switches the `current` link, restarts Studio and checks that it answers. If not, it goes back to
    the release before. `sudo eztrading-deploy --rollback` does that by hand.
 
-The cluster is left alone unless you tick *cluster* (`--cluster`).
+The cluster is left alone unless you tick *cluster* (`--cluster`), which also starts it the first
+time.
 
 ## What "without interrupting" means
 
