@@ -29,7 +29,9 @@ You need a server, a host name that points at it, and ports 80 and 443 open (not
    such as `v1.0.0`.
 5. On the server: `sudo eztrading-owner <your name>`. It asks for a password, then switches the
    website on with a certificate. The site is off until then, so nobody else can claim it.
-6. Sign in, add a passkey, and add other people under the account button.
+6. Sign in, add a passkey, and add other people under the account button. For sign-up approval
+   emails and "Forgot your password?", add an email channel under Notifications and name it in
+   *Settings > Accounts* (see [studio.md](studio.md#forgot-password)).
 
 **Back up `/etc/eztrading/master.key` somewhere else.** Without it, saved API keys can't be read.
 

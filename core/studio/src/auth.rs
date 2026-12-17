@@ -8,8 +8,13 @@
 //!
 //! This separates people who trust each other. It is not a sandbox against a hostile user:
 //! some settings can name files on the server.
+//!
+//! The owner's Settings (section [`config::ACCOUNTS`]) decide whether people may ask for an
+//! account on the sign-in page (and whether it waits for approval), and which of the owner's
+//! email notification channels sends password-reset links.
 
 use crate::accounts::{Accounts, NewPasskey, PasskeyReply, Who};
+use crate::config;
 use crate::passkeys::Site;
 use crate::server::{self, AppState};
 use actix_web::body::{BoxBody, EitherBody, MessageBody};
@@ -48,6 +53,7 @@ fn now() -> u64 {
 
 impl Auth {
     pub fn new(accounts: Accounts, root: &Path, owner: web::Data<AppState>, build: Builder) -> Arc<Self> {
+        config::register_accounts(&owner.settings);
         Arc::new(Self { accounts, root: root.to_owned(), allowed_hosts: owner.allowed_hosts.clone(), owner, members: Mutex::new(HashMap::new()), build })
     }
 
@@ -71,7 +77,7 @@ impl Auth {
 
     /// Opens every member's workspace, so their deployments resume at startup. Blocks.
     pub fn open_all(&self) -> Vec<String> {
-        self.accounts.users().iter().filter(|u| !u.owner).filter_map(|u| self.open_workspace(&u.name).err()).collect()
+        self.accounts.users().iter().filter(|u| !u.owner && !u.pending).filter_map(|u| self.open_workspace(&u.name).err()).collect()
     }
 
     /// Stops the deployment threads of every member (their state is on disk).
@@ -102,6 +108,46 @@ impl Auth {
     fn who(&self, req: &HttpRequest) -> Option<Who> {
         self.accounts.check(req.cookie(COOKIE)?.value(), now())
     }
+
+    /// `off`, `approval` or `open`, from the owner's Settings.
+    pub fn sign_up_policy(&self) -> &'static str {
+        match self.owner.settings.str(config::ACCOUNTS, "sign_up").as_str() {
+            "off" => "off",
+            "open" => "open",
+            _ => "approval",
+        }
+    }
+
+    /// The owner's email channel that sends account emails, if one is set.
+    fn email_channel(&self) -> Option<String> {
+        Some(self.owner.settings.str(config::ACCOUNTS, "email_channel").trim().to_owned()).filter(|c| !c.is_empty())
+    }
+
+    /// Where links in emails point: the address in Settings, or the one this request came to
+    /// (its host has passed the gate's check).
+    fn site_url(&self, req: &HttpRequest) -> String {
+        let set = self.owner.settings.str(config::ACCOUNTS, "site_url");
+        if !set.trim().is_empty() {
+            return set.trim().trim_end_matches('/').to_owned();
+        }
+        // The Host header, which the gate checked, and not X-Forwarded-Host, which a client can
+        // set to send someone a link to another site.
+        let host = req.headers().get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("localhost");
+        let scheme = if req.connection_info().scheme() == "https" { "https" } else { "http" };
+        format!("{scheme}://{host}")
+    }
+
+    /// Sends an account email in the background, so that the reply takes as long whoever it is
+    /// for. Problems go to the server's log.
+    fn mail(self: &Arc<Self>, to: String, title: String, message: String) {
+        let Some(channel) = self.email_channel() else { return };
+        let notifier = self.owner.live.notifier().clone();
+        let _ = std::thread::Builder::new().name("account-mail".into()).spawn(move || {
+            if let Err(e) = notifier.send_email(&channel, &to, &title, &message) {
+                eprintln!("warning: account email through the channel {channel} failed: {e}");
+            }
+        });
+    }
 }
 
 fn refuse(status: actix_web::http::StatusCode, message: &str) -> HttpResponse<BoxBody> {
@@ -119,7 +165,21 @@ fn asset(content_type: &'static str, body: &'static str) -> HttpResponse {
 
 /// What may be fetched without being signed in: the sign-in page and what it needs.
 fn public(path: &str) -> bool {
-    matches!(path, "/app.css" | "/login.js" | "/favicon.ico" | "/api/auth/status" | "/api/auth/login" | "/api/auth/setup" | "/api/auth/passkey/start" | "/api/auth/passkey/finish")
+    matches!(
+        path,
+        "/app.css"
+            | "/login.js"
+            | "/favicon.ico"
+            | "/reset"
+            | "/api/auth/status"
+            | "/api/auth/login"
+            | "/api/auth/setup"
+            | "/api/auth/signup"
+            | "/api/auth/forgot"
+            | "/api/auth/reset"
+            | "/api/auth/passkey/start"
+            | "/api/auth/passkey/finish"
+    )
 }
 
 /// Runs before every request: lets only signed-in users through, and hands the
@@ -150,6 +210,34 @@ pub async fn gate<B: MessageBody + 'static>(auth: web::Data<Arc<Auth>>, mut req:
 struct Credentials {
     username: String,
     password: String,
+    /// Optional when the owner adds someone.
+    #[serde(default)]
+    email: String,
+}
+
+#[derive(Deserialize)]
+struct SignUp {
+    username: String,
+    email: String,
+    password: String,
+}
+
+#[derive(Deserialize)]
+struct Forgot {
+    /// A username or an email address.
+    account: String,
+}
+
+#[derive(Deserialize)]
+struct ResetBody {
+    token: String,
+    password: String,
+}
+
+#[derive(Deserialize)]
+struct EmailBody {
+    password: String,
+    email: String,
 }
 
 #[derive(Deserialize)]
@@ -268,7 +356,99 @@ async fn remove_passkey(auth: web::Data<Arc<Auth>>, req: HttpRequest, id: web::P
 
 async fn status(auth: web::Data<Arc<Auth>>, req: HttpRequest) -> HttpResponse {
     let who = auth.who(&req);
-    HttpResponse::Ok().json(json!({ "setup": auth.accounts.is_empty(), "user": who.as_ref().map(|w| &w.name), "owner": who.as_ref().map(|w| w.owner) }))
+    HttpResponse::Ok().json(json!({
+        "setup": auth.accounts.is_empty(),
+        "user": who.as_ref().map(|w| &w.name),
+        "owner": who.as_ref().map(|w| w.owner),
+        "email": who.as_ref().and_then(|w| auth.accounts.email_of(&w.name)),
+        "sign_up": auth.sign_up_policy(),
+        "reset": auth.email_channel().is_some(),
+    }))
+}
+
+/// Someone asks for an account on the sign-in page. With sign-up `open` they are signed in at
+/// once; with `approval` the account waits for the owner, who is told by email if possible.
+async fn sign_up(auth: web::Data<Arc<Auth>>, req: HttpRequest, body: web::Json<SignUp>) -> HttpResponse {
+    let policy = auth.sign_up_policy();
+    if policy == "off" {
+        return HttpResponse::Forbidden().json(json!({ "error": "this Studio does not take sign-ups; ask its owner for an account" }));
+    }
+    let auth = auth.get_ref().clone();
+    let b = body.into_inner();
+    let pending = policy == "approval";
+    let (a, name, email, password) = (auth.clone(), b.username.trim().to_lowercase(), b.email.trim().to_owned(), b.password.clone());
+    let made = blocking(move || {
+        a.accounts.sign_up(&name, &email, &password, pending, now())?;
+        if !pending {
+            a.open_workspace(&name).inspect_err(|_| {
+                let _ = a.accounts.remove(&name);
+            })?;
+        }
+        Ok(name)
+    })
+    .await;
+    let name = match made {
+        Ok(n) => n,
+        Err(e) => return bad(e),
+    };
+    if pending {
+        if let Some((_, owner_email)) = auth.accounts.owner_email() {
+            let site = auth.site_url(&req);
+            auth.mail(
+                owner_email,
+                format!("eztrading: {name} asks for an account"),
+                format!("{name} ({}) asked for an account on {site}.\n\nApprove or remove it under the account button: {site}/\n", b.email.trim()),
+            );
+        }
+        return HttpResponse::Ok().json(json!({ "ok": true, "pending": true }));
+    }
+    start_session(auth, &req, Credentials { username: name, password: b.password, email: String::new() }).await
+}
+
+/// Emails a link to choose a new password. Answers the same whether or not the account exists.
+async fn forgot(auth: web::Data<Arc<Auth>>, req: HttpRequest, body: web::Json<Forgot>) -> HttpResponse {
+    if auth.email_channel().is_none() {
+        return bad("this Studio cannot send email yet; ask its owner to set a new password for you".into());
+    }
+    match auth.accounts.request_reset(&body.account, now()) {
+        Ok(Some(m)) => {
+            let site = auth.site_url(&req);
+            let hours = crate::accounts::RESET_SECS / 3600;
+            auth.mail(
+                m.email,
+                "Choose a new eztrading password".into(),
+                format!(
+                    "Someone asked to reset the password of the eztrading account {} at {site}.\n\nChoose a new password here. The link works once, for {hours} hour(s):\n{site}/reset#{}\n\nIf it wasn't you, ignore this email: your password stays as it is.\n",
+                    m.user, m.token
+                ),
+            );
+        }
+        Ok(None) => {}
+        Err(e) => eprintln!("warning: password reset: {e}"),
+    }
+    HttpResponse::Ok().json(json!({ "ok": true, "message": "If that account has an email address, a link to choose a new password is on its way. It works for an hour." }))
+}
+
+/// Sets a new password with the token of a reset link, and signs in.
+async fn reset(auth: web::Data<Arc<Auth>>, req: HttpRequest, body: web::Json<ResetBody>) -> HttpResponse {
+    let a = auth.get_ref().clone();
+    let agent = agent_of(&req);
+    let b = body.into_inner();
+    match blocking(move || a.accounts.reset_password(&b.token, &b.password, &agent, now())).await {
+        Ok(token) => signed_in_reply(&auth, &req, Ok(token)),
+        Err(e) => bad(e),
+    }
+}
+
+/// Sets or clears the signed-in account's email address (needs its password).
+async fn set_email(auth: web::Data<Arc<Auth>>, req: HttpRequest, body: web::Json<EmailBody>) -> HttpResponse {
+    let Some(who) = signed_in(&req) else { return HttpResponse::Unauthorized().finish() };
+    let auth = auth.get_ref().clone();
+    let b = body.into_inner();
+    match blocking(move || auth.accounts.set_email(&who, &b.password, &b.email)).await {
+        Ok(()) => done(),
+        Err(e) => bad(e),
+    }
 }
 
 /// Creates the first account. Only from this computer, and only while there is none.
@@ -343,13 +523,40 @@ async fn add_user(auth: web::Data<Arc<Auth>>, req: HttpRequest, body: web::Json<
     let auth = auth.get_ref().clone();
     let c = body.into_inner();
     let result = blocking(move || {
-        auth.accounts.create(&c.username, &c.password, now())?;
+        auth.accounts.create_with_email(&c.username, &c.password, Some(c.email.as_str()), now())?;
         auth.open_workspace(&c.username).inspect_err(|_| {
             let _ = auth.accounts.remove(&c.username);
         })
     })
     .await;
     result.map_or_else(bad, |()| done())
+}
+
+/// Lets in an account that waits for approval, and tells its owner by email if possible.
+async fn approve_user(auth: web::Data<Arc<Auth>>, req: HttpRequest, name: web::Path<String>) -> HttpResponse {
+    if let Err(r) = owner_only(&req) {
+        return r;
+    }
+    let a = auth.get_ref().clone();
+    let name = name.into_inner();
+    let n = name.clone();
+    let result = blocking(move || {
+        if !a.accounts.users().iter().any(|u| u.name == n && u.pending) {
+            return Err(format!("{n} is not waiting for approval"));
+        }
+        // The workspace first: an approved account must have one to sign in to.
+        a.open_workspace(&n)?;
+        a.accounts.approve(&n)
+    })
+    .await;
+    if let Err(e) = result {
+        return bad(e);
+    }
+    if let Some(email) = auth.accounts.email_of(&name) {
+        let site = auth.site_url(&req);
+        auth.get_ref().mail(email, "Your eztrading account is ready".into(), format!("The owner approved your account {name}. Sign in at {site}/\n"));
+    }
+    done()
 }
 
 async fn remove_user(auth: web::Data<Arc<Auth>>, req: HttpRequest, name: web::Path<String>) -> HttpResponse {
@@ -376,7 +583,12 @@ async fn remove_user(auth: web::Data<Arc<Auth>>, req: HttpRequest, name: web::Pa
 pub fn routes(cfg: &mut web::ServiceConfig) {
     cfg.route("/login.js", web::get().to(|| async { asset("text/javascript; charset=utf-8", LOGIN_JS) }))
         .route("/account.js", web::get().to(|| async { asset("text/javascript; charset=utf-8", ACCOUNT_JS) }))
+        .route("/reset", web::get().to(|| async { asset("text/html; charset=utf-8", LOGIN_HTML) }))
         .route("/api/auth/status", web::get().to(status))
+        .route("/api/auth/signup", web::post().to(sign_up))
+        .route("/api/auth/forgot", web::post().to(forgot))
+        .route("/api/auth/reset", web::post().to(reset))
+        .route("/api/auth/email", web::post().to(set_email))
         .route("/api/auth/setup", web::post().to(setup))
         .route("/api/auth/login", web::post().to(login))
         .route("/api/auth/logout", web::post().to(logout))
@@ -392,7 +604,8 @@ pub fn routes(cfg: &mut web::ServiceConfig) {
         .route("/api/auth/sessions/{id}", web::delete().to(end_session))
         .route("/api/auth/users", web::get().to(users))
         .route("/api/auth/users", web::post().to(add_user))
-        .route("/api/auth/users/{name}", web::delete().to(remove_user));
+        .route("/api/auth/users/{name}", web::delete().to(remove_user))
+        .route("/api/auth/users/{name}/approve", web::post().to(approve_user));
 }
 
 #[cfg(test)]
@@ -476,6 +689,170 @@ mod tests {
         assert_eq!(call!(delete, "/api/auth/users/bob", Some(&ann), None).0, StatusCode::OK);
         assert_eq!(call!(get, "/api/files", Some(&bob), None).0, StatusCode::UNAUTHORIZED);
         assert!(!root.join(".users/bob").exists());
+
+        auth.shutdown();
+        owner.live.shutdown();
+    }
+
+    /// A stand-in mail service: keeps the JSON body of each request.
+    fn mail_service() -> (String, Arc<Mutex<Vec<Value>>>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/send", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(vec![]));
+        let keep = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = line.to_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0; len];
+                reader.read_exact(&mut body).unwrap();
+                keep.lock().unwrap().push(serde_json::from_slice(&body).unwrap_or(Value::Null));
+                let _ = (&stream).write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+        (url, seen)
+    }
+
+    /// Waits for the `n`th email (they are sent in the background).
+    async fn nth_mail(seen: &Arc<Mutex<Vec<Value>>>, n: usize) -> Value {
+        for _ in 0..200 {
+            if let Some(m) = seen.lock().unwrap().get(n - 1) {
+                return m.clone();
+            }
+            actix_web::rt::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("email {n} was not sent");
+    }
+
+    #[actix_web::test]
+    async fn people_sign_up_and_reset_a_forgotten_password_by_email() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = Shared {
+            checker: Arc::new(ezt_agent::compiler::Checker::new(PathBuf::from("none"), PathBuf::from("none"))),
+            stdlib: String::new(),
+            allowed_hosts: vec![],
+            settings_writable: true,
+            settings_token: None,
+            no_ai: true,
+            cluster: crate::cluster::Cluster::new(None),
+        };
+        let root = dir.path().to_owned();
+        let (r, s) = (root.clone(), shared.clone());
+        let owner = web::Data::new(web::block(move || workspace::open(&r, &s)).await.unwrap().unwrap());
+        let auth = Auth::new(Accounts::open(&root).unwrap(), &root, owner.clone(), Box::new(move |d: &Path| workspace::open(d, &shared)));
+        let app = atest::init_service(App::new().wrap(from_fn(gate)).app_data(web::Data::new(auth.clone())).configure(routes).configure(|c| server::configure(c, owner.clone()))).await;
+        let set = |key: &str, value: &str| {
+            let mut m = serde_json::Map::new();
+            m.insert(key.into(), json!(value));
+            owner.settings.update(config::ACCOUNTS, &m).unwrap();
+        };
+
+        macro_rules! call {
+            ($method:ident, $path:expr, $cookie:expr, $body:expr) => {{
+                let mut req = atest::TestRequest::$method().uri($path).insert_header((header::HOST, "127.0.0.1:8787")).peer_addr("127.0.0.1:5000".parse().unwrap());
+                let cookie: Option<&Cookie<'static>> = $cookie;
+                if let Some(c) = cookie {
+                    req = req.cookie(c.clone());
+                }
+                let body: Option<Value> = $body;
+                if let Some(b) = body {
+                    req = req.set_json(b);
+                }
+                let res = atest::call_service(&app, req.to_request()).await;
+                let status = res.status();
+                let set = res.response().cookies().find(|c| c.name() == COOKIE).map(|c| c.into_owned());
+                let bytes = atest::read_body(res).await;
+                (status, serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned())), set)
+            }};
+        }
+        let ann = call!(post, "/api/auth/setup", None, Some(json!({ "username": "ann", "password": "ann's password" }))).2.unwrap();
+
+        // By default people can ask for an account, and it waits for the owner.
+        let status = call!(get, "/api/auth/status", None, None).1;
+        assert_eq!((status["sign_up"].as_str(), status["reset"].as_bool()), (Some("approval"), Some(false)));
+        let (code, reply, cookie) = call!(post, "/api/auth/signup", None, Some(json!({ "username": "Bob", "email": "bob@example.com", "password": "bob's password" })));
+        assert_eq!((code, reply["pending"].as_bool(), cookie.is_none()), (StatusCode::OK, Some(true), true), "{reply}");
+        let (code, reply, _) = call!(post, "/api/auth/login", None, Some(json!({ "username": "bob", "password": "bob's password" })));
+        assert!(code == StatusCode::UNAUTHORIZED && reply.to_string().contains("approval"), "{reply}");
+        assert!(call!(post, "/api/auth/signup", None, Some(json!({ "username": "eve", "email": "", "password": "eve's password" }))).0 == StatusCode::BAD_REQUEST);
+
+        // With an email channel and the owner's address, the owner hears of the next one.
+        let (url, mails) = mail_service();
+        let ch: crate::notify::Channel = serde_json::from_value(json!({
+            "title": "Mail", "channel": "email", "events": [],
+            "fields": [{ "name": "from" }, { "name": "to" }],
+            "values": { "from": "studio@example.com" },
+            "request": { "url": url, "body": { "to": "{{to}}", "subject": "{{title}}", "text": "{{message}}" } }
+        }))
+        .unwrap();
+        // The owner's channels may reach this computer (in Studio they are not restricted).
+        owner.live.notifier().unrestrict();
+        owner.live.notifier().save("mail", &ch, &Default::default()).unwrap();
+        set("email_channel", "mail");
+        assert_eq!(call!(post, "/api/auth/email", Some(&ann), Some(json!({ "password": "wrong", "email": "ann@example.com" }))).0, StatusCode::BAD_REQUEST);
+        assert_eq!(call!(post, "/api/auth/email", Some(&ann), Some(json!({ "password": "ann's password", "email": "ann@example.com" }))).0, StatusCode::OK);
+        assert_eq!(call!(get, "/api/auth/status", Some(&ann), None).1["email"], "ann@example.com");
+        assert_eq!(call!(post, "/api/auth/signup", None, Some(json!({ "username": "carl", "email": "carl@example.com", "password": "carl's password" }))).0, StatusCode::OK);
+        let to_owner = nth_mail(&mails, 1).await;
+        assert!(to_owner["to"] == "ann@example.com" && to_owner["text"].as_str().unwrap().contains("carl (carl@example.com)"), "{to_owner}");
+
+        // Only the owner approves; then bob signs in, to a workspace of his own, and is told.
+        let users = call!(get, "/api/auth/users", Some(&ann), None).1;
+        assert!(users.to_string().contains("\"pending\":true"), "{users}");
+        assert_eq!(call!(post, "/api/auth/users/bob/approve", None, None).0, StatusCode::UNAUTHORIZED);
+        assert_eq!(call!(post, "/api/auth/users/bob/approve", Some(&ann), None).0, StatusCode::OK);
+        assert!(nth_mail(&mails, 2).await["to"] == "bob@example.com");
+        let bob = call!(post, "/api/auth/login", None, Some(json!({ "username": "bob", "password": "bob's password" }))).2.unwrap();
+        assert_eq!(call!(get, "/api/files", Some(&bob), None).0, StatusCode::OK);
+        assert!(call!(get, "/api/settings", Some(&bob), None).1.to_string().contains(".users/bob"));
+        assert_eq!(call!(post, "/api/auth/users/carl/approve", Some(&bob), None).0, StatusCode::FORBIDDEN);
+
+        // Open sign-up signs in at once; off refuses.
+        set("sign_up", "open");
+        let (code, _, dan) = call!(post, "/api/auth/signup", None, Some(json!({ "username": "dan", "email": "dan@example.com", "password": "dan's password" })));
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(call!(get, "/api/files", Some(&dan.unwrap()), None).0, StatusCode::OK);
+        set("sign_up", "off");
+        assert_eq!(call!(post, "/api/auth/signup", None, Some(json!({ "username": "fay", "email": "fay@example.com", "password": "fay's password" }))).0, StatusCode::FORBIDDEN);
+
+        // Forgot password: the same answer for anyone, and a link only to an account's own address.
+        let asked = call!(post, "/api/auth/forgot", None, Some(json!({ "account": "zed" })));
+        assert_eq!(asked.0, StatusCode::OK);
+        let (code, reply, _) = call!(post, "/api/auth/forgot", None, Some(json!({ "account": "bob" })));
+        assert_eq!((code, &reply), (StatusCode::OK, &asked.1));
+        let mail = nth_mail(&mails, 3).await;
+        assert_eq!(mail["to"], "bob@example.com");
+        let text = mail["text"].as_str().unwrap();
+        let link = text.split_whitespace().find(|w| w.contains("/reset#")).unwrap();
+        assert!(link.starts_with("http://127.0.0.1:8787/reset#"), "{text}");
+        let token = link.split('#').nth(1).unwrap();
+        assert_eq!(mails.lock().unwrap().len(), 3, "no email for an unknown account");
+
+        // The link opens the page; the token sets a new password once and signs in.
+        assert!(call!(get, "/reset", None, None).1.as_str().unwrap().contains("login-form"));
+        assert_eq!(call!(post, "/api/auth/reset", None, Some(json!({ "token": "made-up", "password": "bob's new password" }))).0, StatusCode::BAD_REQUEST);
+        let (code, reply, fresh) = call!(post, "/api/auth/reset", None, Some(json!({ "token": token, "password": "bob's new password" })));
+        assert_eq!((code, reply["user"].as_str()), (StatusCode::OK, Some("bob")), "{reply}");
+        assert_eq!(call!(get, "/api/files", Some(&fresh.unwrap()), None).0, StatusCode::OK);
+        assert_eq!(call!(get, "/api/files", Some(&bob), None).0, StatusCode::UNAUTHORIZED, "old sessions end");
+        assert_eq!(call!(post, "/api/auth/login", None, Some(json!({ "username": "bob", "password": "bob's password" }))).0, StatusCode::UNAUTHORIZED);
+        assert_eq!(call!(post, "/api/auth/login", None, Some(json!({ "username": "bob", "password": "bob's new password" }))).0, StatusCode::OK);
+        let again = call!(post, "/api/auth/reset", None, Some(json!({ "token": token, "password": "a third password" })));
+        assert!(again.0 == StatusCode::BAD_REQUEST && again.1.to_string().contains("already used"), "{:?}", again.1);
+
+        // Without an email channel there is no reset by email.
+        set("email_channel", "");
+        assert_eq!(call!(post, "/api/auth/forgot", None, Some(json!({ "account": "bob" }))).0, StatusCode::BAD_REQUEST);
 
         auth.shutdown();
         owner.live.shutdown();

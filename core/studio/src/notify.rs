@@ -165,6 +165,12 @@ impl Notifier {
         self.core.restricted.store(true, Ordering::SeqCst);
     }
 
+    /// Undoes [`Self::restrict`], for tests that build the owner's workspace like another's.
+    #[cfg(test)]
+    pub fn unrestrict(&self) {
+        self.core.restricted.store(false, Ordering::SeqCst);
+    }
+
     /// Queues an entry of a deployment's activity log. Never blocks: a flood is dropped.
     pub fn publish(&self, kind: &str, strategy: &str, text: &str) {
         if let Some(event) = category(kind) {
@@ -222,6 +228,23 @@ impl Notifier {
         }
         lock(&self.core.last).remove(name);
         self.core.config.delete(KIND, name)
+    }
+
+    /// Sends one message to `to` through an email channel, in place of the channel's own `To`
+    /// (blocking). For account emails, such as password-reset links. The address can't decide
+    /// where the request goes: a channel whose whole address is the `to` field is refused.
+    pub fn send_email(&self, name: &str, to: &str, title: &str, message: &str) -> Result<(), String> {
+        let mut ch = self.core.channel(name)?.ok_or_else(|| format!("there is no notification channel `{name}`"))?;
+        if ch.channel != "email" || !ch.fields.iter().any(|f| !f.secret && f.name == "to") || address_field(&ch) == Some("to") {
+            return Err(format!("`{name}` is not an email channel with a `to` field"));
+        }
+        if to.is_empty() || to.len() > 254 || to.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err("not an email address".into());
+        }
+        ch.values.insert("to".into(), to.to_owned());
+        // A link must not be cut off by a limit meant for alerts.
+        ch.max_chars = ch.max_chars.max(4000);
+        self.core.deliver(name, &ch, title, message)
     }
 
     /// Sends a test message now (blocking).
@@ -550,6 +573,26 @@ mod tests {
         // Quotes in a message do not change the body's shape.
         let body = fill_json(&json!({ "text": "{{message}}" }), &BTreeMap::from([("message".into(), "a\",\"x\":\"b".into())])).unwrap();
         assert_eq!(body.as_object().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_account_email_goes_to_the_address_given_and_only_through_an_email_channel() {
+        let (url, seen) = service();
+        let n = Notifier::new(store());
+        n.save("hook", &webhook(&url), &BTreeMap::from([("TOKEN".into(), "t".into())])).unwrap();
+        assert!(n.send_email("hook", "bob@example.com", "t", "m").unwrap_err().contains("not an email channel"));
+        let mut mail = preset("email-resend").unwrap();
+        mail.request.url = url.clone();
+        mail.values.insert("from".into(), "studio@example.com".into());
+        mail.values.insert("to".into(), "owner@example.com".into());
+        mail.max_chars = 20;
+        n.save("mail", &mail, &BTreeMap::from([("API_KEY".into(), "k".into())])).unwrap();
+        assert!(n.send_email("mail", "bob@example.com\r\nBcc: x@y.z", "t", "m").is_err());
+        let link = format!("https://studio.example/reset#{}", "a".repeat(64));
+        n.send_email("mail", "bob@example.com", "Choose a new password", &link).unwrap();
+        let got = seen.lock().unwrap()[0].clone();
+        assert!(got.contains("bob@example.com") && !got.contains("owner@example.com") && got.contains(&link), "{got}");
+        assert!(n.channel("mail").unwrap().unwrap().values["to"] == "owner@example.com", "the channel itself is unchanged");
     }
 
     #[test]

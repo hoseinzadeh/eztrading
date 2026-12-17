@@ -436,6 +436,15 @@
       </div>
       <div class="row"><button type="submit" class="btn">Change</button></div>
     </form>
+    <h3>Email</h3>
+    <p class="hint">Where a link to choose a new password goes if you forget yours. <span id="ac-email-now"></span></p>
+    <form id="ac-email-form">
+      <div class="grid">
+        <label>Email <input id="ac-email" type="email" autocomplete="email" maxlength="254" placeholder="empty to remove it"></label>
+        <label>Your password <input id="ac-email-password" type="password" autocomplete="current-password" required></label>
+      </div>
+      <div class="row"><button type="submit" class="btn">Save email</button></div>
+    </form>
     <h3>Passkeys</h3>
     <p class="hint">Sign in with Touch ID, Face ID or your device's PIN instead of typing your password.</p>
     <ul id="ac-passkeys" class="ac-list"></ul>
@@ -451,12 +460,13 @@
     <div class="row"><button type="button" id="ac-others" class="btn" hidden>Sign out everywhere else</button></div>
     <div id="ac-users-wrap" hidden>
       <h3>People</h3>
-      <p class="hint">Each person has their own strategies, settings, keys and deployments. Add only people you trust with this computer.</p>
+      <p class="hint">Each person has their own strategies, settings, keys and deployments. Add only people you trust with this computer. Who may ask for an account on the sign-in page, and the email that sends password-reset links, are under Settings &gt; Accounts.</p>
       <ul id="ac-users" class="ac-list"></ul>
       <form id="ac-add-form">
         <div class="grid">
           <label>Username <input id="ac-add-name" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="32" required></label>
           <label>First password <input id="ac-add-password" type="password" autocomplete="new-password" minlength="8" required></label>
+          <label>Email (optional) <input id="ac-add-email" type="email" autocomplete="off" maxlength="254"></label>
         </div>
         <div class="row"><button type="submit" class="btn">Add person</button></div>
       </form>

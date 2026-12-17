@@ -288,13 +288,52 @@ sets their folder aside; nothing is deleted.
   Changing your password signs out your other sessions.
 * After 5 wrong passwords in a row an account waits a minute.
 * Passwords are stored as salted scrypt hashes in `<workspace>/.auth/`.
-* Forgot the owner's password? Stop Studio, delete the folder `<workspace>/.auth/`
-  and start it again to create the owner anew. Then add the others again; a
-  person added under the same name finds their files.
+* Forgot the owner's password, with no email address on the account or no email
+  channel? Stop Studio, delete the folder `<workspace>/.auth/` and start it again
+  to create the owner anew. Then add the others again; a person added under the
+  same name finds their files.
 * `--no-login` turns sign-in off (for scripts, such as `tools/cluster_e2e.py`).
 
 Accounts keep the work of people who trust each other apart. They are not a
 sandbox against a hostile user: some settings can name files on the server.
+
+### Sign-up
+
+The sign-in page has *Create an account*. Who may use it is up to the owner, in
+**Settings > Accounts > Who can create an account** (or `EZT_SIGN_UP`):
+
+| Value | What happens |
+| --- | --- |
+| `approval` (default) | Anyone can ask for an account with a username, an email address and a password. It cannot sign in until the owner presses **Approve** under the account button > People (or **Decline**). |
+| `open` | The account works at once. Only for a Studio whose visitors you trust: accounts are not a sandbox. |
+| `off` | No sign-up; only the owner adds people. |
+
+At most 20 accounts are made by sign-up in an hour, and at most 50 wait for
+approval at once. When the owner's account has an email address and an email
+channel is set (below), the owner is emailed about each request, and the person
+is emailed when it is approved.
+
+### Forgot password
+
+*Forgot your password?* on the sign-in page takes a username or an email
+address and emails a link to choose a new password. The link works once, for an
+hour, and only the newest one works; choosing a new password signs the account
+out everywhere and signs it in. The page answers the same whether or not the
+account exists. One account gets at most one email a minute and five an hour.
+
+Email goes through one of the **owner's** notification channels
+([Notifications](#notifications), for example *Email (Resend)* or *Email
+(SendGrid)*), named in **Settings > Accounts > Email channel for account
+emails** (or `EZT_ACCOUNT_EMAIL_CHANNEL`). Its *From* and key are used; its *To* is
+replaced by each person's own address. Nothing is built in: without a channel
+there is no reset by email. Links point to **Address in emailed links**
+(`EZT_SITE_URL`, for example `https://eztrading.cc`), or else to the address the
+request came to.
+
+Everyone sets their own email address under the account button > Email (it asks
+for the password). The owner can give one when adding a person. The link is
+`<site>/reset#<token>`: the token stays in the browser and never reaches a server
+log, and only its SHA-256 is kept in `<workspace>/.auth/resets.json`.
 
 ## Security
 

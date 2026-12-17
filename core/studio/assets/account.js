@@ -2,7 +2,7 @@
 // Uses the helpers of app.js ($, el, api, say). Does nothing when sign-in is turned off.
 'use strict';
 
-const account = { name: null, owner: false };
+const account = { name: null, owner: false, email: null };
 
 async function initAccount() {
   let status;
@@ -14,6 +14,7 @@ async function initAccount() {
   if (!status.user) return;
   account.name = status.user;
   account.owner = status.owner;
+  account.email = status.email || null;
   $('btn-account').textContent = '👤 ' + account.name;
   $('btn-account').hidden = false;
 }
@@ -27,6 +28,7 @@ async function openAccount() {
   accountError('');
   $('ac-title').textContent = `Signed in as ${account.name}`;
   $('ac-users-wrap').hidden = !account.owner;
+  showEmail();
   $('account-modal').hidden = false;
   try {
     await refreshPasskeys();
@@ -115,17 +117,38 @@ async function addPasskey(password) {
   });
 }
 
+function showEmail() {
+  $('ac-email').value = account.email || '';
+  $('ac-email-now').textContent = account.email ? `Now: ${account.email}.` : 'You have none yet.';
+}
+
 async function refreshUsers() {
   const { users } = await api('GET', '/api/auth/users');
   const list = $('ac-users');
   list.textContent = '';
+  // Accounts waiting for approval first.
+  users.sort((a, b) => (b.pending ? 1 : 0) - (a.pending ? 1 : 0));
   for (const u of users) {
-    accountRow(list, u.name, u.owner ? 'owner' : 'own strategies and settings',
-      u.owner ? null : accountButton('Remove', async () => {
-        if (!window.confirm(`Remove ${u.name}? Their deployments stop. Their files are kept on the server.`)) return;
-        await api('DELETE', '/api/auth/users/' + encodeURIComponent(u.name));
-        await refreshUsers();
-      }));
+    const detail = [u.owner ? 'owner' : u.pending ? 'asked for an account, waiting for your approval' : 'own strategies and settings', u.email].filter(Boolean).join(' · ');
+    const remove = accountButton(u.pending ? 'Decline' : 'Remove', async () => {
+      const question = u.pending ? `Decline ${u.name}'s request for an account?` : `Remove ${u.name}? Their deployments stop. Their files are kept on the server.`;
+      if (!window.confirm(question)) return;
+      await api('DELETE', '/api/auth/users/' + encodeURIComponent(u.name));
+      await refreshUsers();
+    });
+    let buttons = null;
+    if (!u.owner) {
+      buttons = el('span', { className: 'row' });
+      if (u.pending) {
+        buttons.append(accountButton('Approve', async () => {
+          await api('POST', `/api/auth/users/${encodeURIComponent(u.name)}/approve`);
+          await refreshUsers();
+          say(`${u.name} can sign in now.`, 'ok');
+        }));
+      }
+      buttons.append(remove);
+    }
+    accountRow(list, u.name, detail, buttons);
   }
 }
 
@@ -148,6 +171,18 @@ $('ac-password-form').addEventListener('submit', async (ev) => {
     say('Password changed. Other sessions were signed out.', 'ok');
   } catch (e) { accountError(e.message); }
 });
+$('ac-email-form').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  accountError('');
+  try {
+    const email = $('ac-email').value.trim();
+    await api('POST', '/api/auth/email', { email, password: $('ac-email-password').value });
+    account.email = email || null;
+    $('ac-email-password').value = '';
+    showEmail();
+    say(email ? 'Email saved.' : 'Email removed.', 'ok');
+  } catch (e) { accountError(e.message); }
+});
 $('ac-passkey-form').addEventListener('submit', async (ev) => {
   ev.preventDefault();
   accountError('');
@@ -165,7 +200,7 @@ $('ac-add-form').addEventListener('submit', async (ev) => {
   ev.preventDefault();
   accountError('');
   try {
-    await api('POST', '/api/auth/users', { username: $('ac-add-name').value.trim().toLowerCase(), password: $('ac-add-password').value });
+    await api('POST', '/api/auth/users', { username: $('ac-add-name').value.trim().toLowerCase(), password: $('ac-add-password').value, email: $('ac-add-email').value.trim() });
     ev.target.reset();
     await refreshUsers();
   } catch (e) { accountError(e.message); }

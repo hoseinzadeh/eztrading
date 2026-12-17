@@ -26,6 +26,7 @@ sections are waiting for a restart. Everything else applies at once.
 | Section | Fields (environment variable) |
 | --- | --- |
 | Server | listen address (`127.0.0.1`), port (`8787`), extra host names, largest request (2048 KiB). All need a restart. |
+| Accounts (the owner's only) | who can create an account on the sign-in page: `off`, `approval` (default) or `open` (`EZT_SIGN_UP`); the email notification channel that sends password-reset links (`EZT_ACCOUNT_EMAIL_CHANNEL`); the address in emailed links (`EZT_SITE_URL`, default: the address the request came to). Applied at once. See [studio.md](studio.md#accounts-and-sign-in). |
 | Limits | largest strategy or test file (256 KiB), tests per file (200), deployments kept (50), deployments running at once (10), bars per deployment, activity events kept in memory, feed failures in a row before pausing, largest deployed strategy. Applied at once. |
 | Service cluster | srvman address (`EZT_SRVMAN`), request timeout (20 s), build timeout (300 s), deploy tasks kept (50), subscription length (365 days). Has a **Test** button. |
 | AI assistant | on/off, AI connection (empty = the default one), model (empty = the connection's), longest answer per turn (16000 tokens), temperature, reasoning effort, timeout (600 s), retries, wait for the connection's rate limit, turns per task, largest strategy, longest description (8000 characters), prompts folder. Applied to the next request. Keys belong to the [AI connections](inference.md), not to this section. |

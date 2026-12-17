@@ -3,6 +3,10 @@
 //! Passwords are stored as salted scrypt hashes. A session is a random token in the
 //! browser's cookie; only its SHA-256 is stored, so the files cannot be used to sign in.
 //! Times are Unix seconds, passed in so that expiry can be tested.
+//!
+//! People can also ask for an account themselves (sign-up), which may wait for the owner's
+//! approval, and choose a new password with a link sent to their email (password reset). A
+//! reset link works once, for an hour; like a session, only its SHA-256 is stored.
 
 use crate::passkeys::{self, Site};
 use openssl::{memcmp, pkcs5, rand::rand_bytes, sha::sha256};
@@ -17,6 +21,8 @@ pub const SESSION_MAX_SECS: u64 = 30 * 86_400;
 pub const SESSION_IDLE_SECS: u64 = 7 * 86_400;
 const MIN_PASSWORD: usize = 8;
 const MAX_PASSWORD: usize = 200;
+/// Why an account made by sign-up cannot sign in yet.
+pub const PENDING: &str = "your account is waiting for the owner's approval";
 /// Wrong passwords in a row before an account has to wait.
 const MAX_FAILURES: u32 = 5;
 const LOCK_SECS: u64 = 60;
@@ -26,6 +32,17 @@ const TOUCH_SECS: u64 = 300;
 const CHALLENGE_SECS: u64 = 300;
 const MAX_CHALLENGES: usize = 500;
 const MAX_PASSKEYS: usize = 20;
+/// A password-reset link works this long, once.
+pub const RESET_SECS: u64 = 3600;
+/// Reset emails to one account: at least this far apart, and at most so many an hour.
+const RESET_GAP_SECS: u64 = 60;
+const RESETS_PER_ACCOUNT_HOUR: usize = 5;
+/// Reset emails to everyone together in an hour, so the page can't be used to send mail in bulk.
+const RESETS_PER_HOUR: usize = 100;
+/// Accounts made by sign-up in an hour, and accounts waiting for approval at once.
+const SIGN_UPS_PER_HOUR: usize = 20;
+const MAX_PENDING: usize = 50;
+const HOUR: u64 = 3600;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct User {
@@ -35,6 +52,31 @@ struct User {
     created: u64,
     #[serde(default)]
     passkeys: Vec<Passkey>,
+    /// Where password-reset links are sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    email: Option<String>,
+    /// Made by sign-up and not approved by the owner yet: it cannot sign in.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pending: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// A password-reset link that has not been used yet.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Reset {
+    user: String,
+    until: u64,
+}
+
+/// A reset link to email: whose, where to, and the secret part of the link.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResetMail {
+    pub user: String,
+    pub email: String,
+    pub token: String,
 }
 
 /// A passkey's public half. The private half never leaves the person's device.
@@ -113,6 +155,9 @@ pub struct UserInfo {
     pub name: String,
     pub owner: bool,
     pub created: u64,
+    pub email: Option<String>,
+    /// Waiting for the owner's approval.
+    pub pending: bool,
 }
 
 #[derive(Default)]
@@ -124,6 +169,13 @@ struct Inner {
     failures: HashMap<String, (u32, u64)>,
     /// One-time passkey challenges: whose (none: for signing in) and until when.
     challenges: HashMap<String, (Option<String>, u64)>,
+    /// Unused reset links, keyed by the hex SHA-256 of the token.
+    resets: BTreeMap<String, Reset>,
+    /// When reset emails were made, per account and for everyone.
+    resets_sent: HashMap<String, Vec<u64>>,
+    all_resets_sent: Vec<u64>,
+    /// When accounts were made by sign-up.
+    sign_ups: Vec<u64>,
 }
 
 pub struct Accounts {
@@ -158,6 +210,24 @@ fn public_id(key: &str) -> String {
 /// Names are also folder names, so only a few characters are allowed.
 pub fn valid_name(name: &str) -> bool {
     (1..=32).contains(&name.len()) && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
+/// A plain address: `name@host.domain`, nothing that could be read as two addresses or a header.
+pub fn valid_email(email: &str) -> bool {
+    let Some((local, domain)) = email.split_once('@') else { return false };
+    (3..=254).contains(&email.len())
+        && !local.is_empty()
+        && local.len() <= 64
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && !domain.contains('@')
+        && email.chars().all(|c| c.is_ascii_graphic() && !matches!(c, '<' | '>' | '"' | ',' | ';' | '(' | ')' | '[' | ']' | '\\'))
+}
+
+/// Keeps the times within the last hour.
+fn last_hour(times: &mut Vec<u64>, now: u64) {
+    times.retain(|t| now < t + HOUR);
 }
 
 fn check_password(password: &str) -> Result<(), String> {
@@ -205,7 +275,7 @@ impl Accounts {
             let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
         }
         let _ = std::fs::write(dir.join(".gitignore"), "# Accounts and sessions: never commit these.\n*\n");
-        let inner = Inner { users: read(&dir.join("users.json"))?, sessions: read(&dir.join("sessions.json"))?, ..Inner::default() };
+        let inner = Inner { users: read(&dir.join("users.json"))?, sessions: read(&dir.join("sessions.json"))?, resets: read(&dir.join("resets.json"))?, ..Inner::default() };
         Ok(Self { dir, inner: Mutex::new(inner) })
     }
 
@@ -221,31 +291,193 @@ impl Accounts {
         write(&self.dir.join("sessions.json"), &i.sessions)
     }
 
+    fn save_resets(&self, i: &Inner) -> Result<(), String> {
+        write(&self.dir.join("resets.json"), &i.resets)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.lock().users.is_empty()
     }
 
     pub fn users(&self) -> Vec<UserInfo> {
-        self.lock().users.iter().map(|(n, u)| UserInfo { name: n.clone(), owner: u.owner, created: u.created }).collect()
+        self.lock().users.iter().map(|(n, u)| UserInfo { name: n.clone(), owner: u.owner, created: u.created, email: u.email.clone(), pending: u.pending }).collect()
+    }
+
+    /// The account's email address, if it has one.
+    pub fn email_of(&self, name: &str) -> Option<String> {
+        self.lock().users.get(name).and_then(|u| u.email.clone())
+    }
+
+    /// The owner's name and email address, if the owner has given one.
+    pub fn owner_email(&self) -> Option<(String, String)> {
+        self.lock().users.iter().find(|(_, u)| u.owner).and_then(|(n, u)| Some((n.clone(), u.email.clone()?)))
     }
 
     /// Adds an account. The first one is the owner.
     pub fn create(&self, name: &str, password: &str, now: u64) -> Result<(), String> {
+        self.insert(name, password, None, false, now, |_| Ok(()))
+    }
+
+    /// Adds an account with an email address (the owner adding someone).
+    pub fn create_with_email(&self, name: &str, password: &str, email: Option<&str>, now: u64) -> Result<(), String> {
+        self.insert(name, password, email, false, now, |_| Ok(()))
+    }
+
+    /// Someone asks for an account on the sign-in page. With `pending` it cannot sign in until
+    /// the owner approves it. Only once there is an owner, and only so many an hour.
+    pub fn sign_up(&self, name: &str, email: &str, password: &str, pending: bool, now: u64) -> Result<(), String> {
+        // Needed: it is how a forgotten password is replaced.
+        if !valid_email(email.trim()) {
+            return Err("enter your email address".into());
+        }
+        let limits = |i: &mut Inner| {
+            if i.users.is_empty() {
+                return Err("this Studio has no owner yet".to_owned());
+            }
+            last_hour(&mut i.sign_ups, now);
+            if i.sign_ups.len() >= SIGN_UPS_PER_HOUR {
+                return Err("too many new accounts in the last hour; try again later".into());
+            }
+            if pending && i.users.values().filter(|u| u.pending).count() >= MAX_PENDING {
+                return Err("too many accounts are waiting for approval; try again later".into());
+            }
+            Ok(())
+        };
+        self.insert(name, password, Some(email), pending, now, limits)?;
+        self.lock().sign_ups.push(now);
+        Ok(())
+    }
+
+    fn insert(&self, name: &str, password: &str, email: Option<&str>, pending: bool, now: u64, limits: impl FnOnce(&mut Inner) -> Result<(), String>) -> Result<(), String> {
         if !valid_name(name) {
             return Err("a username is 1 to 32 lowercase letters, digits, - or _".into());
+        }
+        let email = email.map(str::trim).filter(|e| !e.is_empty());
+        if email.is_some_and(|e| !valid_email(e)) {
+            return Err("that is not an email address".into());
         }
         check_password(password)?;
         let salt = random(16)?;
         let hash = hash_password(password, &salt)?;
         let mut i = self.lock();
+        limits(&mut i)?;
         if i.users.contains_key(name) {
             return Err(format!("there is already an account called {name}"));
         }
+        if let Some(e) = email {
+            if i.users.values().any(|u| u.email.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(e))) {
+                return Err("there is already an account with this email address".into());
+            }
+        }
         let owner = i.users.is_empty();
-        i.users.insert(name.to_owned(), User { salt, hash, owner, created: now, passkeys: vec![] });
+        i.users.insert(name.to_owned(), User { salt, hash, owner, created: now, passkeys: vec![], email: email.map(str::to_owned), pending: pending && !owner });
         self.save_users(&i).inspect_err(|_| {
             i.users.remove(name);
         })
+    }
+
+    /// The owner lets an account made by sign-up in.
+    pub fn approve(&self, name: &str) -> Result<(), String> {
+        let mut i = self.lock();
+        let u = i.users.get_mut(name).ok_or_else(|| format!("there is no account called {name}"))?;
+        if !u.pending {
+            return Err(format!("{name} is not waiting for approval"));
+        }
+        u.pending = false;
+        self.save_users(&i).inspect_err(|_| {
+            if let Some(u) = i.users.get_mut(name) {
+                u.pending = true;
+            }
+        })
+    }
+
+    /// Sets or clears (with an empty address) the account's email address. Needs the password,
+    /// because the address can be used to choose a new one.
+    pub fn set_email(&self, who: &Who, password: &str, email: &str) -> Result<(), String> {
+        let email = email.trim();
+        if !email.is_empty() && !valid_email(email) {
+            return Err("that is not an email address".into());
+        }
+        let user = self.lock().users.get(&who.name).cloned().ok_or("no such account")?;
+        if !Self::password_matches(&user, password) {
+            return Err("the current password is wrong".into());
+        }
+        let mut i = self.lock();
+        if !email.is_empty() && i.users.iter().any(|(n, u)| n != &who.name && u.email.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(email))) {
+            return Err("another account has this email address".into());
+        }
+        let u = i.users.get_mut(&who.name).ok_or("no such account")?;
+        u.email = Some(email.to_owned()).filter(|e| !e.is_empty());
+        self.save_users(&i)
+    }
+
+    /// Makes a reset link for the account with this name or email address. `None` when there is
+    /// no such account, it has no email address, or it was sent one very recently: the page
+    /// answers the same either way, so it does not tell who has an account.
+    pub fn request_reset(&self, account: &str, now: u64) -> Result<Option<ResetMail>, String> {
+        let account = account.trim();
+        if account.is_empty() || account.len() > 254 {
+            return Ok(None);
+        }
+        let mut i = self.lock();
+        let found = i
+            .users
+            .iter()
+            .find(|(n, u)| n.as_str() == account.to_lowercase() || u.email.as_deref().is_some_and(|e| e.eq_ignore_ascii_case(account)))
+            .and_then(|(n, u)| Some((n.clone(), u.email.clone()?, u.pending)));
+        let Some((user, email, false)) = found else { return Ok(None) };
+        last_hour(&mut i.all_resets_sent, now);
+        if i.all_resets_sent.len() >= RESETS_PER_HOUR {
+            return Ok(None);
+        }
+        if i.resets_sent.len() > 1000 {
+            i.resets_sent.retain(|_, t| t.iter().any(|t| now < t + HOUR));
+        }
+        let sent = i.resets_sent.entry(user.clone()).or_default();
+        last_hour(sent, now);
+        if sent.len() >= RESETS_PER_ACCOUNT_HOUR || sent.last().is_some_and(|t| now < t + RESET_GAP_SECS) {
+            return Ok(None);
+        }
+        sent.push(now);
+        i.all_resets_sent.push(now);
+        let token = random(32)?;
+        // Only the newest link works.
+        i.resets.retain(|_, r| r.user != user && now < r.until);
+        i.resets.insert(token_key(&token), Reset { user: user.clone(), until: now + RESET_SECS });
+        self.save_resets(&i)?;
+        Ok(Some(ResetMail { user, email, token }))
+    }
+
+    /// Sets a new password with a reset link's token, signs out every session of the account and
+    /// starts a new one; returns its token. The link cannot be used again.
+    pub fn reset_password(&self, token: &str, new: &str, agent: &str, now: u64) -> Result<String, String> {
+        const USED: &str = "this link has expired or was already used; ask for a new one";
+        check_password(new)?;
+        if token.is_empty() || token.len() > 200 {
+            return Err(USED.into());
+        }
+        let user = {
+            let mut i = self.lock();
+            let reset = i.resets.remove(&token_key(token));
+            i.resets.retain(|_, r| now < r.until);
+            self.save_resets(&i)?;
+            match reset {
+                Some(r) if now < r.until && i.users.get(&r.user).is_some_and(|u| !u.pending) => r.user,
+                _ => return Err(USED.into()),
+            }
+        };
+        let salt = random(16)?;
+        let hash = hash_password(new, &salt)?;
+        let mut i = self.lock();
+        let u = i.users.get_mut(&user).ok_or("this account was removed")?;
+        u.salt = salt;
+        u.hash = hash;
+        self.save_users(&i)?;
+        i.resets.retain(|_, r| r.user != user);
+        self.save_resets(&i)?;
+        i.failures.remove(&user);
+        i.sessions.retain(|_, s| s.user != user);
+        self.new_session(&mut i, &user, agent, now)
     }
 
     /// Creates the owner, only while there is no account at all.
@@ -268,7 +500,9 @@ impl Accounts {
         }
         i.users.remove(name);
         i.sessions.retain(|_, s| s.user != name);
+        i.resets.retain(|_, r| r.user != name);
         self.save_users(&i)?;
+        self.save_resets(&i)?;
         self.save_sessions(&i)
     }
 
@@ -310,6 +544,9 @@ impl Accounts {
             return Err(WRONG.into());
         }
         i.failures.remove(name);
+        if user.is_some_and(|u| u.pending) {
+            return Err(PENDING.into());
+        }
         self.new_session(&mut i, name, agent, now)
     }
 
@@ -406,7 +643,11 @@ impl Accounts {
             let _ = self.save_sessions(&i);
             return None;
         }
-        let owner = i.users.get(&session.user)?.owner;
+        let user = i.users.get(&session.user)?;
+        if user.pending {
+            return None;
+        }
+        let owner = user.owner;
         if now >= session.last_seen + TOUCH_SECS {
             i.sessions.get_mut(&key)?.last_seen = now;
             let _ = self.save_sessions(&i);
@@ -584,5 +825,110 @@ mod tests {
         }
         assert!(a.create("carl", "short", NOW).is_err());
         assert!(a.create_first("eve", "long enough password", NOW).is_err());
+    }
+
+    #[test]
+    fn sign_up_waits_for_the_owners_approval_when_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Accounts::open(dir.path()).unwrap();
+        assert!(a.sign_up("bob", "bob@example.com", "bob's password", true, NOW).unwrap_err().contains("no owner"));
+        a.create_first("ann", "correct horse", NOW).unwrap();
+
+        a.sign_up("bob", "Bob@Example.com", "bob's password", true, NOW).unwrap();
+        assert!(a.users().iter().any(|u| u.name == "bob" && u.pending && !u.owner));
+        assert_eq!(a.sign_in("bob", "bob's password", "t", NOW).unwrap_err(), PENDING);
+        assert!(a.sign_in("bob", "wrong password", "t", NOW).unwrap_err().contains("wrong"));
+        // The same name or address (in any case) cannot be taken twice.
+        assert!(a.sign_up("bob", "other@example.com", "long enough password", true, NOW).is_err());
+        assert!(a.sign_up("bobby", "bob@EXAMPLE.com", "long enough password", true, NOW).is_err());
+        for bad in ["", "bob", "a@b", "a b@example.com", "x@example.com\nBcc: y@z.com", "<x@example.com>", "a@@example.com"] {
+            assert!(a.sign_up("carl", bad, "long enough password", true, NOW).is_err(), "{bad}");
+        }
+
+        a.approve("bob").unwrap();
+        assert!(a.approve("bob").is_err() && a.approve("ann").is_err());
+        let token = a.sign_in("bob", "bob's password", "t", NOW).unwrap();
+        assert!(!a.check(&token, NOW).unwrap().owner);
+        // Approval and the address survive a restart.
+        let a = Accounts::open(dir.path()).unwrap();
+        assert_eq!(a.email_of("bob").as_deref(), Some("Bob@Example.com"));
+        assert!(a.check(&token, NOW).is_some());
+
+        // Open sign-up: usable at once.
+        a.sign_up("dan", "dan@example.com", "dan's password", false, NOW).unwrap();
+        assert!(a.sign_in("dan", "dan's password", "t", NOW).is_ok());
+    }
+
+    #[test]
+    fn sign_ups_are_limited_per_hour() {
+        let (_dir, a) = with_owner();
+        // Cheap passwords would not make this faster: scrypt runs for each. Keep the count low.
+        a.lock().sign_ups = vec![NOW; SIGN_UPS_PER_HOUR - 1];
+        a.sign_up("bob", "bob@example.com", "bob's password", true, NOW).unwrap();
+        assert!(a.sign_up("carl", "carl@example.com", "carl's password", true, NOW).unwrap_err().contains("too many"));
+        a.sign_up("carl", "carl@example.com", "carl's password", true, NOW + HOUR).unwrap();
+    }
+
+    #[test]
+    fn the_email_address_can_be_changed_only_with_the_password() {
+        let (_dir, a) = with_owner();
+        let who = a.check(&a.sign_in("ann", "correct horse", "t", NOW).unwrap(), NOW).unwrap();
+        assert!(a.owner_email().is_none());
+        assert!(a.set_email(&who, "wrong horse", "ann@example.com").is_err());
+        assert!(a.set_email(&who, "correct horse", "not an address").is_err());
+        a.set_email(&who, "correct horse", "ann@example.com").unwrap();
+        assert_eq!(a.owner_email(), Some(("ann".into(), "ann@example.com".into())));
+        a.create_with_email("bob", "bob's password", Some("bob@example.com"), NOW).unwrap();
+        assert!(a.set_email(&who, "correct horse", "BOB@example.com").is_err());
+        a.set_email(&who, "correct horse", "").unwrap();
+        assert!(a.email_of("ann").is_none());
+    }
+
+    #[test]
+    fn a_reset_link_works_once_within_the_hour_and_signs_out_everywhere() {
+        let (dir, a) = with_owner();
+        a.create_with_email("bob", "bob's password", Some("bob@example.com"), NOW).unwrap();
+        let old = a.sign_in("bob", "bob's password", "t", NOW).unwrap();
+
+        // Nothing for an unknown account or one without an address.
+        assert_eq!(a.request_reset("zed", NOW).unwrap(), None);
+        assert_eq!(a.request_reset("ann", NOW).unwrap(), None);
+        // By name or by address, in any case.
+        let mail = a.request_reset("BOB@example.COM", NOW).unwrap().unwrap();
+        assert_eq!((mail.user.as_str(), mail.email.as_str()), ("bob", "bob@example.com"));
+        // Asking again at once sends nothing; a minute later, a new link replaces the first.
+        assert_eq!(a.request_reset("bob", NOW + 1).unwrap(), None);
+        let newer = a.request_reset("bob", NOW + RESET_GAP_SECS).unwrap().unwrap();
+        assert!(a.reset_password(&mail.token, "new password!", "t", NOW + RESET_GAP_SECS).is_err());
+        // The token is not in the files, and the link survives a restart.
+        let files = std::fs::read_to_string(dir.path().join(".auth/resets.json")).unwrap();
+        assert!(!files.contains(&newer.token));
+        let a = Accounts::open(dir.path()).unwrap();
+
+        assert!(a.reset_password(&newer.token, "short", "t", NOW + 100).is_err());
+        let session = a.reset_password(&newer.token, "new password!", "t", NOW + 100).unwrap();
+        assert_eq!(a.check(&session, NOW + 100).unwrap().name, "bob");
+        assert!(a.check(&old, NOW + 100).is_none(), "other sessions are signed out");
+        assert!(a.sign_in("bob", "bob's password", "t", NOW + 100).is_err());
+        assert!(a.sign_in("bob", "new password!", "t", NOW + 100).is_ok());
+        // Used once: not again.
+        assert!(a.reset_password(&newer.token, "another password", "t", NOW + 101).unwrap_err().contains("expired or was already used"));
+
+        // Too late.
+        let late = a.request_reset("bob", NOW + 1000).unwrap().unwrap();
+        assert!(a.reset_password(&late.token, "another password", "t", NOW + 1000 + RESET_SECS).is_err());
+        assert!(a.reset_password("made-up", "another password", "t", NOW + 1000).is_err());
+    }
+
+    #[test]
+    fn reset_emails_to_one_account_are_limited() {
+        let (_dir, a) = with_owner();
+        a.create_with_email("bob", "bob's password", Some("bob@example.com"), NOW).unwrap();
+        let sent = (0..10).filter(|k| a.request_reset("bob", NOW + k * RESET_GAP_SECS).unwrap().is_some()).count();
+        assert_eq!(sent, RESETS_PER_ACCOUNT_HOUR);
+        assert!(a.request_reset("bob", NOW + HOUR + 10 * RESET_GAP_SECS).unwrap().is_some());
+        // An account waiting for approval gets no link.
+        a.sign_up("carl", "carl@example.com", "carl's password", true, NOW).unwrap();
+        assert_eq!(a.request_reset("carl", NOW).unwrap(), None);
     }
 }

@@ -16,6 +16,7 @@ pub const LIMITS: &str = "limits";
 pub const CLUSTER: &str = "cluster";
 pub const ASSISTANT: &str = "assistant";
 pub const COMPILER: &str = "compiler";
+pub const ACCOUNTS: &str = "accounts";
 
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 pub const DEFAULT_PORT: u16 = 8787;
@@ -80,6 +81,23 @@ pub fn register(s: &Settings) {
         .order(50),
     );
     s.register_tester(CLUSTER, "", Arc::new(test_cluster));
+}
+
+/// The owner's section on sign-up and password reset (see [`crate::auth`]). Only the owner's
+/// workspace has it: the other accounts' settings don't decide who can sign in.
+pub fn register_accounts(s: &Settings) {
+    s.register(
+        Section::single(ACCOUNTS, "Accounts", vec![
+            Field::select("sign_up", "Who can create an account", &["off", "approval", "open"]).default("approval").env("EZT_SIGN_UP")
+                .help("off: only the owner adds people (under the account button). approval: anyone can ask for an account on the sign-in page; it works once the owner approves it under the account button. open: anyone can create an account and use it at once. Accounts keep apart people who trust each other; they are not a sandbox, so keep approval on a public server."),
+            Field::text("email_channel", "Email channel for account emails").env("EZT_ACCOUNT_EMAIL_CHANNEL").placeholder("name of an email notification channel")
+                .help("One of the owner's email channels under Notifications (Resend, SendGrid or your own). It sends password-reset links, tells the owner about accounts waiting for approval, and tells people when theirs is approved; its To address is replaced by each person's own. Empty: no password reset by email."),
+            Field::text("site_url", "Address in emailed links").env("EZT_SITE_URL").placeholder("https://eztrading.cc")
+                .help("Where the links in these emails point. Empty: the address the request came to."),
+        ])
+        .description("Sign-up and password reset on the sign-in page. Changes apply at once.")
+        .order(15),
+    );
 }
 
 /// The assistant's section: the agent's own settings (see `ezt_agent::settings::schema`)
