@@ -544,6 +544,30 @@ impl Registry {
         Ok(())
     }
 
+    /// Removes every connection with its saved key, then every provider mapping. Returns how
+    /// many records went.
+    pub fn clear(&self) -> Result<usize, String> {
+        let mut n = 0;
+        for (name, _) in self.store.list(store::CONNECTION)? {
+            if self.store.delete(store::CONNECTION, &name)? {
+                n += 1;
+            }
+            self.secrets.delete(&key_secret_name(&name));
+            self.usage.lock().unwrap().remove(&name);
+        }
+        for (name, _) in self.store.list(store::PROVIDER)? {
+            if self.store.delete(store::PROVIDER, &name)? {
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
+    /// Whether the records are kept in the platform database rather than workspace files.
+    pub fn in_database(&self) -> bool {
+        self.store.describe().starts_with("the database")
+    }
+
     pub fn delete(&self, name: &str) -> Result<(), String> {
         if !valid_name(name) {
             return Err("not a valid name".into());

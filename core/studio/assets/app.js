@@ -1000,7 +1000,7 @@ async function loadAiStatus() {
   try {
     const s = await api('GET', '/api/ai/status');
     state.ai.enabled = s.enabled;
-    $('ai-status').textContent = s.enabled ? `Using ${s.connection ? 'AI connection ' + s.connection : 'the default AI connection'} (${s.model}). Requests may cost money. Change it in Settings, AI assistant.` : (s.note || 'AI is not available.');
+    $('ai-status').textContent = s.enabled ? `Using ${s.connection ? 'AI connection ' + s.connection : 'the default AI connection'} (${s.model}). Requests may cost money. Change it in Settings, AI.` : (s.note || 'AI is not available.');
     updateChatEnabled();
   } catch (e) {
     $('ai-status').textContent = e.message;
@@ -1295,7 +1295,7 @@ function settingsInput(f, view, opts = {}) {
     input = el('input', { type: 'checkbox', id, checked: !!current });
   } else if (f.kind === 'select') {
     input = el('select', { id });
-    for (const o of f.options) input.append(el('option', { value: o, textContent: o === '' ? '(not set)' : o }));
+    for (const o of f.options) input.append(el('option', { value: o, textContent: o === '' ? (f.emptyLabel || '(not set)') : o }));
     input.value = current == null ? '' : String(current);
   } else if (f.kind === 'map') {
     input = el('textarea', { id, rows: 4, spellcheck: false });
@@ -1518,11 +1518,12 @@ function renderSettings() {
   const nav = $('set-sections');
   nav.textContent = '';
   for (const s of d.schema) {
+    // The assistant's settings are shown in the AI tab, with the connections it can use.
+    if (s.id === 'assistant') { nav.append(aiNavItem()); continue; }
     const b = el('button', { type: 'button', className: s.id === settingsUi.section ? 'active' : '', textContent: s.title });
     if (s.kind === 'connections') b.append(el('span', { className: 'count', textContent: String((d.sections[s.id].connections || []).length) }));
     b.addEventListener('click', () => { settingsUi.section = s.id; renderSettings(); });
     nav.append(el('li', {}, b));
-    if (s.id === 'assistant') nav.append(aiNavItem());
   }
   if (!d.schema.some((s) => s.id === 'assistant')) nav.append(aiNavItem());
   const sb = el('button', { type: 'button', className: settingsUi.section === SAVED_SECRETS ? 'active' : '', textContent: 'Saved secrets' });
@@ -1533,7 +1534,7 @@ function renderSettings() {
   const body = $('set-body');
   body.textContent = '';
   if (settingsUi.section === SAVED_SECRETS) { renderSavedSecrets(body); return; }
-  if (settingsUi.section === AI_SECTION) { renderAi(body); return; }
+  if (settingsUi.section === AI_SECTION || settingsUi.section === 'assistant') { settingsUi.section = AI_SECTION; renderAi(body); return; }
   const s = settingsSection(settingsUi.section);
   body.append(el('h2', { textContent: s.title }));
   if (s.description) body.append(el('p', { className: 'hint', textContent: s.description }));
@@ -1542,15 +1543,15 @@ function renderSettings() {
 }
 
 function aiNavItem() {
-  const b = el('button', { type: 'button', className: settingsUi.section === AI_SECTION ? 'active' : '', textContent: 'AI connections' });
+  const b = el('button', { type: 'button', className: settingsUi.section === AI_SECTION ? 'active' : '', textContent: 'AI' });
   b.append(el('span', { className: 'count', textContent: String(aiUi.connections.length) }));
   b.addEventListener('click', () => { settingsUi.section = AI_SECTION; renderSettings(); });
   return el('li', {}, b);
 }
 
-function renderSingleSection(s, body) {
+function renderSingleSection(s, body, opts = {}) {
   const values = settingsUi.data.sections[s.id].values;
-  const inputs = s.fields.map((f) => settingsInput(f, values[f.key], { showSource: true }));
+  const inputs = s.fields.map((f) => settingsInput(opts.field ? opts.field(f, values[f.key]) : f, values[f.key], { showSource: true }));
   const box = el('div', { className: 'set-fields' });
   inputs.forEach((i) => box.append(i.row));
   body.append(box);
@@ -1566,7 +1567,7 @@ function renderSingleSection(s, body) {
         const r = await api('PUT', `/api/settings/${encodeURIComponent(s.id)}`, { values: changes });
         afterSave(r, s.title);
         if (s.id === 'cluster') initCluster().catch(() => {});
-        await openSettings(s.id);
+        await openSettings(opts.reopen || s.id);
       } catch (e) { say(e.message, 'err'); } finally { save.disabled = false; }
     });
     row.append(save);
@@ -1802,12 +1803,13 @@ function aiResult(ul, r) {
 
 function renderAi(body) {
   const editable = settingsUi.data.editable;
-  body.append(el('h2', { textContent: 'AI connections' }),
+  body.append(el('h2', { textContent: 'AI' }),
     el('p', { className: 'hint', textContent: 'The AI models that strategies (AI.ask, AI.choose, ...) and the strategy assistant use. Each connection picks a provider, a model and its limits. A provider is a JSON mapping that says how to call one kind of API; nothing is built in. Keys are kept encrypted on this server, never shown again, and sent only to the address they were entered for.' }));
   if (aiUi.loadError) { body.append(el('div', { className: 'error-box', textContent: 'Cannot load the AI connections: ' + aiUi.loadError })); return; }
   if (aiUi.storage) body.append(el('p', { className: 'hint', textContent: 'Kept in ' + aiUi.storage + '.' }));
 
   // Connections
+  body.append(el('h3', { textContent: 'Connections' }));
   const ul = el('ul', { className: 'conn-list' });
   if (!aiUi.connections.length) ul.append(el('li', { className: 'muted', textContent: aiUi.providers.length ? 'No AI connections yet.' : 'No AI connections yet. Add a provider first (below).' }));
   for (const v of aiUi.connections) {
@@ -1847,13 +1849,23 @@ function renderAi(body) {
     add.addEventListener('click', () => openAiConnection(null));
     body.append(el('div', { className: 'row' }, add));
   }
+  // The strategy assistant: which connection it uses and how it works.
   const assistant = settingsSection('assistant');
   if (assistant) {
-    const val = settingsUi.data.sections.assistant && settingsUi.data.sections.assistant.values.connection;
-    const name = val && val.value ? val.value : '';
-    const go = el('button', { type: 'button', className: 'linkish', textContent: 'Change in AI assistant' });
-    go.addEventListener('click', () => { settingsUi.section = 'assistant'; renderSettings(); });
-    body.append(el('p', { className: 'hint' }, `The strategy assistant uses ${name ? 'the connection ' + name : 'the default connection'}; its model override, reasoning effort and limits are in the AI assistant section. `, go));
+    body.append(el('h3', { textContent: 'Strategy assistant' }));
+    if (assistant.description) body.append(el('p', { className: 'hint', textContent: assistant.description }));
+    const names = aiUi.connections.map((v) => v.config.name);
+    renderSingleSection(assistant, body, {
+      reopen: AI_SECTION,
+      // The connection is picked from the list, so a typo can't leave the assistant without one.
+      field: (f, view) => {
+        if (f.key !== 'connection') return f;
+        const current = view && view.value ? String(view.value) : '';
+        const options = ['', ...names];
+        if (current && !names.includes(current)) options.push(current);
+        return { ...f, kind: 'select', options, emptyLabel: '(the default connection)' };
+      },
+    });
   }
 
   // Providers

@@ -332,8 +332,9 @@ async fn main() -> std::io::Result<()> {
             settings_token: token,
             no_ai: args.no_ai,
             cluster: state.cluster.clone(),
+            db: db_cfg.clone(),
         };
-        let auth = studio::auth::Auth::new(accounts, &args.dir, state.clone(), Box::new(move |dir: &std::path::Path| studio::workspace::open(dir, &shared)));
+        let auth = studio::auth::Auth::new(accounts, &args.dir, state.clone(), Box::new(move |name: &str, dir: &std::path::Path| studio::workspace::open(name, dir, &shared)));
         let a = auth.clone();
         for problem in web::block(move || a.open_all()).await.map_err(other)? {
             eprintln!("warning: {problem}");
