@@ -20,6 +20,8 @@ pub struct HttpModel {
     pub temperature: f64,
     pub timeout: Duration,
     pub key: Option<String>,
+    /// Values for the mapping's own fields (see `ProviderSpec::field_values`).
+    pub params: serde_json::Map<String, Value>,
 }
 
 impl std::fmt::Debug for HttpModel {
@@ -57,6 +59,7 @@ impl Model for HttpModel {
             max_tokens: self.max_tokens,
             temperature: self.temperature,
             key: self.key.as_deref(),
+            params: Some(&self.params),
         };
         if self.spec.key.required && self.key.is_none() {
             return Err(AiError::NoKey(self.spec.name.clone()));
@@ -190,6 +193,7 @@ pub(crate) mod tests {
             temperature: 0.0,
             timeout: Duration::from_secs(5),
             key: key.map(str::to_owned),
+            params: Default::default(),
         }
     }
 

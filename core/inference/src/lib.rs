@@ -172,6 +172,11 @@ pub(crate) const EXAMPLE_FILES: &[(&str, &str)] = &[
     ("openai-chat", include_str!("../../../examples/inference-providers/openai-chat.json")),
 ];
 
+/// The DeepSeek example: a mapping with fields of its own, and a connection
+/// without a key.
+#[cfg(test)]
+pub(crate) const DEEPSEEK_EXAMPLE: &str = include_str!("../../../examples/deepseek-connection.json");
+
 /// The mapping in one example file.
 #[cfg(test)]
 pub(crate) fn example_mapping(name: &str) -> serde_json::Value {

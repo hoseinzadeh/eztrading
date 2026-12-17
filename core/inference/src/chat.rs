@@ -172,6 +172,8 @@ pub struct HttpChat {
     pub model: String,
     pub key: Option<String>,
     pub opts: ChatOptions,
+    /// Values for the mapping's own fields, for `{{<key>}}` in `chat.body`.
+    pub params: serde_json::Map<String, Value>,
 }
 
 impl std::fmt::Debug for HttpChat {
@@ -202,7 +204,7 @@ impl HttpChat {
         if model.trim().is_empty() {
             return Err(AiError::Off("choose a model".into()));
         }
-        Ok(HttpChat { spec, base_url, model, key, opts })
+        Ok(HttpChat { spec, base_url, model, key, opts, params: Default::default() })
     }
 
     fn format(&self) -> ChatFormat {
@@ -235,7 +237,8 @@ impl HttpChat {
         if let (Some(e), Some(at)) = (self.opts.effort.as_deref().map(str::trim).filter(|e| !e.is_empty()), chat.effort.as_deref()) {
             put(&mut body, at, json!(e));
         }
-        merge(&mut body, &Value::Object(chat.body.clone()));
+        let vars = crate::spec::Vars { params: Some(&self.params), ..Default::default() };
+        merge(&mut body, &crate::spec::render(&Value::Object(chat.body.clone()), &vars));
         body
     }
 
@@ -916,10 +919,13 @@ impl Registry {
                 };
                 let model = opts.model.clone().filter(|m| !m.trim().is_empty()).unwrap_or_else(|| c.model.clone());
                 let base = self.effective_base(c, &spec);
-                Arc::new(HttpChat::new(spec, base, model, key, opts.clone()).map_err(|e| match e {
+                let params = spec.field_values(&c.params).unwrap_or_default();
+                let mut chat = HttpChat::new(spec, base, model, key, opts.clone()).map_err(|e| match e {
                     AiError::NoKey(_) => AiError::NoKey(c.name.clone()),
                     other => other,
-                })?)
+                })?;
+                chat.params = params;
+                Arc::new(chat)
             }
         };
         Ok(Arc::new(Metered { inner, usage: self.usage_of(&c.name), limits: c.limits.clone(), clock: self.clock(), rate_wait: opts.rate_wait }))
@@ -979,6 +985,23 @@ mod tests {
     /// The mapping in one of `examples/inference-providers/`.
     fn example(name: &str) -> ProviderSpec {
         ProviderSpec::parse(&crate::example_mapping(name).to_string()).unwrap()
+    }
+
+    #[test]
+    fn chat_body_takes_the_connections_field_values() {
+        let doc: Value = serde_json::from_str(crate::DEEPSEEK_EXAMPLE).unwrap();
+        let spec = ProviderSpec::parse(&doc["configs"][0]["body"].to_string()).unwrap();
+        let m = HttpChat::new(spec, "https://api.deepseek.com".into(), "deepseek-flash".into(), Some("k".into()), ChatOptions::default()).unwrap();
+        let body = m.body(&ChatRequest { system: "s", messages: &[ChatMessage::User("hi".into())], tools: &[] });
+        // The assistant can't pass DeepSeek's reasoning back between tool calls, so the mapping keeps thinking off for it.
+        assert_eq!((body["model"].as_str(), &body["thinking"]), (Some("deepseek-flash"), &json!({"type": "disabled"})));
+
+        let spec = ProviderSpec::parse(r#"{"name":"t","base_url":"https://a.b","path":"/x","fields":[{"key":"tier","kind":"select","options":["a","b"]}],"body":{"p":"{{prompt}}","t":"{{tier}}"},"response":{"text":"a"},"chat":{"format":"openai","body":{"svc":{"tier":"{{tier}}"}}}}"#).unwrap();
+        let mut m = HttpChat::new(spec, "https://a.b".into(), "m".into(), None, ChatOptions::default()).unwrap();
+        let req = ChatRequest { system: "", messages: &[ChatMessage::User("hi".into())], tools: &[] };
+        assert!(m.body(&req).get("svc").is_none());
+        m.params = json!({"tier": "b"}).as_object().unwrap().clone();
+        assert_eq!(m.body(&req)["svc"], json!({"tier": "b"}));
     }
 
     fn tools() -> Vec<ToolSpec> {
