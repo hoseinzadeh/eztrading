@@ -1966,7 +1966,7 @@ async fn inference_providers(state: web::Data<AppState>) -> ApiResult {
     let (providers, errors) = state.live.inference().providers();
     let list: Vec<Value> = providers
         .values()
-        .map(|p| json!({ "name": p.name, "description": p.description, "base_url": p.base_url, "key_env": p.key.env, "key_required": p.key.required }))
+        .map(|p| json!({ "name": p.name, "description": p.description, "base_url": p.base_url, "key_env": p.key.env, "key_required": p.key.required, "fields": p.field_forms() }))
         .collect();
     Ok(HttpResponse::Ok().json(json!({ "providers": list, "errors": errors })))
 }

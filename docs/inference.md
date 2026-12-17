@@ -128,6 +128,39 @@ mapping gives the address, the headers and the request body with placeholders
 and `{{key}}`, which is allowed only in headers), and the dotted paths of the
 answer, token counts and error message in the reply.
 
+### A mapping's own fields
+
+A service may take settings that every connection should choose, such as
+DeepSeek's thinking mode. A mapping declares them under `fields`, and
+Studio's connection form shows them under the provider's name:
+
+```json
+"fields": [
+  { "key": "thinking", "label": "Thinking", "kind": "select",
+    "options": ["disabled", "enabled"], "default": "disabled",
+    "help": "Slower and costs more." },
+  { "key": "reasoning_effort", "label": "Reasoning effort", "kind": "select",
+    "options": ["low", "high", "max"] }
+],
+"body": { "...": "...", "thinking": { "type": "{{thinking}}" }, "reasoning_effort": "{{reasoning_effort}}" }
+```
+
+| Field | Meaning |
+| --- | --- |
+| `key` | The placeholder's name: letters, digits and `_`, not one of the built-in placeholders. |
+| `label`, `help` | What the form shows. |
+| `kind` | `text` (default), `integer`, `number`, `bool` or `select`. There is no secret kind: the key is the one secret. |
+| `options` | The choices of a `select`. |
+| `default`, `required` | A value used when the connection gives none, and whether one must be given. |
+| `min`, `max` | Limits of a number. |
+
+A connection keeps its values under `params` (`"params": {"thinking":
+"enabled"}`), and a value is checked against the mapping when the connection
+is saved or imported. `{{<key>}}` may appear in the path, headers and body,
+and in `chat.body`. A key whose value is a field with no value (optional, no
+default, left empty) is left out of the request. Every field must be used
+somewhere.
+
 ## The strategy-writing assistant
 
 The assistant in Studio's AI tab and the `ezt-agent` command use the same
@@ -154,18 +187,32 @@ AI assistant section. It lists:
   provider form has the name, address, path, key environment variable and
   description, and the whole mapping as JSON under *Advanced*.
 
-### Adding an OpenAI-compatible provider (for example DeepSeek)
+### DeepSeek
+
+`examples/deepseek-connection.json` holds a `deepseek` provider and a
+`DeepSeek` connection (model `deepseek-flash`, with daily limits and prices).
+It has no key in it.
+
+1. Under Providers, press **Import JSON…** and choose the file.
+2. The `DeepSeek` connection shows *not ready*: press **Edit** on it, paste
+   your DeepSeek API key, press **Test**, then **Save**. On a server, the
+   `DEEPSEEK_API_KEY` environment variable works too.
+
+The connection form also shows the provider's own fields: **Thinking**
+(off by default) and **Reasoning effort**, used for strategy questions. The
+strategy assistant always runs with thinking off, because it doesn't pass
+DeepSeek's reasoning back between tool calls, which DeepSeek requires.
+Importing the file again replaces both records and removes the
+connection's saved key.
+
+### Adding another OpenAI-compatible provider
 
 1. Import `examples/inference-providers/openai-chat.json` if it isn't there.
-2. Under Providers, press **Copy** on `openai-chat`. Name it `deepseek`, set the
-   address to `https://api.deepseek.com` and the path to `/chat/completions`.
-   The copy's key environment variable starts empty; leave it empty or give a
-   new one (for example `DEEPSEEK_API_KEY`).
-3. Save. The connection form opens: give a model (for example
-   `deepseek-chat`), paste the key, press **Test**, then **Save**.
-
-If DeepSeek refuses the assistant's requests, leave *reasoning effort* empty in
-the AI assistant section.
+2. Under Providers, press **Copy** on `openai-chat`. Give the copy a name, its
+   server's address and path. The copy's key environment variable starts
+   empty; leave it empty or give a new one.
+3. Save. The connection form opens: give a model, paste the key, press
+   **Test**, then **Save**.
 
 ### Rules that keep a key on its host
 

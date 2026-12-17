@@ -1899,6 +1899,13 @@ function aiFormConnection() {
     const v = i.read();
     if (v !== undefined && v !== null) conn[i.key] = v;
   }
+  // The provider's own fields, kept under params (an empty value means "not set").
+  const params = {};
+  for (const i of aiUi.edit.params || []) {
+    const v = i.read();
+    if (v !== undefined && v !== null && v !== '') params[i.key] = v;
+  }
+  if (Object.keys(params).length) conn.params = params;
   return conn;
 }
 
@@ -1932,6 +1939,16 @@ function renderAiConnectionFields() {
   const c = existing ? existing.config : {};
   const p = aiProvider($('aic-provider').value);
   $('aic-provider-desc').textContent = p ? `${p.description ? p.description + '. ' : ''}Server: ${p.base_url}` : '';
+  // Fields the provider's mapping declares (its "fields"); they change with the provider.
+  const pname = p ? p.name : '';
+  if (aiUi.edit.paramsFor !== pname) {
+    const pbox = $('aic-params');
+    pbox.textContent = '';
+    const given = existing && existing.config.provider === pname ? (existing.config.params || {}) : {};
+    aiUi.edit.params = ((p && p.fields) || []).map((f) => settingsInput(f, f.key in given ? { value: given[f.key] } : undefined, { always: true }));
+    aiUi.edit.params.forEach((i) => pbox.append(i.row));
+    aiUi.edit.paramsFor = pname;
+  }
   if (aiUi.edit.inputs.length) return; // the fields don't depend on the provider; keep what was typed
   const box = $('aic-fields');
   box.textContent = '';
@@ -1942,7 +1959,7 @@ function renderAiConnectionFields() {
 }
 
 function openAiConnection(existing, provider) {
-  aiUi.edit = { existing, inputs: [] };
+  aiUi.edit = { existing, inputs: [], params: [], paramsFor: null };
   $('aic-title').textContent = existing ? `Edit ${existing.config.name}` : 'Add an AI connection';
   const sel = $('aic-provider');
   sel.textContent = '';

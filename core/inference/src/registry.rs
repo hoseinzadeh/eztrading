@@ -15,7 +15,7 @@ use crate::spec::ProviderSpec;
 use crate::store::{self, ConfigStore, DocumentStore, FileSecrets, MemorySecrets, MemoryStore, SecretStore};
 use crate::{check_base_url, host_of, valid_name, AiError, Answer, Model, Prompt};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -56,6 +56,9 @@ pub struct ConnectionConfig {
     /// The connection a strategy gets when it names none.
     #[serde(default)]
     pub default: bool,
+    /// Values for the provider mapping's own fields (its `fields`), by key.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub params: Map<String, Value>,
 }
 
 fn d_max_tokens() -> u32 {
@@ -426,9 +429,11 @@ impl Registry {
             let label = v.get("name").and_then(Value::as_str).map_or_else(|| format!("#{}", i + 1), |n| format!("`{n}`"));
             check_connection_body(v).map_err(|e| format!("connection {label}: {e}"))?;
             let c: ConnectionConfig = serde_json::from_value(v.clone()).map_err(|e| format!("connection {label}: {e}"))?;
-            if !specs.contains_key(&c.provider) && self.provider(&c.provider).is_none() {
-                return Err(format!("connection {label}: there is no provider mapping named `{}`", c.provider));
-            }
+            let spec = match specs.get(&c.provider) {
+                Some((s, _)) => s.clone(),
+                None => self.provider(&c.provider).ok_or_else(|| format!("connection {label}: there is no provider mapping named `{}`", c.provider))?,
+            };
+            spec.field_values(&c.params).map_err(|e| format!("connection {label}: {e}"))?;
             parsed.push((c, v));
         }
         if parsed.iter().filter(|(c, _)| c.default).count() > 1 {
@@ -493,8 +498,9 @@ impl Registry {
         Ok(spec)
     }
 
-    fn check(&self, c: &ConnectionConfig, _spec: &ProviderSpec) -> Result<(), String> {
-        check_fields(c)
+    fn check(&self, c: &ConnectionConfig, spec: &ProviderSpec) -> Result<(), String> {
+        check_fields(c)?;
+        spec.field_values(&c.params).map(|_| ())
     }
 
     /// Saves a connection. `api_key` replaces the saved key; `clear_key`
@@ -613,6 +619,7 @@ impl Registry {
                 if spec.key.required && key.is_none() {
                     return Err(AiError::NoKey(c.name.clone()));
                 }
+                let params = spec.field_values(&c.params).unwrap_or_default();
                 Arc::new(HttpModel {
                     base_url: self.effective_base(&c, &spec),
                     spec,
@@ -621,6 +628,7 @@ impl Registry {
                     max_tokens: c.max_tokens,
                     temperature: c.temperature,
                     timeout: Duration::from_secs(c.timeout_secs.clamp(1, MAX_TIMEOUT_SECS)),
+                    params,
                     key,
                 })
             }
@@ -649,7 +657,7 @@ impl Registry {
                 if let Some(env) = p.key.env.as_deref().filter(|e| !e.is_empty()) {
                     key["env"] = json!(env);
                 }
-                json!({"name": p.name, "label": p.name, "help": format!("{} ({})", p.description, p.base_url), "fields": [key]})
+                json!({"name": p.name, "label": p.name, "help": format!("{} ({})", p.description, p.base_url), "fields": [key], "params": p.field_forms()})
             })
             .collect();
         let d = Limits::default();
@@ -695,6 +703,7 @@ impl Registry {
         if spec.key.required && key.is_none() {
             return Err(AiError::NoKey(c.name.clone()));
         }
+        let params = spec.field_values(&c.params).unwrap_or_default();
         let model = HttpModel {
             base_url: self.effective_base(c, &spec),
             spec,
@@ -703,6 +712,7 @@ impl Registry {
             max_tokens: c.max_tokens,
             temperature: c.temperature,
             timeout: Duration::from_secs(c.timeout_secs.clamp(1, MAX_TIMEOUT_SECS)),
+            params,
             key,
         };
         model.complete(prompt)
@@ -728,6 +738,7 @@ mod tests {
             timeout_secs: 5,
             limits: Limits::default(),
             default: false,
+            params: Map::new(),
         }
     }
 
@@ -938,6 +949,54 @@ mod tests {
         // Back on its own host, the key is used again.
         reg.save_provider(&openai).unwrap();
         assert_eq!(reg.view(&reg.get("c").unwrap())["key_source"], "saved");
+    }
+
+    #[test]
+    fn the_deepseek_example_imports_without_a_key_and_sends_its_fields() {
+        let reg = Registry::in_memory(env_with("X", "y"));
+        let doc: Value = serde_json::from_str(crate::DEEPSEEK_EXAMPLE).unwrap();
+        let imp = reg.import(&doc).unwrap();
+        assert_eq!((imp.providers, imp.connections), (vec!["deepseek".to_string()], vec!["DeepSeek".to_string()]));
+        // Imported without a key: it is not ready until one is entered in Settings.
+        let c = reg.get("DeepSeek").unwrap();
+        let v = reg.view(&c);
+        assert_eq!((v["key_source"].as_str(), v["ready"].as_bool(), v["problem"].as_str()), (Some("none"), Some(false), Some("needs an API key")));
+        assert_eq!(reg.complete("DeepSeek", &Prompt::default()).unwrap_err(), AiError::NoKey("DeepSeek".into()));
+        // The settings page gets the mapping's own fields for the connection form.
+        let schema = reg.schema();
+        let ds = schema["backends"].as_array().unwrap().iter().find(|b| b["name"] == "deepseek").unwrap();
+        assert_eq!(ds["params"][0]["key"], "thinking");
+        assert_eq!(ds["params"][1]["options"], json!(["", "low", "high", "max"]));
+
+        // A key entered in Settings (here for a stand-in server): thinking off, no effort sent.
+        let (url, rx) = stand_in(200, r#"{"choices":[{"message":{"content":"ok"}}]}"#, Duration::ZERO);
+        let mut c = ConnectionConfig { base_url: Some(url), ..c };
+        reg.save(&c, Some("sk-ds"), false).unwrap();
+        assert_eq!(reg.view(&c)["key_source"], "saved");
+        assert_eq!(reg.complete("DeepSeek", &Prompt { system: String::new(), prompt: "hi".into() }).unwrap().text, "ok");
+        let (head, body) = rx.recv().unwrap();
+        assert!(head.contains("authorization: Bearer sk-ds"));
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!((body["model"].as_str(), &body["thinking"]), (Some("deepseek-flash"), &json!({"type": "disabled"})));
+        assert!(body.get("reasoning_effort").is_none(), "{body}");
+
+        // Values chosen in the form are checked against the mapping and sent.
+        c.params = json!({"thinking": "maybe"}).as_object().unwrap().clone();
+        assert!(reg.save(&c, None, false).unwrap_err().contains("one of: disabled, enabled"));
+        c.params = json!({"thinking": "enabled", "reasoning_effort": "high"}).as_object().unwrap().clone();
+        reg.save(&c, None, false).unwrap();
+        assert_eq!(reg.record("DeepSeek").unwrap()["params"], json!({"thinking": "enabled", "reasoning_effort": "high"}));
+        let (url2, rx2) = stand_in(200, r#"{"choices":[{"message":{"content":"ok"}}]}"#, Duration::ZERO);
+        c.base_url = Some(url2);
+        reg.save(&c, Some("sk-ds"), false).unwrap();
+        reg.complete("DeepSeek", &Prompt { system: String::new(), prompt: "hi".into() }).unwrap();
+        let body: Value = serde_json::from_str(&rx2.recv().unwrap().1).unwrap();
+        assert_eq!((&body["thinking"], body["reasoning_effort"].as_str()), (&json!({"type": "enabled"}), Some("high")));
+
+        // An import whose connection gives a field the mapping doesn't have changes nothing.
+        let mut bad = doc.clone();
+        bad["configs"][1]["body"]["params"] = json!({"nope": true});
+        assert!(reg.import(&bad).unwrap_err().contains("no field `nope`"));
     }
 
     #[test]
