@@ -1,4 +1,5 @@
 pub mod notify;
+pub mod account_store;
 pub mod accounts;
 pub mod analyze;
 pub mod brokers;

@@ -6,8 +6,9 @@ name="${1:?usage: eztrading-owner <name>}"
 [ "$(id -u)" = 0 ] || { echo "run it as root" >&2; exit 1; }
 [ -x /opt/eztrading/current/bin/ezt-studio ] || { echo "deploy a release first" >&2; exit 1; }
 # shellcheck disable=SC1091
-. /etc/eztrading/studio.env
-if [ ! -s /var/lib/eztrading/workspace/.auth/users.json ]; then
+set -a; . /etc/eztrading/studio.env; set +a
+# Accounts are in the database named in studio.env (EZTRADING_DB_URL), or else in the workspace.
+if ! runuser -u eztrading -- /opt/eztrading/current/bin/ezt-studio --dir /var/lib/eztrading/workspace --has-accounts; then
     read -rsp "Password for $name (8 characters or more): " password; echo
     read -rsp "Again: " again; echo
     [ "$password" = "$again" ] || { echo "they differ" >&2; exit 1; }

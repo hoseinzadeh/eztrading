@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
 <title>Sign in · eztrading Studio</title>
 <link rel="stylesheet" href="/app.css">
 </head>
@@ -10,14 +11,21 @@
 <form id="login-form" class="login-box">
   <div class="brand"><span class="brand-ez">ez</span><span class="brand-tr">Trading</span><span class="brand-sub">Studio</span></div>
   <h1 id="login-title">Sign in</h1>
-  <p id="login-intro" class="muted" hidden>Create your account. It gets your existing strategies and settings, and can add other people.</p>
-  <label>Username <input id="login-name" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="32" required></label>
-  <label>Password <input id="login-password" name="password" type="password" autocomplete="current-password" maxlength="200" required></label>
+  <p id="login-intro" class="muted" hidden></p>
+  <label id="login-name-wrap"><span id="login-name-label">Username</span> <input id="login-name" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="254"></label>
+  <label id="login-email-wrap" hidden>Email <input id="login-email" name="email" type="email" autocomplete="email" autocapitalize="none" spellcheck="false" maxlength="254"></label>
+  <label id="login-password-wrap"><span id="login-password-label">Password</span> <input id="login-password" name="password" type="password" autocomplete="current-password" maxlength="200"></label>
   <label id="login-again-wrap" hidden>Password again <input id="login-again" type="password" autocomplete="new-password" maxlength="200"></label>
   <div id="login-error" class="error-box" role="alert" hidden></div>
+  <div id="login-done" class="ok-box" role="status" hidden></div>
   <button type="submit" id="login-button" class="btn primary">Sign in</button>
   <button type="button" id="login-passkey" class="btn" hidden>Sign in with a passkey (Touch ID, Face ID)</button>
   <p id="login-localhost" class="hint" hidden>Passkeys need the address <a id="login-localhost-link">localhost</a> instead of a number.</p>
+  <p class="login-links">
+    <a href="#" id="link-forgot" hidden>Forgot your password?</a>
+    <a href="#" id="link-signup" hidden>Create an account</a>
+    <a href="/" id="link-signin" hidden>Back to sign in</a>
+  </p>
 </form>
 <script src="/login.js"></script>
 </body>
