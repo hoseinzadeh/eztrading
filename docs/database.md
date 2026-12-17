@@ -269,6 +269,15 @@ values and the secrets, and `describe()` says where they are kept, for the Setti
 - `save` replaces everything in one transaction, and removes records and secrets that Settings no
   longer has. It leaves alone records that aren't settings or connections.
 
+### Studio's accounts
+
+With a database, Studio keeps its accounts there too (see [studio.md](studio.md#accounts-and-sign-in)):
+a record of kind `studio_account` per account, named after it (salted scrypt password hash, passkeys'
+public halves, email address, owner, waiting for approval); `studio_session` per sign-in session and
+`studio_reset` per unused password-reset link, each named by the SHA-256 of its token. Only the
+records that change are written. The first time Studio opens a database with no accounts, it moves
+the ones in `<workspace>/.auth/` into it.
+
 ## Statement files
 
 The SQL lives in TOML files, one per backend, in `servers/com/sql/` (`mysql.toml`, `postgres.toml`,

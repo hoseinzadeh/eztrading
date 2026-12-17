@@ -287,11 +287,24 @@ sets their folder aside; nothing is deleted.
   account window lists where you are signed in and can sign those out.
   Changing your password signs out your other sessions.
 * After 5 wrong passwords in a row an account waits a minute.
-* Passwords are stored as salted scrypt hashes in `<workspace>/.auth/`.
+* Accounts, sessions and reset links are kept in the platform database when Studio
+  has one (`--db-url` or `EZTRADING_DB_URL`, as on a server set up with
+  `deploy/setup-server.sh`): one record per account (kind `studio_account`), per
+  session (`studio_session`) and per reset link (`studio_reset`). Without a
+  database they are owner-only files in `<workspace>/.auth/`. Passwords are stored
+  as salted scrypt hashes, and sessions and reset links only as the SHA-256 of their
+  token, so what is stored cannot be used to sign in.
+* The first time Studio opens a database with no accounts, the accounts in
+  `<workspace>/.auth/` move into it, with their passwords, passkeys, email
+  addresses and sessions, so nobody has to sign in again. The old files are kept as
+  `*.json.moved`. `ezt-studio --has-accounts` tells a script whether there is an
+  account (exit status 0) or none (1).
 * Forgot the owner's password, with no email address on the account or no email
-  channel? Stop Studio, delete the folder `<workspace>/.auth/` and start it again
-  to create the owner anew. Then add the others again; a person added under the
-  same name finds their files.
+  channel? Stop Studio and remove the owner's record (`studio_account`, named after
+  the account) from the database, or without a database the folder
+  `<workspace>/.auth/`, then start it again to create the owner anew. Then add the
+  others again if they went too; a person added under the same name finds their
+  files.
 * `--no-login` turns sign-in off (for scripts, such as `tools/cluster_e2e.py`).
 
 Accounts keep the work of people who trust each other apart. They are not a
@@ -333,7 +346,13 @@ request came to.
 Everyone sets their own email address under the account button > Email (it asks
 for the password). The owner can give one when adding a person. The link is
 `<site>/reset#<token>`: the token stays in the browser and never reaches a server
-log, and only its SHA-256 is kept in `<workspace>/.auth/resets.json`.
+log, and only its SHA-256 is kept.
+
+To try sign-up and reset on your own computer without an email provider, set
+**Email channel for account emails** to `terminal`: the emails, with their links,
+are printed in Studio's output instead of being sent. This works only when Studio
+is opened as `localhost` (or `127.0.0.1`), so a public Studio set this way offers
+no password reset.
 
 ## Security
 

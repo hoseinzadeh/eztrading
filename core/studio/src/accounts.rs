@@ -1,18 +1,20 @@
-//! Accounts and sign-in sessions, kept in `<workspace>/.auth/` (owner-only files).
+//! Accounts and sign-in sessions, kept in the platform database when Studio has one, or else in
+//! `<workspace>/.auth/` (owner-only files); see [`crate::account_store`].
 //!
 //! Passwords are stored as salted scrypt hashes. A session is a random token in the
-//! browser's cookie; only its SHA-256 is stored, so the files cannot be used to sign in.
+//! browser's cookie; only its SHA-256 is stored, so what is stored cannot be used to sign in.
 //! Times are Unix seconds, passed in so that expiry can be tested.
 //!
 //! People can also ask for an account themselves (sign-up), which may wait for the owner's
 //! approval, and choose a new password with a link sent to their email (password reset). A
 //! reset link works once, for an hour; like a session, only its SHA-256 is stored.
 
+use crate::account_store::{AccountStore, DbAccounts, FileAccounts, Part, Records};
 use crate::passkeys::{self, Site};
 use openssl::{memcmp, pkcs5, rand::rand_bytes, sha::sha256};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
 /// A session ends this long after signing in, however much it is used.
@@ -26,7 +28,7 @@ pub const PENDING: &str = "your account is waiting for the owner's approval";
 /// Wrong passwords in a row before an account has to wait.
 const MAX_FAILURES: u32 = 5;
 const LOCK_SECS: u64 = 60;
-/// `last_seen` is written to disk at most this often.
+/// `last_seen` is saved at most this often.
 const TOUCH_SECS: u64 = 300;
 /// How long a passkey request may take, and how many may be under way.
 const CHALLENGE_SECS: u64 = 300;
@@ -179,7 +181,7 @@ struct Inner {
 }
 
 pub struct Accounts {
-    dir: PathBuf,
+    store: Box<dyn AccountStore>,
     inner: Mutex<Inner>,
 }
 
@@ -240,43 +242,41 @@ fn check_password(password: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn read<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> Result<T, String> {
-    match std::fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
-        Err(e) => Err(format!("cannot read {}: {e}", path.display())),
-    }
+fn read<T: for<'de> Deserialize<'de>>(store: &dyn AccountStore, part: Part) -> Result<BTreeMap<String, T>, String> {
+    store
+        .load(part)?
+        .into_iter()
+        .map(|(k, v)| serde_json::from_value(v).map(|t| (k.clone(), t)).map_err(|e| format!("{} {k} in {}: {e}", part.kind(), store.describe())))
+        .collect()
 }
 
-fn write<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
-    use std::io::Write;
-    let tmp = path.with_extension("tmp");
-    let fail = |e: std::io::Error| format!("cannot write {}: {e}", path.display());
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&tmp).map_err(fail)?;
-    file.write_all(&serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?).map_err(fail)?;
-    file.sync_all().map_err(fail)?;
-    std::fs::rename(&tmp, path).map_err(fail)
+fn write<T: Serialize>(store: &dyn AccountStore, part: Part, map: &BTreeMap<String, T>) -> Result<(), String> {
+    let records: Records = map.iter().map(|(k, v)| serde_json::to_value(v).map(|v| (k.clone(), v))).collect::<Result<_, _>>().map_err(|e| e.to_string())?;
+    store.save(part, &records)
 }
 
 impl Accounts {
+    /// Accounts in `<workspace>/.auth/`.
     pub fn open(workspace: &Path) -> Result<Self, String> {
-        let dir = workspace.join(".auth");
-        std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-        }
-        let _ = std::fs::write(dir.join(".gitignore"), "# Accounts and sessions: never commit these.\n*\n");
-        let inner = Inner { users: read(&dir.join("users.json"))?, sessions: read(&dir.join("sessions.json"))?, resets: read(&dir.join("resets.json"))?, ..Inner::default() };
-        Ok(Self { dir, inner: Mutex::new(inner) })
+        Self::with_store(Box::new(FileAccounts::in_workspace(workspace)?))
+    }
+
+    /// Accounts in the platform database. The first time, the accounts in `<workspace>/.auth/`
+    /// move into it; returns how many moved.
+    pub fn open_in_database(workspace: &Path, cfg: &com::db::DbConfig) -> Result<(Self, usize), String> {
+        let db = DbAccounts::open(cfg)?;
+        let moved = db.import_files(workspace)?;
+        Ok((Self::with_store(Box::new(db))?, moved))
+    }
+
+    pub fn with_store(store: Box<dyn AccountStore>) -> Result<Self, String> {
+        let inner = Inner { users: read(store.as_ref(), Part::Users)?, sessions: read(store.as_ref(), Part::Sessions)?, resets: read(store.as_ref(), Part::Resets)?, ..Inner::default() };
+        Ok(Self { store, inner: Mutex::new(inner) })
+    }
+
+    /// Where the accounts are kept, in words.
+    pub fn storage(&self) -> String {
+        self.store.describe()
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -284,15 +284,15 @@ impl Accounts {
     }
 
     fn save_users(&self, i: &Inner) -> Result<(), String> {
-        write(&self.dir.join("users.json"), &i.users)
+        write(self.store.as_ref(), Part::Users, &i.users)
     }
 
     fn save_sessions(&self, i: &Inner) -> Result<(), String> {
-        write(&self.dir.join("sessions.json"), &i.sessions)
+        write(self.store.as_ref(), Part::Sessions, &i.sessions)
     }
 
     fn save_resets(&self, i: &Inner) -> Result<(), String> {
-        write(&self.dir.join("resets.json"), &i.resets)
+        write(self.store.as_ref(), Part::Resets, &i.resets)
     }
 
     pub fn is_empty(&self) -> bool {

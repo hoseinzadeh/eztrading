@@ -26,6 +26,10 @@ struct Args {
     /// input, then exit. Use it on a server, so that no one else can create it first.
     #[arg(long, value_name = "NAME")]
     create_owner: Option<String>,
+    /// Exit with status 0 if there is at least one account and 1 if there is none, then exit
+    /// (for scripts; reads the database with --db-url).
+    #[arg(long)]
+    has_accounts: bool,
     /// Workspace directory holding your .sm strategies and .test.json files (created and filled with examples if new).
     /// Settings are kept in its .studio folder unless --db-url is given.
     #[arg(long, default_value = "strategies")]
@@ -128,6 +132,22 @@ fn other(e: impl ToString) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::Other, e.to_string())
 }
 
+/// The accounts: in the database with --db-url (moving any in the workspace's .auth folder there
+/// the first time), otherwise in that folder.
+fn open_accounts(args: &Args) -> std::io::Result<studio::accounts::Accounts> {
+    match &args.db_url {
+        Some(url) => {
+            let cfg = com::db::DbConfig::from_url(url).and_then(|c| c.normalized()).map_err(other)?;
+            let (accounts, moved) = studio::accounts::Accounts::open_in_database(&args.dir, &cfg).map_err(other)?;
+            if moved > 0 {
+                println!("Moved {moved} account(s) from {} into the database; the old files are kept as *.json.moved", args.dir.join(".auth").display());
+            }
+            Ok(accounts)
+        }
+        None => studio::accounts::Accounts::open(&args.dir).map_err(other),
+    }
+}
+
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     let args = Args::parse();
@@ -135,11 +155,15 @@ async fn main() -> std::io::Result<()> {
         println!("{}", serde_json::to_string_pretty(&replay_report(&args.dir)).map_err(other)?);
         return Ok(());
     }
+    if args.has_accounts {
+        server::prepare_workspace(&args.dir)?;
+        std::process::exit(if open_accounts(&args)?.is_empty() { 1 } else { 0 });
+    }
     if let Some(name) = &args.create_owner {
         server::prepare_workspace(&args.dir)?;
         let mut password = String::new();
         std::io::stdin().read_line(&mut password)?;
-        let accounts = studio::accounts::Accounts::open(&args.dir).map_err(other)?;
+        let accounts = open_accounts(&args)?;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         accounts.create_first(name, password.trim_end_matches(['\r', '\n']), now).map_err(other)?;
         println!("Created the owner account {name}.");
@@ -298,7 +322,8 @@ async fn main() -> std::io::Result<()> {
     let auth = if args.no_login {
         None
     } else {
-        let accounts = studio::accounts::Accounts::open(&args.dir).map_err(other)?;
+        let accounts = open_accounts(&args)?;
+        println!("Accounts are kept in {}", accounts.storage());
         let shared = studio::workspace::Shared {
             checker: state.checker.clone(),
             stdlib: state.stdlib.clone(),

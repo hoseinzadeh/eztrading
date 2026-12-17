@@ -118,9 +118,15 @@ impl Auth {
         }
     }
 
-    /// The owner's email channel that sends account emails, if one is set.
-    fn email_channel(&self) -> Option<String> {
-        Some(self.owner.settings.str(config::ACCOUNTS, "email_channel").trim().to_owned()).filter(|c| !c.is_empty())
+    /// The owner's email channel that sends account emails, if one is set. `terminal` prints the
+    /// emails in Studio's output instead, for trying Studio on your own computer: it works only
+    /// for requests to `localhost`, so that a public Studio set this way offers no reset.
+    fn email_channel(&self, req: &HttpRequest) -> Option<String> {
+        let c = self.owner.settings.str(config::ACCOUNTS, "email_channel").trim().to_owned();
+        if c.is_empty() || (c == config::TERMINAL && !local_request(req)) {
+            return None;
+        }
+        Some(c)
     }
 
     /// Where links in emails point: the address in Settings, or the one this request came to
@@ -139,8 +145,12 @@ impl Auth {
 
     /// Sends an account email in the background, so that the reply takes as long whoever it is
     /// for. Problems go to the server's log.
-    fn mail(self: &Arc<Self>, to: String, title: String, message: String) {
-        let Some(channel) = self.email_channel() else { return };
+    fn mail(self: &Arc<Self>, req: &HttpRequest, to: String, title: String, message: String) {
+        let Some(channel) = self.email_channel(req) else { return };
+        if channel == config::TERMINAL {
+            println!("--- account email (Settings > Accounts sends them to this terminal) ---\nTo: {to}\nSubject: {title}\n\n{message}---");
+            return;
+        }
         let notifier = self.owner.live.notifier().clone();
         let _ = std::thread::Builder::new().name("account-mail".into()).spawn(move || {
             if let Err(e) = notifier.send_email(&channel, &to, &title, &message) {
@@ -148,6 +158,13 @@ impl Auth {
             }
         });
     }
+}
+
+/// Whether a request was made to this computer by its own name (`localhost`, 127.0.0.1 or ::1).
+fn local_request(req: &HttpRequest) -> bool {
+    let host = req.headers().get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let name = if let Some(rest) = host.strip_prefix('[') { rest.split(']').next().unwrap_or("") } else { host.split(':').next().unwrap_or("") };
+    matches!(name, "localhost" | "127.0.0.1" | "::1")
 }
 
 fn refuse(status: actix_web::http::StatusCode, message: &str) -> HttpResponse<BoxBody> {
@@ -362,7 +379,7 @@ async fn status(auth: web::Data<Arc<Auth>>, req: HttpRequest) -> HttpResponse {
         "owner": who.as_ref().map(|w| w.owner),
         "email": who.as_ref().and_then(|w| auth.accounts.email_of(&w.name)),
         "sign_up": auth.sign_up_policy(),
-        "reset": auth.email_channel().is_some(),
+        "reset": auth.email_channel(&req).is_some(),
     }))
 }
 
@@ -395,6 +412,7 @@ async fn sign_up(auth: web::Data<Arc<Auth>>, req: HttpRequest, body: web::Json<S
         if let Some((_, owner_email)) = auth.accounts.owner_email() {
             let site = auth.site_url(&req);
             auth.mail(
+                &req,
                 owner_email,
                 format!("eztrading: {name} asks for an account"),
                 format!("{name} ({}) asked for an account on {site}.\n\nApprove or remove it under the account button: {site}/\n", b.email.trim()),
@@ -407,7 +425,7 @@ async fn sign_up(auth: web::Data<Arc<Auth>>, req: HttpRequest, body: web::Json<S
 
 /// Emails a link to choose a new password. Answers the same whether or not the account exists.
 async fn forgot(auth: web::Data<Arc<Auth>>, req: HttpRequest, body: web::Json<Forgot>) -> HttpResponse {
-    if auth.email_channel().is_none() {
+    if auth.email_channel(&req).is_none() {
         return bad("this Studio cannot send email yet; ask its owner to set a new password for you".into());
     }
     match auth.accounts.request_reset(&body.account, now()) {
@@ -415,6 +433,7 @@ async fn forgot(auth: web::Data<Arc<Auth>>, req: HttpRequest, body: web::Json<Fo
             let site = auth.site_url(&req);
             let hours = crate::accounts::RESET_SECS / 3600;
             auth.mail(
+                &req,
                 m.email,
                 "Choose a new eztrading password".into(),
                 format!(
@@ -554,7 +573,7 @@ async fn approve_user(auth: web::Data<Arc<Auth>>, req: HttpRequest, name: web::P
     }
     if let Some(email) = auth.accounts.email_of(&name) {
         let site = auth.site_url(&req);
-        auth.get_ref().mail(email, "Your eztrading account is ready".into(), format!("The owner approved your account {name}. Sign in at {site}/\n"));
+        auth.get_ref().mail(&req, email, "Your eztrading account is ready".into(), format!("The owner approved your account {name}. Sign in at {site}/\n"));
     }
     done()
 }
@@ -749,7 +768,9 @@ mod tests {
         let root = dir.path().to_owned();
         let (r, s) = (root.clone(), shared.clone());
         let owner = web::Data::new(web::block(move || workspace::open(&r, &s)).await.unwrap().unwrap());
-        let auth = Auth::new(Accounts::open(&root).unwrap(), &root, owner.clone(), Box::new(move |d: &Path| workspace::open(d, &shared)));
+        // Accounts in the platform database (SQLite here), as on a server.
+        let db = com::db::DbConfig::from_url(&format!("sqlite://{}/ez.db", root.display())).unwrap().normalized().unwrap();
+        let auth = Auth::new(Accounts::open_in_database(&root, &db).unwrap().0, &root, owner.clone(), Box::new(move |d: &Path| workspace::open(d, &shared)));
         let app = atest::init_service(App::new().wrap(from_fn(gate)).app_data(web::Data::new(auth.clone())).configure(routes).configure(|c| server::configure(c, owner.clone()))).await;
         let set = |key: &str, value: &str| {
             let mut m = serde_json::Map::new();
@@ -850,11 +871,35 @@ mod tests {
         let again = call!(post, "/api/auth/reset", None, Some(json!({ "token": token, "password": "a third password" })));
         assert!(again.0 == StatusCode::BAD_REQUEST && again.1.to_string().contains("already used"), "{:?}", again.1);
 
+        // `terminal` prints the emails instead of sending them, on localhost.
+        set("email_channel", "terminal");
+        assert_eq!(call!(get, "/api/auth/status", None, None).1["reset"], true);
+        assert_eq!(call!(post, "/api/auth/forgot", None, Some(json!({ "account": "bob" }))).0, StatusCode::OK);
+        assert_eq!(mails.lock().unwrap().len(), 3, "nothing sent through the email channel");
+
         // Without an email channel there is no reset by email.
         set("email_channel", "");
+        assert_eq!(call!(get, "/api/auth/status", None, None).1["reset"], false);
         assert_eq!(call!(post, "/api/auth/forgot", None, Some(json!({ "account": "bob" }))).0, StatusCode::BAD_REQUEST);
+
+        // Everything is in the database: another Studio on it signs bob in, and no files were made.
+        let again = Accounts::open_in_database(&root, &db).unwrap().0;
+        assert!(again.sign_in("bob", "bob's new password", "t", now()).is_ok());
+        assert!(again.users().iter().any(|u| u.name == "bob" && !u.pending) && again.users().iter().any(|u| u.name == "carl" && u.pending));
+        assert!(!root.join(".auth/users.json").exists());
 
         auth.shutdown();
         owner.live.shutdown();
+    }
+
+    #[test]
+    fn only_requests_to_this_computer_count_as_local() {
+        let req = |host: &str| atest::TestRequest::get().insert_header((header::HOST, host)).to_http_request();
+        for host in ["localhost", "localhost:8787", "127.0.0.1:8787", "[::1]:8787"] {
+            assert!(local_request(&req(host)), "{host}");
+        }
+        for host in ["eztrading.cc", "localhost.example.com", "127.0.0.1.example.com:80", "[::2]"] {
+            assert!(!local_request(&req(host)), "{host}");
+        }
     }
 }
