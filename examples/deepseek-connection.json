@@ -63,7 +63,7 @@
       "body": {
         "name": "DeepSeek",
         "provider": "deepseek",
-        "description": "DeepSeek Flash. Enter the API key in Settings > AI connections > DeepSeek > Edit.",
+        "description": "DeepSeek Flash. Enter the API key in Settings > AI > DeepSeek > Edit.",
         "model": "deepseek-flash",
         "max_tokens": 1024,
         "temperature": 0,

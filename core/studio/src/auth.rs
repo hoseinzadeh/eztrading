@@ -36,7 +36,7 @@ const LOGIN_JS: &str = include_str!("../assets/login.js");
 const ACCOUNT_JS: &str = include_str!("../assets/account.js");
 
 /// Builds the state of an account's own workspace. It may block (it restores deployments).
-pub type Builder = Box<dyn Fn(&Path) -> Result<AppState, String> + Send + Sync>;
+pub type Builder = Box<dyn Fn(&str, &Path) -> Result<AppState, String> + Send + Sync>;
 
 pub struct Auth {
     pub accounts: Accounts,
@@ -69,7 +69,7 @@ impl Auth {
     pub fn open_workspace(&self, name: &str) -> Result<(), String> {
         let mut members = self.members();
         if !members.contains_key(name) {
-            let state = (self.build)(&self.workspace_of(name)).map_err(|e| format!("cannot open the workspace of {name}: {e}"))?;
+            let state = (self.build)(name, &self.workspace_of(name)).map_err(|e| format!("cannot open the workspace of {name}: {e}"))?;
             members.insert(name.to_owned(), web::Data::new(state));
         }
         Ok(())
@@ -98,6 +98,14 @@ impl Auth {
     fn close_workspace(&self, name: &str) {
         if let Some(s) = self.members().remove(name) {
             s.live.shutdown();
+            // Records in the database stay with the account's database user, so a later account
+            // with the same name would get them: remove them (files are set aside below).
+            let reg = s.live.inference();
+            if reg.in_database() {
+                if let Err(e) = reg.clear() {
+                    eprintln!("warning: could not remove the AI connections of {name}: {e}");
+                }
+            }
         }
         let dir = self.workspace_of(name);
         if dir.exists() {
@@ -646,11 +654,12 @@ mod tests {
             settings_token: None,
             no_ai: true,
             cluster: crate::cluster::Cluster::new(None),
+            db: None,
         };
         let root = dir.path().to_owned();
         let (r, s) = (root.clone(), shared.clone());
-        let owner = web::Data::new(web::block(move || workspace::open(&r, &s)).await.unwrap().unwrap());
-        let auth = Auth::new(Accounts::open(&root).unwrap(), &root, owner.clone(), Box::new(move |d: &Path| workspace::open(d, &shared)));
+        let owner = web::Data::new(web::block(move || workspace::open("owner", &r, &s)).await.unwrap().unwrap());
+        let auth = Auth::new(Accounts::open(&root).unwrap(), &root, owner.clone(), Box::new(move |n: &str, d: &Path| workspace::open(n, d, &shared)));
         let app = atest::init_service(App::new().wrap(from_fn(gate)).app_data(web::Data::new(auth.clone())).configure(routes).configure(|c| server::configure(c, owner.clone()))).await;
 
         // One request; gives the status, the JSON body and the session cookie it set.
@@ -754,6 +763,91 @@ mod tests {
     }
 
     #[actix_web::test]
+    async fn each_accounts_ai_connections_are_its_own_in_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_owned();
+        std::fs::write(root.join("master.key"), "07".repeat(32)).unwrap();
+        let mut db = com::db::DbConfig::from_url(&format!("sqlite://{}/ez.db", root.display())).unwrap().normalized().unwrap();
+        db.master_key_file = Some(root.join("master.key").display().to_string());
+        let shared = Shared {
+            checker: Arc::new(ezt_agent::compiler::Checker::new(PathBuf::from("none"), PathBuf::from("none"))),
+            stdlib: String::new(),
+            allowed_hosts: vec![],
+            settings_writable: true,
+            settings_token: None,
+            no_ai: true,
+            cluster: crate::cluster::Cluster::new(None),
+            db: Some(db.clone()),
+        };
+        let deepseek: Value = serde_json::from_str(include_str!("../../../examples/deepseek-connection.json")).unwrap();
+        // Bob kept a connection in files before the database (it moves in when he next signs in).
+        let env: crate::settings::EnvFn = Arc::new(|_: &str| None);
+        ezt_inference::Registry::in_workspace(&root.join(".users").join("bob"), env).import(&deepseek).unwrap();
+
+        let (r, s) = (root.clone(), Shared { db: None, ..shared.clone() });
+        let owner = web::Data::new(web::block(move || workspace::open("owner", &r, &s)).await.unwrap().unwrap());
+        let auth = Auth::new(Accounts::open_in_database(&root, &db).unwrap().0, &root, owner.clone(), Box::new(move |n: &str, d: &Path| workspace::open(n, d, &shared)));
+        let app = atest::init_service(App::new().wrap(from_fn(gate)).app_data(web::Data::new(auth.clone())).configure(routes).configure(|c| server::configure(c, owner.clone()))).await;
+        macro_rules! call {
+            ($method:ident, $path:expr, $cookie:expr, $body:expr) => {{
+                let mut req = atest::TestRequest::$method().uri($path).insert_header((header::HOST, "127.0.0.1:8787")).peer_addr("127.0.0.1:5000".parse().unwrap());
+                let cookie: &Cookie<'static> = $cookie;
+                req = req.cookie(cookie.clone());
+                let body: Option<Value> = $body;
+                if let Some(b) = body {
+                    req = req.set_json(b);
+                }
+                let res = atest::call_service(&app, req.to_request()).await;
+                let status = res.status();
+                let bytes = atest::read_body(res).await;
+                (status, serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null))
+            }};
+        }
+        let sign_in = |user: &str, password: &str| {
+            atest::TestRequest::post().uri("/api/auth/login").insert_header((header::HOST, "127.0.0.1:8787")).peer_addr("127.0.0.1:5000".parse().unwrap()).set_json(json!({ "username": user, "password": password })).to_request()
+        };
+        let setup = atest::TestRequest::post().uri("/api/auth/setup").insert_header((header::HOST, "127.0.0.1:8787")).peer_addr("127.0.0.1:5000".parse().unwrap()).set_json(json!({ "username": "ann", "password": "ann's password" })).to_request();
+        let ann = atest::call_service(&app, setup).await.response().cookies().find(|c| c.name() == COOKIE).unwrap().into_owned();
+        for who in ["bob", "cy"] {
+            assert_eq!(call!(post, "/api/auth/users", &ann, Some(json!({ "username": who, "password": format!("{who}'s password") }))).0, StatusCode::OK);
+        }
+        macro_rules! cookie {
+            ($res:expr) => {
+                $res.response().cookies().find(|c| c.name() == COOKIE).unwrap().into_owned()
+            };
+        }
+        let bob = cookie!(atest::call_service(&app, sign_in("bob", "bob's password")).await);
+        let cy = cookie!(atest::call_service(&app, sign_in("cy", "cy's password")).await);
+
+        // Bob's files moved into the database; his key is saved there, encrypted.
+        let (_, list) = call!(get, "/api/inference/connections", &bob, None);
+        assert!(list["storage"].as_str().unwrap().starts_with("the database"), "{list}");
+        assert_eq!(list["connections"].as_array().unwrap().len(), 1, "{list}");
+        assert!(root.join(".users/bob/.config-store/inference_connection.moved").is_dir());
+        let mut conn = list["connections"][0]["config"].clone();
+        conn["api_key"] = json!("bob-key");
+        let (code, saved) = call!(put, "/api/inference/connections/DeepSeek", &bob, Some(conn));
+        assert_eq!((code, saved["connection"]["key_source"].as_str()), (StatusCode::OK, Some("saved")), "{saved}");
+
+        // Cy and the owner see none of it; Cy's own connection of the same name is separate.
+        let (_, list) = call!(get, "/api/inference/connections", &cy, None);
+        assert!(list["storage"].as_str().unwrap().starts_with("the database") && list["connections"].as_array().unwrap().is_empty(), "{list}");
+        assert!(owner.live.inference().connections().is_empty());
+        assert_eq!(call!(post, "/api/inference/import", &cy, Some(deepseek.clone())).0, StatusCode::OK);
+        let (_, list) = call!(get, "/api/inference/connections", &cy, None);
+        assert_eq!(list["connections"][0]["key_source"], "none", "{list}");
+
+        // Removing Bob removes his connections and key, so a new Bob starts with none.
+        assert_eq!(call!(delete, "/api/auth/users/bob", &ann, None).0, StatusCode::OK);
+        assert_eq!(call!(post, "/api/auth/users", &ann, Some(json!({ "username": "bob", "password": "new bob's password" }))).0, StatusCode::OK);
+        let bob = cookie!(atest::call_service(&app, sign_in("bob", "new bob's password")).await);
+        let (_, list) = call!(get, "/api/inference/connections", &bob, None);
+        assert!(list["connections"].as_array().unwrap().is_empty(), "{list}");
+        let (_, list) = call!(get, "/api/inference/connections", &cy, None);
+        assert_eq!(list["connections"].as_array().unwrap().len(), 1, "{list}");
+    }
+
+    #[actix_web::test]
     async fn people_sign_up_and_reset_a_forgotten_password_by_email() {
         let dir = tempfile::tempdir().unwrap();
         let shared = Shared {
@@ -764,13 +858,14 @@ mod tests {
             settings_token: None,
             no_ai: true,
             cluster: crate::cluster::Cluster::new(None),
+            db: None,
         };
         let root = dir.path().to_owned();
         let (r, s) = (root.clone(), shared.clone());
-        let owner = web::Data::new(web::block(move || workspace::open(&r, &s)).await.unwrap().unwrap());
+        let owner = web::Data::new(web::block(move || workspace::open("owner", &r, &s)).await.unwrap().unwrap());
         // Accounts in the platform database (SQLite here), as on a server.
         let db = com::db::DbConfig::from_url(&format!("sqlite://{}/ez.db", root.display())).unwrap().normalized().unwrap();
-        let auth = Auth::new(Accounts::open_in_database(&root, &db).unwrap().0, &root, owner.clone(), Box::new(move |d: &Path| workspace::open(d, &shared)));
+        let auth = Auth::new(Accounts::open_in_database(&root, &db).unwrap().0, &root, owner.clone(), Box::new(move |n: &str, d: &Path| workspace::open(n, d, &shared)));
         let app = atest::init_service(App::new().wrap(from_fn(gate)).app_data(web::Data::new(auth.clone())).configure(routes).configure(|c| server::configure(c, owner.clone()))).await;
         let set = |key: &str, value: &str| {
             let mut m = serde_json::Map::new();

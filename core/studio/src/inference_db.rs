@@ -3,7 +3,28 @@
 //! The code lives in the inference crate ([`ezt_inference::db`]) so the job server and
 //! `ezt-agent` use the same connections; Studio uses it from here.
 
-pub use ezt_inference::db::{open_registry, register_kinds, registry, DbAnswers, DbInference};
+pub use ezt_inference::db::{open_registry, open_registry_for, register_kinds, registry, DbAnswers, DbInference};
+
+use com::db::{DbConfig, User};
+
+/// The database user that stands for a Studio account that is not the owner: the same one the
+/// cluster uses for that account's bots (found by [`crate::cluster_access::email_of`]), created if
+/// there is none yet. Its id says whose AI records and keys are whose.
+pub fn owner_id(cfg: &DbConfig, account: &str) -> Result<u32, String> {
+    let email = crate::cluster_access::email_of(account);
+    let mut db = com::db::open(cfg).map_err(|e| e.to_string())?;
+    let find = |db: &mut dyn com::db::Store| -> Result<Option<u32>, String> {
+        Ok(User::download_all(db).map_err(|e| e.to_string())?.values().find(|u| u.email() == email).map(User::id))
+    };
+    if let Some(id) = find(db.as_mut())? {
+        return Ok(id);
+    }
+    match User::new(account.to_owned(), None, email.clone(), String::new(), None).upload(db.as_mut()) {
+        Ok(u) => Ok(u.id()),
+        // Another process (the cluster) may have just added it: the email is unique.
+        Err(e) => find(db.as_mut())?.ok_or_else(|| format!("cannot add the database user for {account}: {e}")),
+    }
+}
 
 #[cfg(test)]
 mod tests {

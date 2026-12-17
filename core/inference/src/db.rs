@@ -47,6 +47,56 @@ impl DbInference {
         Ok(Self::new(db, vault, cfg.to_url(), com::db::vault::no_key_help(&cfg)))
     }
 
+    /// One owner's records and keys: 0 is the admin (Studio's owner account, whose connections
+    /// the job servers use), any other number a user's id. Each owner sees only their own.
+    pub fn open_for(cfg: &DbConfig, owner: u32) -> Result<Self, String> {
+        let this = Self::open(cfg)?;
+        lock(&this.db).set_owner(owner).map_err(|e| e.to_string())?;
+        Ok(this)
+    }
+
+    /// Moves the AI records and keys a workspace kept as files (before a database was set up)
+    /// into this database, if it holds none yet for this owner. The files are kept, renamed to
+    /// `*.moved`, so nothing is lost. Without a master key nothing moves (the keys could not be
+    /// saved), and the files are left as they are. Returns how many records moved.
+    pub fn move_files(&self, workspace: &Path) -> Result<usize, String> {
+        use crate::store::{DocumentStore, FileSecrets};
+        let root = workspace.join(".config-store");
+        let files = DocumentStore::new(&root);
+        let mut records = vec![];
+        for kind in [PROVIDER, CONNECTION] {
+            records.extend(files.list(kind)?.into_iter().map(|(name, body)| (kind, name, body)));
+        }
+        if records.is_empty() || self.vault.is_none() {
+            return Ok(0);
+        }
+        if !ConfigStore::list(self, PROVIDER)?.is_empty() || !ConfigStore::list(self, CONNECTION)?.is_empty() {
+            return Ok(0);
+        }
+        let keys = FileSecrets::new(&workspace.join(".secrets"));
+        // Providers first: a connection is checked against its provider when it is saved.
+        for (kind, name, body) in &records {
+            if let Some(id) = body.get("api_key").and_then(|v| v.get("$secret")).and_then(Value::as_str) {
+                if let Some(key) = keys.get(id) {
+                    SecretStore::put(self, id, &key)?;
+                }
+            }
+            ConfigStore::put(self, kind, name, body).map_err(|e| format!("{kind} `{name}`: {e}"))?;
+        }
+        for kind in [PROVIDER, CONNECTION] {
+            let dir = root.join(kind);
+            if dir.is_dir() {
+                std::fs::rename(&dir, root.join(format!("{kind}.moved"))).map_err(|e| format!("moved, but cannot rename {}: {e}", dir.display()))?;
+            }
+        }
+        for (_, _, body) in &records {
+            if let Some(id) = body.get("api_key").and_then(|v| v.get("$secret")).and_then(Value::as_str) {
+                SecretStore::delete(&FileSecrets::new(&workspace.join(".secrets")), id);
+            }
+        }
+        Ok(records.len())
+    }
+
     pub fn new(db: Box<dyn Store>, vault: Option<Vault>, place: String, no_key: String) -> Self {
         DbInference { db: Arc::new(Mutex::new(db)), vault, place, no_key }
     }
@@ -190,12 +240,28 @@ pub fn open_registry(
     db: Option<&DbConfig>,
     env: crate::registry::EnvFn,
 ) -> Result<(Registry, Option<Arc<DbInference>>), String> {
+    open_registry_for(workspace, db, 0, env)
+}
+
+/// [`open_registry`] for one owner of the database (0: the admin). With a database, AI records
+/// the workspace kept as files are moved into it first (see [`DbInference::move_files`]).
+pub fn open_registry_for(
+    workspace: &Path,
+    db: Option<&DbConfig>,
+    owner: u32,
+    env: crate::registry::EnvFn,
+) -> Result<(Registry, Option<Arc<DbInference>>), String> {
     register_kinds();
     match db {
         Some(cfg) => {
             let store = Arc::new(
-                DbInference::open(cfg).map_err(|e| format!("cannot keep AI connections in the database {}: {e}", cfg.to_url()))?,
+                DbInference::open_for(cfg, owner).map_err(|e| format!("cannot keep AI connections in the database {}: {e}", cfg.to_url()))?,
             );
+            match store.move_files(workspace) {
+                Ok(0) => {}
+                Ok(n) => eprintln!("moved {n} AI record(s) from {} into the database", workspace.join(".config-store").display()),
+                Err(e) => eprintln!("warning: could not move the AI records in {} into the database: {e}", workspace.join(".config-store").display()),
+            }
             Ok((Registry::new(store.clone(), store.clone(), env), Some(store)))
         }
         None => Ok((Registry::in_workspace(workspace, env), None)),
@@ -217,6 +283,84 @@ mod tests {
         let url = format!("sqlite://{}/ez.db", dir.display());
         let cfg = DbConfig::from_url(&url).unwrap().normalized().unwrap();
         DbInference::new(com::db::open(&cfg).unwrap(), None, url, "set a master key".into())
+    }
+
+    /// A SQLite database with a master key in a file, as `cfg`.
+    fn keyed(dir: &Path) -> DbConfig {
+        let key = dir.join("master.key");
+        std::fs::write(&key, "07".repeat(32)).unwrap();
+        let mut cfg = DbConfig::from_url(&format!("sqlite://{}/ez.db", dir.display())).unwrap().normalized().unwrap();
+        cfg.master_key_file = Some(key.display().to_string());
+        cfg
+    }
+
+    #[test]
+    fn each_owner_has_their_own_connections_and_keys() {
+        register_kinds();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = keyed(dir.path());
+        let doc: Value = serde_json::from_str(crate::DEEPSEEK_EXAMPLE).unwrap();
+        let env: crate::registry::EnvFn = Arc::new(|_: &str| None);
+        let reg = |owner: u32| open_registry_for(&dir.path().join(format!("ws{owner}")), Some(&cfg), owner, env.clone()).unwrap().0;
+        let (admin, ann, bob) = (reg(0), reg(5), reg(6));
+        ann.import(&doc).unwrap();
+        let c = ann.connections().pop().unwrap();
+        ann.save(&c, Some("ann-key"), false).unwrap();
+        assert!(ann.in_database());
+        assert_eq!(ann.view(&c)["key_source"], "saved");
+        // Nobody else sees Ann's connection, and Bob's own of the same name has no key.
+        assert!(admin.connections().is_empty() && bob.connections().is_empty());
+        bob.import(&doc).unwrap();
+        assert_eq!(bob.view(&c)["key_source"], "none");
+        // Reopened, Ann's is still there with its key; cleared, it is gone with its key.
+        assert_eq!(reg(5).view(&c)["key_source"], "saved");
+        assert_eq!(ann.clear().unwrap(), 2);
+        assert!(reg(5).connections().is_empty());
+        ann.import(&doc).unwrap();
+        assert_eq!(ann.view(&c)["key_source"], "none", "the old key went with the connection");
+        assert_eq!(bob.connections().len(), 1);
+    }
+
+    #[test]
+    fn a_workspaces_files_move_into_the_database_once() {
+        register_kinds();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = keyed(dir.path());
+        let ws = dir.path().join("ws");
+        let doc: Value = serde_json::from_str(crate::DEEPSEEK_EXAMPLE).unwrap();
+        let env: crate::registry::EnvFn = Arc::new(|_: &str| None);
+        let files = Registry::in_workspace(&ws, env.clone());
+        files.import(&doc).unwrap();
+        let c = files.connections().pop().unwrap();
+        files.save(&c, Some("file-key"), false).unwrap();
+        assert!(!files.in_database());
+
+        let db = open_registry_for(&ws, Some(&cfg), 9, env.clone()).unwrap().0;
+        assert_eq!(db.view(&c)["key_source"], "saved");
+        assert_eq!(db.providers().0.len(), 1);
+        // The files are set aside, and the key file is gone.
+        assert!(ws.join(".config-store/inference_connection.moved").is_dir());
+        assert!(!ws.join(".config-store/inference_connection").exists());
+        assert!(Registry::in_workspace(&ws, env.clone()).connections().is_empty());
+        assert!(!ws.join(".secrets/inference--DeepSeek--api_key.json").exists());
+
+        // Nothing moves into a database that already has records for that owner.
+        let other = dir.path().join("ws2");
+        let f2 = Registry::in_workspace(&other, env.clone());
+        f2.import(&doc).unwrap();
+        let again = open_registry_for(&other, Some(&cfg), 9, env.clone()).unwrap().0;
+        assert_eq!(again.connections().len(), 1);
+        assert!(other.join(".config-store/inference_connection").is_dir(), "left as it was");
+
+        // Without a master key nothing moves.
+        let plain = DbConfig::from_url(&format!("sqlite://{}/ez.db", dir.path().display())).unwrap().normalized().unwrap();
+        if std::env::var("EZTRADING_MASTER_KEY").is_err() {
+            let third = dir.path().join("ws3");
+            Registry::in_workspace(&third, env.clone()).import(&doc).unwrap();
+            let r = open_registry_for(&third, Some(&plain), 11, env).unwrap().0;
+            assert!(r.connections().is_empty());
+            assert!(third.join(".config-store/inference_connection").is_dir());
+        }
     }
 
     #[test]

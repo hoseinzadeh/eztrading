@@ -144,7 +144,7 @@ impl Settings {
 /// one), with the assistant's own options on top.
 pub fn model(reg: &ezt_inference::Registry, s: &Settings) -> Result<std::sync::Arc<dyn ezt_inference::ChatModel>, String> {
     reg.chat_model(s.connection.trim(), &s.chat_options()).map_err(|e| match e {
-        ezt_inference::AiError::NoConnection(_) => format!("{e}. Set one up under AI connections in Studio's Settings, or import one from a JSON file (see docs/inference.md)."),
+        ezt_inference::AiError::NoConnection(_) => format!("{e}. Add one under AI connections in the AI section of Studio's Settings, or import one from a JSON file (see docs/inference.md)."),
         other => other.to_string(),
     })
 }
@@ -165,10 +165,10 @@ pub fn schema() -> Value {
     let d = Settings::default();
     json!({
         "section": "assistant",
-        "title": "AI assistant",
+        "title": "Strategy assistant",
         "help": "The assistant that writes, fixes and explains strategies. It uses one of the AI connections; any provider whose mapping has a `chat` section works. Changes apply to the next request.",
         "fields": [
-            {"key": "connection", "label": "AI connection", "kind": "text", "default": "", "help": "The name of one of the AI connections. Empty uses the default one."},
+            {"key": "connection", "label": "AI connection", "kind": "text", "default": "", "help": "One of the AI connections above. Empty uses the default one."},
             {"key": "model", "label": "Model", "kind": "text", "default": "", "help": "Leave empty to use the connection's model."},
             {"key": "max_tokens", "label": "Longest answer per turn (tokens)", "kind": "integer", "default": d.max_tokens, "min": 256, "max": 1000000},
             {"key": "temperature", "label": "Temperature", "kind": "number", "min": 0.0, "max": 2.0, "help": "Leave empty to use the model's own; some models accept none."},

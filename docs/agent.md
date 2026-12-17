@@ -90,7 +90,7 @@ database.
 
 The assistant's settings are described once, in `core/agent/src/settings.rs`
 (`schema()` and `Settings::from_json`). Studio registers that description as
-the **AI assistant** section of its Settings page and stores the values with its
+the **Strategy assistant** part of the **AI** section of its Settings page and stores the values with its
 other settings, in the database when it has one. On the command line, each
 option below sets its value for one run; nothing names a provider or a model by
 default.

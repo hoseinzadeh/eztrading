@@ -169,12 +169,18 @@ one), share the connection's key, address and rate and cost limits, and wait up
 to `rate_wait_secs` for a free slot when the per-minute limit is reached. The
 question-size limit (`max_prompt_chars`) does not apply to them, since their
 requests carry the language reference; their own size limits are in the
-assistant settings (the AI assistant section of Studio's Settings page). See [ezt-agent](agent.md#choosing-the-provider-and-model).
+assistant settings (Strategy assistant, in the AI section of Studio's Settings page). See [ezt-agent](agent.md#choosing-the-provider-and-model).
 
 ## The settings page
 
-Studio's **Settings** page has an **AI connections** section, right after the
-AI assistant section. It lists:
+Studio's **Settings** page has one **AI** section. Each account has its own
+connections, providers and keys, and sees no one else's. With a database
+(`--db-url`), every account's are kept there, keys encrypted with the master
+key: the owner's as the admin's (the ones the job servers use), anyone else's
+under the database user the cluster also uses for that account. Records an
+account kept as files before are moved in when it is opened (the files are
+kept as `*.moved`), and removing an account removes its connections and keys.
+The section lists:
 
 * **Connections**: provider, model, server, where the key comes from, whether
   it is ready, today's usage and the daily cost limit, with **Test**, **Edit**
@@ -182,6 +188,10 @@ AI assistant section. It lists:
   fields. Under the key box the form says which host the key will be sent to.
   **Test** in the form asks one short question with the values in the form,
   before anything is saved.
+* **Strategy assistant**: the assistant's own settings: which connection it
+  uses (picked from the list; empty uses the default connection), a model
+  override, reasoning effort, timeouts, turns per task and size limits, with
+  **Save**.
 * **Providers**: the mappings, with **Edit**, **Copy** and **Remove** (a
   mapping in use can't be removed), **Add provider** and **Import JSON…**. The
   provider form has the name, address, path, key environment variable and
