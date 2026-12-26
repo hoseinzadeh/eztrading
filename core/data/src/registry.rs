@@ -328,19 +328,24 @@ impl Registry {
             Ok(s) => s,
             Err(e) => return fail(e.message),
         };
+        let sizes: Vec<_> = src.spec().native_sizes().into_iter().filter(|s| src.spec().history_for(s).is_some()).collect();
+        let daily = crate::BarSize::parse("1day").filter(|d| sizes.contains(d));
+        let mut without_quotes = "";
         if src.spec().quote.is_some() {
-            return match src.quote(symbol) {
-                Ok(q) => TestResult { ok: true, message: format!("{symbol}: {}", q.price().unwrap_or_default()), price: q.price(), bars: None, last_bar: q.time },
-                Err(e) => fail(e.message),
-            };
+            match src.quote(symbol) {
+                Ok(q) => return TestResult { ok: true, message: format!("{symbol}: {}", q.price().unwrap_or_default()), price: q.price(), bars: None, last_bar: q.time },
+                // Free plans often have daily history and no live quotes: say so instead of failing.
+                Err(e) if e.kind == source::ErrorKind::Auth && daily.is_some() => without_quotes = ". This key can load history but was refused live quotes",
+                Err(e) => return fail(e.message),
+            }
         }
-        let Some(size) = src.spec().native_sizes().into_iter().find(|s| src.spec().history_for(s).is_some()) else {
+        let Some(size) = daily.filter(|_| !without_quotes.is_empty()).or(sizes.first().copied()) else {
             return TestResult { ok: true, message: "only streams prices; nothing to fetch".into(), price: None, bars: None, last_bar: None };
         };
         match src.latest(symbol, &size, 5, now) {
             Ok(h) => TestResult {
                 ok: !h.bars.is_empty(),
-                message: format!("{symbol}: {} {size} bar(s)", h.bars.len()),
+                message: format!("{symbol}: {} {size} bar(s){}", h.bars.len(), if h.bars.is_empty() { "" } else { without_quotes }),
                 price: h.bars.last().map(|b| b.close),
                 bars: Some(h.bars.len()),
                 last_bar: h.bars.last().map(|b| b.time),

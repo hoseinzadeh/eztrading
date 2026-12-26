@@ -1,0 +1,11 @@
+{
+  "id": "coinbase",
+  "group": "data",
+  "name": "Coinbase",
+  "about": "Crypto, with a live stream. No key",
+  "steps": [
+    "Press Connect. Public prices need no account and no key."
+  ],
+  "note": "Prices only, from Coinbase Exchange. Write symbols like BTC/USD. Long ranges of small bars load 300 bars at a time.",
+  "test_symbol": "BTC/USD"
+}

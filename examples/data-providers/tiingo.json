@@ -1,0 +1,138 @@
+{
+  "format": "eztrading-config",
+  "version": 1,
+  "configs": [
+    {
+      "kind": "data_provider",
+      "name": "tiingo",
+      "body": {
+        "name": "tiingo",
+        "description": "Tiingo: US stocks and funds. Long end-of-day history, and intraday bars and prices from the IEX exchange.",
+        "docs_url": "https://www.tiingo.com/documentation/general/connecting",
+        "base_url": "https://api.tiingo.com",
+        "base_url_env": [
+          "TIINGO_API_URL"
+        ],
+        "keys": [
+          {
+            "name": "TIINGO_TOKEN",
+            "label": "API token",
+            "help": "From the API token page of your Tiingo account."
+          }
+        ],
+        "headers": {
+          "Authorization": "Token ${TIINGO_TOKEN}"
+        },
+        "time_zone": "UTC",
+        "bar_sizes": {
+          "1min": "1min",
+          "5min": "5min",
+          "15min": "15min",
+          "30min": "30min",
+          "1day": "daily"
+        },
+        "errors": {
+          "message": "detail"
+        },
+        "history": [
+          {
+            "bar_sizes": [
+              "1day"
+            ],
+            "path": "/tiingo/daily/{symbol}/prices",
+            "query": {
+              "startDate": "{start}",
+              "endDate": "{end}",
+              "resampleFreq": "{bar_size}"
+            },
+            "time_format": "%Y-%m-%d",
+            "map": {
+              "time": "date",
+              "time_format": "utc_date",
+              "open": "adjOpen",
+              "high": "adjHigh",
+              "low": "adjLow",
+              "close": "adjClose",
+              "volume": "adjVolume"
+            }
+          },
+          {
+            "bar_sizes": [
+              "1min"
+            ],
+            "path": "/iex/{symbol}/prices",
+            "query": {
+              "startDate": "{start}",
+              "endDate": "{end}",
+              "resampleFreq": "{bar_size}",
+              "columns": "open,high,low,close,volume"
+            },
+            "time_format": "%Y-%m-%d",
+            "window_days": 7,
+            "map": {
+              "time": "date",
+              "open": "open",
+              "high": "high",
+              "low": "low",
+              "close": "close",
+              "volume": "volume"
+            }
+          },
+          {
+            "bar_sizes": [
+              "5min"
+            ],
+            "path": "/iex/{symbol}/prices",
+            "query": {
+              "startDate": "{start}",
+              "endDate": "{end}",
+              "resampleFreq": "{bar_size}",
+              "columns": "open,high,low,close,volume"
+            },
+            "time_format": "%Y-%m-%d",
+            "window_days": 28,
+            "map": {
+              "time": "date",
+              "open": "open",
+              "high": "high",
+              "low": "low",
+              "close": "close",
+              "volume": "volume"
+            }
+          },
+          {
+            "bar_sizes": [
+              "15min",
+              "30min"
+            ],
+            "path": "/iex/{symbol}/prices",
+            "query": {
+              "startDate": "{start}",
+              "endDate": "{end}",
+              "resampleFreq": "{bar_size}",
+              "columns": "open,high,low,close,volume"
+            },
+            "time_format": "%Y-%m-%d",
+            "window_days": 84,
+            "map": {
+              "time": "date",
+              "open": "open",
+              "high": "high",
+              "low": "low",
+              "close": "close",
+              "volume": "volume"
+            }
+          }
+        ],
+        "quote": {
+          "path": "/iex/{symbol}",
+          "map": {
+            "last": "tngoLast|last",
+            "time": "timestamp"
+          },
+          "poll_secs": 120
+        }
+      }
+    }
+  ]
+}

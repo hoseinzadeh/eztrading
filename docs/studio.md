@@ -111,7 +111,7 @@ The **Backtest** tab runs the strategy on price data and shows the result.
 ### History from a data provider
 
 Choose **Real history** as the prices to backtest on a provider's real bars:
-any provider you added under **Settings → Market data** (Twelve Data, Tradier or a
+any provider you added under **Settings → Market data** (Twelve Data, Alpaca, Coinbase and others, or a
 mapping of your own, see [data-providers.md](data-providers.md)), with the keys
 you set for it there. Nothing is built in.
 
@@ -393,17 +393,19 @@ no password reset.
 ## One-click services
 
 **Settings** has a button for each well-known service: AI services under **AI**,
-brokers under **Brokerage**, and databases under **Database** (the owner only). A
+brokers under **Brokerage**, data providers under **Market data**, and databases under **Database** (the owner only). A
 press opens the ordinary form, filled in from a setup file, with short steps
 beside it and a link to the page where the service gives out keys. The press
 alone connects nothing: you paste your own key, press **Test**, then **Save**, and
-the records are yours like any others.
+the records are yours like any others. For market data, one press of **Connect**
+saves the key and tests it, and Coinbase and Binance.US need no key.
 
-* The setup files are in `examples/` (`connections/`, `brokers/` and
+* The setup files are in `examples/` (`connections/`, `brokers/`, `data-providers/` and
   `deepseek-connection.json`), in the same format as an import file, and hold no
   keys. The steps are in `core/studio/gallery/<id>.json`.
 * If you already have a provider or broker mapping with the same name and
-  different contents, yours is kept and the new one is saved as `name-2`.
+  different contents, yours is kept and the new one is saved as `name-2`. For
+  market data, the button uses yours.
 * Pressing the button of a service you already connected opens your connection,
   with its saved key left alone.
 * A service shows its logo only where its owner's brand rules allow this use

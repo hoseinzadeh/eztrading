@@ -122,8 +122,11 @@ pub struct MarketInfo {
     pub closes_at: Option<i64>,
 }
 
-/// Most pages fetched for one history request.
-const MAX_PAGES: usize = 200;
+/// Most requests made for one history call. A range that needs more is refused rather than cut short.
+const MAX_REQUESTS: usize = 500;
+
+/// How often a "too many requests" answer is waited out (`rate_limit_wait_ms`).
+const RATE_LIMIT_WAITS: usize = 5;
 
 pub struct Source {
     spec: Spec,
@@ -403,9 +406,11 @@ impl Source {
             }
             None => None,
         };
-        let attempts = if method == Method::GET { 2 } else { 1 };
+        let mut attempts = if method == Method::GET { 2 } else { 1 };
+        let mut waits = self.spec.rate_limit_wait_ms.map_or(0, |_| RATE_LIMIT_WAITS);
         let mut last = Error::new(ErrorKind::Network, "no attempt made");
-        for _ in 0..attempts {
+        while attempts > 0 {
+            attempts -= 1;
             self.throttle();
             let client = if self.public_only { self.public_client(&url)? } else { self.client()? };
             let mut rq = client.request(method.clone(), &url);
@@ -423,6 +428,12 @@ impl Source {
                 }
             };
             let status = resp.status();
+            if status.as_u16() == 429 && waits > 0 {
+                waits -= 1;
+                attempts += 1;
+                std::thread::sleep(Duration::from_millis(self.spec.rate_limit_wait_ms.unwrap_or(0).min(60_000)));
+                continue;
+            }
             let txt = resp.text().unwrap_or_default();
             let parsed: Option<Value> = serde_json::from_str(&txt).ok();
             if let (Some(v), Some(cond)) = (&parsed, self.spec.errors.no_data.as_deref()) {
@@ -542,24 +553,60 @@ impl Source {
         Ok(quote)
     }
 
-    /// Native bars in `[start, end]` from one endpoint, page by page.
-    fn fetch_native(&self, ep: &HistoryEndpoint, size: &BarSize, symbol: &str, start: i64, end: i64) -> Result<History> {
+    /// Native bars in `[start, end]` from one endpoint. A range longer than the API allows is asked
+    /// for in pieces, the newest first; with `enough`, stops once that many bars are in.
+    fn fetch_native(&self, ep: &HistoryEndpoint, size: &BarSize, symbol: &str, start: i64, end: i64, enough: Option<usize>) -> Result<History> {
+        let by_bars = ep.window_bars.map(|n| size.secs().saturating_mul(n.into()));
+        let by_days = ep.window_days.map(|d| i64::from(d) * 86_400);
+        let window = by_bars.into_iter().chain(by_days).min();
+        let mut h = History::default();
+        let mut requests = 0;
+        let Some(window) = window else {
+            self.fetch_range(ep, size, symbol, (start, end), &mut requests, &mut h)?;
+            return Ok(h);
+        };
+        if enough.is_none() && end.saturating_sub(start) / window >= MAX_REQUESTS as i64 {
+            return Err(self.too_long());
+        }
+        let mut hi = end;
+        while hi >= start {
+            let lo = start.max(hi.saturating_sub(window - 1));
+            let later = std::mem::take(&mut h.bars);
+            self.fetch_range(ep, size, symbol, (lo, hi), &mut requests, &mut h)?;
+            h.bars.extend(later);
+            if enough.is_some_and(|n| h.bars.len() >= n) {
+                break;
+            }
+            hi = lo - 1;
+        }
+        Ok(h)
+    }
+
+    fn too_long(&self) -> Error {
+        Error::config(format!("{}: that range needs more than {MAX_REQUESTS} requests; use a shorter range or larger bars", self.spec.name))
+    }
+
+    /// Bars of one range the API accepts, page by page, put into `out` (whose `bars` are empty).
+    fn fetch_range(&self, ep: &HistoryEndpoint, size: &BarSize, symbol: &str, (start, end): (i64, i64), requests: &mut usize, out: &mut History) -> Result<()> {
         let api_size = self.spec.api_size(size).ok_or_else(|| Error::config(format!("{size} is not in bar_sizes")))?;
         let fmt = ep.time_format.as_deref();
-        let mut out: BTreeMap<i64, Bar> = BTreeMap::new();
-        let mut meta = BTreeMap::new();
+        let mut bars: BTreeMap<i64, Bar> = BTreeMap::new();
         let (mut lo, mut hi) = (start, end);
-        for _ in 0..MAX_PAGES {
+        loop {
+            *requests += 1;
+            if *requests > MAX_REQUESTS {
+                return Err(self.too_long());
+            }
             let mut vars = self.sym_vars(symbol);
             vars.insert("bar_size", api_size.to_owned());
             vars.insert("start", time::format(lo, fmt, self.tz));
             vars.insert("end", time::format(hi, fmt, self.tz));
             vars.insert("limit", ep.limit.map(|l| l.to_string()).unwrap_or_default());
             let v = self.call(&ep.request, &vars)?;
-            if meta.is_empty() {
+            if out.meta.is_empty() {
                 for (k, p) in &ep.meta {
                     if let Some(t) = pick(&v, p).and_then(text) {
-                        meta.insert(k.clone(), t);
+                        out.meta.insert(k.clone(), t);
                     }
                 }
             }
@@ -568,14 +615,17 @@ impl Source {
             let mut page: Vec<Bar> = rows.iter().filter_map(|r| self.bar(ep, r)).collect();
             page.sort_by_key(|b| b.time);
             let (first, last) = (page.first().map(|b| b.time), page.last().map(|b| b.time));
-            let before = out.len();
+            let before = bars.len();
             for b in page {
                 if b.time >= start && b.time <= end {
-                    out.insert(b.time, b);
+                    bars.insert(b.time, b);
                 }
             }
-            let full = ep.limit.map(|l| n >= l as usize).unwrap_or(false);
-            if !full || out.len() == before {
+            let more = match &ep.more {
+                Some(cond) => matches(&v, cond),
+                None => ep.limit.is_some_and(|l| n >= l as usize),
+            };
+            if !more || bars.len() == before {
                 break;
             }
             match (ep.page, first, last) {
@@ -584,7 +634,8 @@ impl Source {
                 _ => break,
             }
         }
-        Ok(History { bars: out.into_values().collect(), meta })
+        out.bars = bars.into_values().collect();
+        Ok(())
     }
 
     fn bar(&self, ep: &HistoryEndpoint, row: &Value) -> Option<Bar> {
@@ -592,13 +643,14 @@ impl Source {
         let f = |p: &Option<String>| p.as_deref().and_then(|p| pick(row, p)).and_then(number);
         let close = pick(row, &m.close).and_then(number)?;
         let time = time::parse(pick(row, &m.time)?, m.time_format.as_deref(), self.tz)?;
+        let scale = f(&m.adjusted_close).filter(|a| *a > 0.0 && close > 0.0).map_or(1.0, |a| a / close);
         let open = f(&m.open).unwrap_or(close);
         Some(Bar {
             time,
-            open,
-            high: f(&m.high).unwrap_or(open.max(close)),
-            low: f(&m.low).unwrap_or(open.min(close)),
-            close,
+            open: open * scale,
+            high: f(&m.high).unwrap_or(open.max(close)) * scale,
+            low: f(&m.low).unwrap_or(open.min(close)) * scale,
+            close: close * scale,
             volume: f(&m.volume).unwrap_or(0.0),
         })
     }
@@ -606,16 +658,23 @@ impl Source {
     /// Bars of `size` whose start is in `[start, end]`, oldest first. Sizes the API does not
     /// serve are built from the largest native size that divides them.
     pub fn history(&self, symbol: &str, size: &BarSize, start: i64, end: i64) -> Result<History> {
+        self.history_upto(symbol, size, start, end, None)
+    }
+
+    /// `history`, or only its last `enough` bars where the API is asked in pieces.
+    fn history_upto(&self, symbol: &str, size: &BarSize, start: i64, end: i64, enough: Option<usize>) -> Result<History> {
         let native = self.spec.plan(size).ok_or_else(|| {
             let have = self.spec.native_sizes().iter().map(|b| b.to_string()).collect::<Vec<_>>().join(", ");
             Error::config(format!("{} cannot provide {size} bars (it serves: {})", self.spec.name, if have.is_empty() { "none".into() } else { have }))
         })?;
         let ep = self.spec.history_for(&native).expect("planned");
         if native == *size {
-            return self.fetch_native(ep, size, symbol, start, end);
+            return self.fetch_native(ep, size, symbol, start, end, enough);
         }
         let from = size.floor(start);
-        let h = self.fetch_native(ep, &native, symbol, from, end)?;
+        // One more than asked for: the oldest may be missing its first part.
+        let parts = (size.secs() / native.secs().max(1)) as usize + 1;
+        let h = self.fetch_native(ep, &native, symbol, from, end, enough.map(|n| (n + 1) * parts))?;
         let bars = crate::resample::merge(&h.bars, size).into_iter().filter(|b| b.time >= start && b.time <= end).collect();
         Ok(History { bars, meta: h.meta })
     }
@@ -625,7 +684,7 @@ impl Source {
         let span = size.secs() * (n.max(1) as i64 + 1);
         // Leave room for nights and weekends on intraday sizes.
         let pad = if size.secs() < 86_400 { 4 * 86_400 } else { 0 };
-        let mut h = self.history(symbol, size, size.floor(now - span - pad), now)?;
+        let mut h = self.history_upto(symbol, size, size.floor(now - span - pad), now, Some(n))?;
         let keep = h.bars.len().saturating_sub(n);
         h.bars.drain(..keep);
         Ok(h)

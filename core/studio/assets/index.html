@@ -432,12 +432,13 @@
     <div id="set-body"></div>
     <div id="set-data" hidden>
       <h2>Market data</h2>
-      <p class="hint">Where real prices come from, for backtests and running strategies. Connect a service and paste its key.</p>
+      <p class="hint">Where real prices come from, for backtests and running strategies.</p>
       <div id="data-where-row" class="row" hidden><label>Providers on <select id="data-where"><option value="local">This computer</option><option value="cluster">Cluster</option></select></label></div>
       <p id="data-where-note" class="hint" hidden></p>
       <ul id="data-list" class="broker-list"></ul>
-      <div class="row"><button type="button" id="data-import" class="btn primary">Import a connection file…</button><button type="button" id="data-add" class="btn">Write one by hand</button></div>
-      <p class="hint">A connection file describes one service's API as JSON. The project's <code>examples/data-providers/</code> folder has some, and docs/data-providers.md explains the format. Keys are encrypted when Studio keeps them in its database.</p>
+      <div id="data-services"></div>
+      <div class="row other-ways"><span id="data-else" class="muted" hidden>Something else?</span><button type="button" id="data-import" class="btn">Import a file…</button><button type="button" id="data-add" class="btn">Write one by hand</button></div>
+      <p class="hint">Any other service works too, once a JSON file describes its API. docs/data-providers.md explains how.</p>
     </div>
     <div id="set-notify" hidden>
       <h2>Notifications</h2>
@@ -514,6 +515,19 @@
     <ul id="cn-steps" class="bt-steps"></ul>
     <div id="cn-error" class="error-box" hidden></div>
     <div class="row"><button type="submit" id="cn-save" class="btn primary">Save</button><button type="button" id="cn-test" class="btn">Test</button><button type="button" id="cn-cancel" class="btn">Cancel</button></div>
+  </form>
+</div>
+
+<div id="ds-modal" class="modal" hidden>
+  <form id="ds-form" class="modal-box wide" autocomplete="off">
+    <h2 id="ds-title">Connect market data</h2>
+    <div id="ds-guide" class="guide" hidden></div>
+    <p id="ds-shared" class="hint" hidden>The cluster's admin shared this one with you, so you need no key of your own.</p>
+    <div id="ds-fields" class="set-fields"></div>
+    <div class="grid"><label>Symbol to test with <input id="ds-symbol" maxlength="40" required spellcheck="false"></label></div>
+    <ul id="ds-steps" class="bt-steps"></ul>
+    <div id="ds-error" class="error-box" hidden></div>
+    <div class="row"><button type="submit" id="ds-save" class="btn primary">Connect</button><button type="button" id="ds-close" class="btn">Cancel</button></div>
   </form>
 </div>
 

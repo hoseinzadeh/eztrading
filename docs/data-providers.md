@@ -5,22 +5,49 @@ data API (where it is, which keys it needs, how to ask for bars and quotes, and
 where the numbers are in its replies). One generic engine (`core/data`) runs
 every mapping, so adding a provider is writing a file, not code.
 
-Nothing is built in. Every provider is a record you add yourself, either by
-importing its mapping as a JSON file or by writing it in the dashboard. Two
-examples you can import or adapt are in `examples/data-providers/`; nothing loads
-them automatically:
+Nothing is built in. Every provider is a record you add yourself: with one of the
+buttons in Studio's **Settings → Market data**, by importing its mapping as a JSON
+file, or by writing it in the dashboard. A button imports one of the examples in
+`examples/data-providers/` when you press **Connect**; nothing loads them
+automatically:
 
 | Example | History | Live prices | Key |
 | --- | --- | --- | --- |
 | `twelvedata.json` | 1min to 1month (`/time_series`) | WebSocket stream; `/price` quotes | `TWELVEDATA_API_KEY` |
+| `alpaca.json` | 1min to 1h, 1day (`/v2/stocks/{symbol}/bars`) | WebSocket stream of trades; latest trade | `ALPACA_KEY_ID`, `ALPACA_SECRET_KEY` |
 | `tradier.json` | 1/5/15min (`/v1/markets/timesales`), 1day/1week/1month (`/v1/markets/history`) | polled quotes (`/v1/markets/quotes`) | `TRADIER_TOKEN` |
+| `massive.json` | 1min to 1h, 1day (`/v2/aggs`) | polled snapshot (paid plans) | `MASSIVE_API_KEY` |
+| `tiingo.json` | 1min to 30min (`/iex`), 1day (`/tiingo/daily`) | polled quotes (`/iex`) | `TIINGO_TOKEN` |
+| `eodhd.json` | 1/5min, 1h (`/intraday`, paid plans), 1day (`/eod`) | polled delayed quotes (`/real-time`) | `EODHD_API_TOKEN` |
+| `coinbase.json` | 1/5/15min, 1h, 6h, 1day (`/products/{symbol}/candles`) | WebSocket stream; ticker | none |
+| `binanceus.json` | 1min to 12h, 1day (`/api/v3/klines`) | polled price | none |
 
-The Tradier example points at the sandbox (`https://sandbox.tradier.com`), whose
-data is delayed by 15 minutes. For real-time data set its API address to
-`https://api.tradier.com` and enter your production token.
+All eight are tested only against local stand-ins
+(`core/data/tests/providers.rs`), **not against the real services**. What each
+plan includes is from the providers' own pages in December 2026, and may change.
 
-Both examples are tested only against local stand-ins
-(`core/data/tests/providers.rs`), **not against the real services**.
+* **Alpaca**: on the free plan, bars under a day and live prices come from the
+  IEX exchange alone, a small part of all trades. With a paid data plan, change
+  `feed` to `sip` in the mapping and `/v2/iex` to `/v2/sip` in the stream's
+  address. Daily bars cover the whole market.
+* **Tradier**: the example points at the sandbox (`https://sandbox.tradier.com`),
+  whose data is delayed by 15 minutes. For real-time data set its API address to
+  `https://api.tradier.com` and enter your production token.
+* **Massive** (formerly Polygon.io): the free plan has two years of end-of-day
+  history and 5 requests a minute. When that runs out, a load waits and goes on.
+* **Tiingo**: daily bars are adjusted for splits and dividends. Each plan has an
+  hourly and a daily limit.
+* **EODHD**: the free plan has a year of end-of-day history and 20 requests a
+  day. A symbol without an exchange is read as a US one (`AAPL` is `AAPL.US`).
+  Daily bars are adjusted; bars under a day are not.
+* **Coinbase**, **Binance.US**: public prices only; neither can trade. Write
+  pairs as `BTC/USD`.
+
+Some well-known services have no example because their API doesn't fit this
+engine or a backtest: Finnhub (a free key has no price history, and bars come as
+separate columns), Alpha Vantage (a free key gets the latest 100 daily bars, and
+no date range), Kraken (only the latest 720 bars of each size) and Marketstack
+(100 requests a month on the free plan).
 
 ## Where mappings and keys are stored
 
@@ -53,8 +80,9 @@ of the cluster.
 
 To add a provider:
 
-* **Dashboard**: **Settings → Market data**: *Write one by hand*, or *Import a
-  connection file* to paste or pick an import file (or one mapping, or a list).
+* **Dashboard**: **Settings → Market data**: pick a provider and paste its key.
+  For any other, *Import a file* to paste or pick an import file (or one mapping,
+  or a list), or *Write one by hand*.
 * **API**: `POST /api/data-providers/import` with an import file, one mapping or
   a list, or `PUT /api/data-providers/{name}`.
 * **Command line**: `ezt-db import examples/data-providers/tradier.json`.
@@ -147,8 +175,9 @@ The smallest useful mapping: a quote endpoint.
 | `headers`, `query` | Sent with every request; may use `${KEY}`. |
 | `timeout_secs` | Per request (default 15). |
 | `min_request_interval_ms` | Spacing between requests, for rate limits. |
+| `rate_limit_wait_ms` | How long to wait before asking again when the API answers HTTP 429 (at most 5 times). Without it, 429 is an error. |
 | `time_zone` | IANA zone of times written without an offset, in requests and replies (default UTC). |
-| `symbols` | `case` (`as_is`, `upper`, `lower`) and `rename` (`{"BTC/USD": "BTCUSD"}`). |
+| `symbols` | `case` (`as_is`, `upper`, `lower`) and `rename` (`{"BTC/USD": "BTCUSD"}`); `slash`, what `/` becomes (`"-"` makes `BTC/USD` into `BTC-USD`, `""` into `BTCUSD`); `suffix`, added to a symbol that has no `.` (`".US"`). |
 | `bar_sizes` | Sizes the API serves itself: our name → the API's word, e.g. `{"1min": "1min", "1day": "daily"}`. |
 | `errors` | `when` (condition marking an error reply that came with HTTP 200), `message` (where its text is), `no_data` (condition for "no bars in this range", treated as an empty page). |
 | `history`, `quote`, `earliest`, `markets`, `stream` | Endpoints, below. |
@@ -170,8 +199,8 @@ alternatives tried in order (`timestamp|time`). **Conditions** are `path=value`,
 and not empty/false), joined with `&`.
 
 **Placeholders** in paths, query values and bodies: `{symbol}`, `{bar_size}`
-(the API's word), `{start}`, `{end}`, `{limit}`, and `{symbols}` in stream
-subscriptions.
+(the API's word), `{start}`, `{end}`, `{limit}`, and `{symbols}` or
+`{each_symbol}` in stream subscriptions.
 
 ### `history` (a list)
 
@@ -182,8 +211,10 @@ endpoints for different sizes (as Tradier does).
 | --- | --- |
 | `bar_sizes` | Sizes this endpoint serves (default: all). |
 | `time_format` | How `{start}`/`{end}` are written: `unix`, `unix_ms`, or a strftime pattern like `%Y-%m-%d %H:%M:%S`. |
-| `limit`, `page` | Most bars per reply, and whether the API returns the newest (`backward`, default) or oldest (`forward`) part of a range that is too long. Further pages are fetched automatically (at most 200). |
-| `map` | Paths inside each bar: `time`, `close` (required), `open`, `high`, `low`, `volume`, `time_format`. Times may be Unix seconds or milliseconds, or text (detected; a plain date is midnight UTC). |
+| `limit`, `page` | Most bars per reply, and whether the API returns the newest (`backward`, default) or oldest (`forward`) part of a range that is too long. Further pages are fetched automatically. A range that needs more than 500 requests is refused with a message, never cut short. |
+| `more` | Condition on the whole reply that says there is another page, for APIs that say so (`next_page_token`) instead of filling every page. |
+| `window_bars`, `window_days` | The longest range one request may ask for, in bars or in days. Longer ranges are fetched in pieces, newest first. |
+| `map` | Paths inside each bar: `time`, `close` (required), `open`, `high`, `low`, `volume`, `time_format`, `adjusted_close`. Times may be Unix seconds or milliseconds, or text (detected; a plain date is midnight UTC). `"time_format": "utc_date"` keeps only the date, for daily bars stamped at another hour. With `adjusted_close`, all four prices are scaled by adjusted close / close. |
 | `meta` | Descriptive fields from the whole reply (exchange, currency…). |
 
 ### `quote`
@@ -202,10 +233,12 @@ while a market is closed.
 ### `stream` (optional)
 
 Live prices over a WebSocket: `url`, `url_env`, `query`, `headers`, `subscribe`
-(the message sent after connecting; `{symbols}` joined with `separator`),
+(the message sent after connecting; `{symbols}` joined with `separator`, or a
+list like `["{each_symbol}"]`, which gets one item per symbol),
 `heartbeat` (`every_secs`, `message`), `at`, `when` (which messages are prices),
 `map` (`symbol`, `price` required; `time`, `volume`) and `volume`
-(`cumulative` for a day's running total, or per trade). Without a stream, live
+(`cumulative` for a day's running total, or per trade). `error_when` (a
+condition on a message) ends the stream with the text at `error_message`. Without a stream, live
 prices are polled from `quote`.
 
 The full schema is served by Studio at `GET /api/data-providers/schema` and
@@ -222,7 +255,7 @@ Studio's API, for the Settings page:
 | `GET/PUT/DELETE /api/data-providers/{name}` | read, create or replace (body: the mapping), remove (also removes its saved keys) |
 | `PUT/DELETE /api/data-providers/{name}/keys/{KEY}` | set where a key comes from (`{"value": "..."}`, `{"env": "VARIABLE"}` or `{"file": "/path"}`) or clear it; a value is never returned |
 | `POST /api/data-providers/import` | store one mapping or a list (`{"imported": [...], "providers": [...]}`) |
-| `POST /api/data-providers/{name}/test` | ask for a quote (or the latest bars) for `{"symbol": "AAPL"}`; the symbol is required |
+| `POST /api/data-providers/{name}/test` | ask for a quote (or the latest bars, also when the key's plan has no live quotes) for `{"symbol": "AAPL"}`; the symbol is required |
 
 `settings` has the same shape as the database section (`com::db::settings_schema`):
 

@@ -45,6 +45,10 @@ pub struct Spec {
     /// Minimum time between two requests, to stay within the provider's rate limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_request_interval_ms: Option<u64>,
+    /// When the API answers "too many requests" (HTTP 429), wait this long and ask again, up to
+    /// five times. Without it that answer is an error at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit_wait_ms: Option<u64>,
     /// Time zone of times written without an offset, in requests and replies (IANA name, default UTC).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_zone: Option<String>,
@@ -109,6 +113,13 @@ pub struct SymbolMap {
     /// Our symbol -> the API's symbol, for symbols written differently (e.g. `BTC/USD` -> `BTCUSD`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub rename: BTreeMap<String, String>,
+    /// What the API writes in place of `/` in a pair: `-` turns `BTC/USD` into `BTC-USD`, an empty
+    /// text into `BTCUSD`. Default: the `/` stays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slash: Option<String>,
+    /// Added to a symbol that has no `.` in it, e.g. `.US` for an API that wants the exchange.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suffix: Option<String>,
 }
 
 impl SymbolMap {
@@ -120,10 +131,17 @@ impl SymbolMap {
         if let Some(r) = self.rename.get(ours) {
             return r.clone();
         }
-        match self.case {
+        let mut s = match self.case {
             Case::AsIs => ours.to_owned(),
             Case::Upper => ours.to_uppercase(),
             Case::Lower => ours.to_lowercase(),
+        };
+        if let Some(with) = &self.slash {
+            s = s.replace('/', with);
+        }
+        match &self.suffix {
+            Some(x) if !s.contains('.') => s + x,
+            _ => s,
         }
     }
 
@@ -206,6 +224,17 @@ pub struct HistoryEndpoint {
     pub limit: Option<u32>,
     #[serde(default)]
     pub page: Page,
+    /// Condition that says the reply is not the last page, e.g. `next_page_token` (present). For
+    /// APIs that can send fewer than `limit` bars and still have more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub more: Option<String>,
+    /// Ask for at most this many bars' worth of time per request, for APIs that refuse a longer
+    /// range. A long range is asked for in pieces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_bars: Option<u32>,
+    /// The same, in days.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_days: Option<u32>,
     /// Fields of one bar (paths inside each element of the list at `at`).
     pub map: BarMap,
     /// Descriptive fields (paths inside the whole reply), e.g. `exchange`, `currency`.
@@ -227,7 +256,12 @@ pub struct BarMap {
     pub close: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume: Option<String>,
-    /// Format of `time` when it is text and not detected automatically.
+    /// The close after splits and dividends, when the other prices are as traded. All four prices
+    /// are then scaled by the same factor, so a split does not look like a crash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adjusted_close: Option<String>,
+    /// Format of `time` when it is text and not detected automatically. `utc_date` keeps only the
+    /// UTC date, for daily bars stamped at some hour of their day (midnight in New York, say).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_format: Option<String>,
 }
@@ -323,7 +357,8 @@ pub struct StreamSpec {
     pub query: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, String>,
-    /// Message sent after connecting. Placeholder: `{symbols}` (joined with `separator`).
+    /// Message sent after connecting. Placeholders: `{symbols}` (joined with `separator`), or
+    /// `{each_symbol}` in a list, whose item is then repeated for every symbol.
     pub subscribe: Value,
     #[serde(default = "comma")]
     pub separator: String,
@@ -335,6 +370,12 @@ pub struct StreamSpec {
     /// Which events are prices, e.g. `event=price`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when: Option<String>,
+    /// Which events mean the provider refused the connection or the subscription, e.g. `type=error`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_when: Option<String>,
+    /// Where such an event has its text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
     /// Field paths: `symbol`, `price` (required); `time`, `volume`.
     pub map: BTreeMap<String, String>,
     #[serde(default)]
@@ -507,6 +548,9 @@ impl Spec {
             if h.limit == Some(0) {
                 return Err(format!("`{what}.limit` must be at least 1"));
             }
+            if h.window_bars == Some(0) || h.window_days == Some(0) {
+                return Err(format!("`{what}.window_bars` and `window_days` must be at least 1"));
+            }
         }
         if let Some(q) = &self.quote {
             check_req("quote", &q.request, &["symbol"])?;
@@ -549,7 +593,7 @@ impl Spec {
                 }
             }
             let vars = BTreeMap::from([("symbols", String::new())]);
-            json::render_value(&s.subscribe, &vars).map_err(|e| format!("`stream.subscribe`: {e}"))?;
+            json::render_value(&json::each_symbol(&s.subscribe, &[String::new()]), &vars).map_err(|e| format!("`stream.subscribe`: {e}"))?;
             if let Some(h) = &s.heartbeat {
                 if h.every_secs == 0 {
                     return Err("`stream.heartbeat.every_secs` must be at least 1".into());
@@ -601,6 +645,8 @@ mod tests {
             (json!({"time_zone": "Mars/Olympus"}), "IANA"),
             (json!({"name": "../x"}), "`name`"),
             (json!({"surprise": 1}), "unknown field"),
+            (json!({"stream": {"url": "wss://x.example", "subscribe": {"s": "{each_symbol}"}, "map": {"symbol": "s", "price": "p"}}}), "each_symbol"),
+            (json!({"history": [{"path": "/b", "window_bars": 0, "map": {"time": "t", "close": "c"}}]}), "window_bars"),
             (json!({"stream": {"url": "https://x", "subscribe": {}, "map": {"symbol": "s", "price": "p"}}}), "ws(s)"),
         ];
         for (patch, why) in cases {
@@ -615,12 +661,18 @@ mod tests {
 
     #[test]
     fn symbols_map_both_ways() {
-        let m = SymbolMap { case: Case::Upper, rename: BTreeMap::from([("BTC/USD".to_owned(), "BTCUSD".to_owned())]) };
+        let m = SymbolMap { case: Case::Upper, rename: BTreeMap::from([("BTC/USD".to_owned(), "BTCUSD".to_owned())]), ..Default::default() };
         assert_eq!(m.to_api("aapl"), "AAPL");
         assert_eq!(m.to_api("BTC/USD"), "BTCUSD");
         let ours = vec!["aapl".to_owned(), "BTC/USD".to_owned()];
         assert_eq!(m.from_api("BTCUSD", &ours).as_deref(), Some("BTC/USD"));
         assert_eq!(m.from_api("AAPL", &ours).as_deref(), Some("aapl"));
+
+        let m = SymbolMap { slash: Some("-".into()), ..Default::default() };
+        assert_eq!((m.to_api("BTC/USD").as_str(), m.to_api("BTC-USD").as_str()), ("BTC-USD", "BTC-USD"));
+        assert_eq!(m.from_api("BTC-USD", &ours).as_deref(), Some("BTC/USD"));
+        let m = SymbolMap { slash: Some(String::new()), suffix: Some(".US".into()), ..Default::default() };
+        assert_eq!((m.to_api("BTC/USD").as_str(), m.to_api("AAPL").as_str(), m.to_api("VOD.LSE").as_str()), ("BTCUSD.US", "AAPL.US", "VOD.LSE"));
     }
 
     #[test]

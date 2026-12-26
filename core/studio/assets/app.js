@@ -1303,7 +1303,7 @@ function renderStart() {
   const steps = [
     ['backtest', 'Run a backtest', 'Studio opened an example strategy. See how it would have done on made-up prices.', 'Run it', runBacktest],
     ['ai', 'Connect an AI', 'Then ask the assistant for a strategy in plain words. You need a key from an AI service.', 'Connect', () => goSettings(AI_SECTION)],
-    ['data', 'Connect market data', 'Backtest and run strategies on real prices. You need a key from a data service.', 'Connect', () => goSettings(DATA_SECTION)],
+    ['data', 'Connect market data', 'Backtest and run strategies on real prices. Some data services need no key.', 'Connect', () => goSettings(DATA_SECTION)],
     ['paper', 'Start a paper run', 'Follow a strategy for weeks on real prices with practice money.', 'Open Paper', () => $('view-paper').click()],
   ];
   const next = steps.find(([id]) => !startUi.done[id]);
@@ -3018,6 +3018,10 @@ function renderData() {
     const caps = [p.bar_sizes.length ? 'bars: ' + p.bar_sizes.join(', ') : '', p.quotes ? 'quotes' : '', p.streaming ? 'streaming' : ''].filter(Boolean);
     li.append(el('div', { className: 'bd', textContent: [p.hosts.join(', '), caps.join(' · ')].filter(Boolean).join(' · ') }));
     if (p.error && !p.keys.length) li.append(el('div', { className: 'bw', textContent: p.error }));
+    // Keys that are set fold away; one that is missing is asked for in plain sight.
+    const saved = p.keys.length && p.keys.every((k) => k.origin);
+    const keyBox = saved ? el('details', { className: 'more' }, el('summary', { textContent: p.keys.length > 1 ? 'Change the keys' : 'Change the key' })) : li;
+    if (saved) li.append(keyBox);
     for (const k of p.keys) {
       const row = el('form', { className: 'key-row' });
       const how = el('select');
@@ -3050,12 +3054,13 @@ function renderData() {
         });
         row.append(clear);
       }
-      li.append(row);
+      keyBox.append(row);
       if (k.note) li.append(el('div', { className: 'bw', textContent: k.note }));
     }
     ul.append(li);
   }
-  if (!(live.data || []).length) ul.append(el('li', { className: 'muted', textContent: 'No market data yet. Import a connection file to start, then paste your key.' }));
+  if (!(live.data || []).length) ul.append(el('li', { className: 'muted', textContent: 'No market data yet.' }));
+  renderDataServices();
 }
 
 const NEW_MAPPING = {
@@ -3753,6 +3758,8 @@ function wire() {
   $('conn-form').addEventListener('input', databaseNote);
   $('cn-test').addEventListener('click', testConnection);
   $('cn-cancel').addEventListener('click', () => { $('conn-modal').hidden = true; });
+  $('ds-form').addEventListener('submit', (ev) => connectDataService(ev));
+  $('ds-close').addEventListener('click', () => closeDataService());
   $('ai-conn-form').addEventListener('submit', saveAiConnection);
   $('aic-provider').addEventListener('change', () => { renderAiConnectionFields(); aiKeyHelp(); });
   $('aic-key').addEventListener('input', aiKeyHelp);
@@ -3847,6 +3854,7 @@ function wire() {
       if (!$('bt-modal').hidden) $('bt-close').click();
       if (!$('cluster-modal').hidden) $('cl-cancel').click();
       if (!$('conn-modal').hidden) $('cn-cancel').click();
+      if (!$('ds-modal').hidden) $('ds-close').click();
       if (!$('ai-conn-modal').hidden) $('aic-cancel').click();
       if (!$('ai-prov-modal').hidden) $('aip-cancel').click();
       if (!$('choice-modal').hidden && live.cancelChoice) live.cancelChoice();

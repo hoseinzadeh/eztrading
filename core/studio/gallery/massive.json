@@ -1,0 +1,17 @@
+{
+  "id": "massive",
+  "group": "data",
+  "name": "Massive",
+  "about": "US stocks, formerly Polygon.io",
+  "page": {
+    "label": "Open Massive's keys page",
+    "url": "https://massive.com/dashboard/keys"
+  },
+  "steps": [
+    "Open Massive and sign in, or sign up.",
+    "On the Keys page, copy your key.",
+    "Paste it below and press Connect. Studio saves it and asks for one price to check it."
+  ],
+  "note": "The free plan has two years of daily history and 5 requests a minute, so long backtests take a while. Live prices need a paid plan.",
+  "test_symbol": "AAPL"
+}

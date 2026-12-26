@@ -1,5 +1,5 @@
-//! The one-click services in Settings: a button for each well-known AI service, broker and
-//! database. Nothing here is a connection by itself. Each entry is a short guide
+//! The one-click services in Settings: a button for each well-known AI service, broker,
+//! market-data provider and database. Nothing here is a connection by itself. Each entry is a short guide
 //! (`gallery/<id>.json`) and an ordinary setup file from `examples/`, the same file a person can
 //! import by hand. Pressing a button fills in the form from the setup file, and saving it goes
 //! through the same import and settings calls as anything else, into the person's own records.
@@ -33,6 +33,14 @@ const ENTRIES: &[Entry] = &[
     entry!("tradier", "brokers/tradier.json"),
     entry!("alpaca", "brokers/alpaca.json"),
     entry!("robinhood", "brokers/robinhood.json"),
+    entry!("twelvedata", "data-providers/twelvedata.json"),
+    entry!("alpaca-data", "data-providers/alpaca.json"),
+    entry!("tradier-data", "data-providers/tradier.json"),
+    entry!("massive", "data-providers/massive.json"),
+    entry!("tiingo", "data-providers/tiingo.json"),
+    entry!("eodhd", "data-providers/eodhd.json"),
+    entry!("coinbase", "data-providers/coinbase.json"),
+    entry!("binanceus", "data-providers/binanceus.json"),
     entry!("postgresql", "connections/postgresql.json"),
     entry!("mysql", "connections/mysql.json"),
     entry!("mariadb", "connections/mariadb.json"),
@@ -91,7 +99,7 @@ mod tests {
         for e in entries() {
             let id = e["id"].as_str().unwrap();
             assert!(ids.insert(id.to_owned()), "{id} is there twice");
-            assert!(["ai", "broker", "database"].contains(&e["group"].as_str().unwrap()), "{id}");
+            assert!(["ai", "broker", "data", "database"].contains(&e["group"].as_str().unwrap()), "{id}");
             assert!(!e["name"].as_str().unwrap().is_empty() && !e["about"].as_str().unwrap().is_empty(), "{id}");
             assert!(e["steps"].as_array().unwrap().iter().all(|s| s.as_str().is_some_and(|s| !s.is_empty())), "{id}");
             if let Some(page) = e.get("page") {
@@ -155,6 +163,28 @@ mod tests {
                 assert!(schema.contains(&format!("\"{}\"", f.as_str().unwrap())), "{}: no field {f}", e["id"]);
             }
         }
+    }
+
+    #[test]
+    fn every_data_setup_imports_and_waits_only_for_its_keys() {
+        use ezt_data::{keys::Keys, MemoryConfig, Registry};
+        // All in one place, so two services can't claim the same name.
+        let reg = Registry::new(MemoryConfig::new(), Keys::new(std::sync::Arc::new(|_: &str| None)));
+        let mut n = 0;
+        for e in entries().iter().filter(|e| e["group"] == "data") {
+            let id = e["id"].as_str().unwrap();
+            assert_eq!((records(e, "data_provider").len(), e["setup"]["configs"].as_array().unwrap().len()), (1, 1), "{id}");
+            let names = reg.import(&e["setup"].to_string()).unwrap_or_else(|err| panic!("{id}: {err}"));
+            let spec = reg.spec(&names[0]).unwrap();
+            assert!(spec.quote.is_some() && spec.bar_sizes.contains_key("1day"), "{id}: bots and backtests need prices and daily bars");
+            assert!(!e["test_symbol"].as_str().unwrap().is_empty(), "{id}");
+            // Each key has a label for its box, and a service that needs none says so.
+            assert!(spec.keys.iter().all(|k| !k.label.is_empty()), "{id}");
+            assert_eq!(spec.keys.is_empty(), e["about"].as_str().unwrap().contains("No key"), "{id}");
+            assert_eq!(spec.keys.is_empty(), e.get("page").is_none(), "{id}: where to get a key");
+            n += 1;
+        }
+        assert_eq!((n, reg.list().len()), (8, 8));
     }
 
     #[test]

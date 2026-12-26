@@ -44,7 +44,7 @@ binary protocol (`servers/com`), plus a compiler for the strategy language.
   keys) and builds bar sizes the API does not serve. See
   [data-providers.md](data-providers.md).
 * **`servers/datasrv`** — fetches market data through a provider mapping
-  (Twelve Data and Tradier ship) over REST and WebSocket, keeps the bar sizes
+  (eight examples ship) over REST and WebSocket, keeps the bar sizes
   you choose, and streams updates to listeners.
 * **`servers/codesrv`** — receives SML source, runs the build script (`pack.sh`)
   and stores the resulting plugin; can publish it with a price.

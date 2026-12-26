@@ -1,5 +1,5 @@
-// One-click services: the buttons for well-known AI services, brokers and databases in Settings,
-// and the guide their forms show. The list and the setup files come from the server
+// One-click services: the buttons for well-known AI services, brokers, data providers and
+// databases in Settings, and the guide their forms show. The list and the setup files come from the server
 // (/api/gallery). A button only fills in a form: nothing is a connection until it is saved.
 'use strict';
 
@@ -25,6 +25,7 @@ function galleryStart(entry) {
 
 /** The connection already saved under the name a button would use. */
 function galleryExisting(entry) {
+  if (entry.group === 'data') return (live.data || []).find((p) => p.name === entry.setup.configs[0].name);
   const { name } = galleryStart(entry);
   if (entry.group === 'ai') return aiUi.connections.find((v) => v.config.name === name);
   const s = settingsUi.data.sections[entry.group === 'broker' ? 'brokers' : 'database'];
@@ -41,7 +42,8 @@ function galleryButtons(group) {
     mark.setAttribute('aria-hidden', 'true');
     const b = el('button', { type: 'button', className: 'svc' }, mark,
       el('span', { className: 'svc-name' }, el('b', { textContent: entry.name }), el('small', { textContent: entry.about })));
-    if (galleryExisting(entry)) b.append(el('span', { className: 'badge set', textContent: 'added' }));
+    const existing = galleryExisting(entry);
+    if (existing) b.append(existing.ready === false ? el('span', { className: 'badge', textContent: 'needs a key' }) : el('span', { className: 'badge set', textContent: 'added' }));
     b.addEventListener('click', async () => {
       b.disabled = true;
       try { await openGalleryEntry(entry); } catch (e) { say(`Cannot set up ${entry.name}: ${e.message}`, 'err'); } finally { b.disabled = false; }
@@ -83,6 +85,7 @@ async function loadGalleryMapping(entry) {
 }
 
 async function openGalleryEntry(entry) {
+  if (entry.group === 'data') { openDataService(entry); return; }
   const start = galleryStart(entry);
   const existing = galleryExisting(entry);
   if (!existing && entry.group !== 'database') {
@@ -108,6 +111,87 @@ function renderGuide(box, start) {
   const file = el('details', { className: 'more' }, el('summary', { textContent: 'See the setup file' }),
     el('pre', { textContent: JSON.stringify(entry.setup, null, 2) }));
   box.append(file);
+}
+
+// ---- market-data services ---------------------------------------------------
+
+let dataService = null;
+
+/** The form of a market-data service: its steps, a box for each key, and a symbol to check with. */
+function openDataService(entry) {
+  const existing = galleryExisting(entry);
+  // One the cluster's admin shared works with the admin's key, which nobody else can change.
+  const theirs = !!existing && dataOnCluster() && !existing.mine;
+  const keys = theirs ? [] : entry.setup.configs[0].body.keys || [];
+  dataService = { entry, keys: [] };
+  $('ds-title').textContent = `Connect ${entry.name}`;
+  renderGuide($('ds-guide'), { entry });
+  const box = $('ds-fields');
+  box.textContent = '';
+  for (const k of keys) {
+    const saved = existing && (existing.keys.find((x) => x.name === k.name) || {}).origin;
+    const input = el('input', { id: 'ds-key-' + k.name, type: 'password', autocomplete: 'new-password', spellcheck: false, required: !saved, placeholder: saved ? 'saved; type to replace' : '' });
+    dataService.keys.push({ name: k.name, input });
+    box.append(el('div', { className: 'set-field' }, el('label', { className: 'fl', htmlFor: input.id, textContent: k.label || k.name }),
+      el('div', { className: 'fi' }, input), el('div', { className: 'fh', textContent: k.help || '' })));
+  }
+  $('ds-shared').hidden = !theirs;
+  $('ds-symbol').value = entry.test_symbol;
+  $('ds-steps').textContent = '';
+  $('ds-error').hidden = true;
+  $('ds-save').textContent = existing ? 'Save and test' : 'Connect';
+  $('ds-close').textContent = 'Cancel';
+  $('ds-modal').hidden = false;
+  $('ds-modal').scrollTop = $('ds-form').scrollTop = 0;
+  (box.querySelector('input') || $('ds-save')).focus({ preventScroll: true });
+}
+
+/** Adds the provider if it isn't there yet (one that is there is never changed), saves the typed keys, then asks for a price. */
+async function connectDataService(ev) {
+  ev.preventDefault();
+  const { entry, keys } = dataService;
+  const name = entry.setup.configs[0].name;
+  const steps = $('ds-steps');
+  steps.textContent = '';
+  $('ds-error').hidden = true;
+  $('ds-save').disabled = true;
+  try {
+    if (!galleryExisting(entry)) await dataOps.import(entry.setup);
+    for (const k of keys) {
+      if (!k.input.value.trim()) continue;
+      await dataOps.setKey(name, k.name, 'value', k.input.value.trim());
+      k.input.value = '';
+      k.input.required = false;
+      k.input.placeholder = 'saved; type to replace';
+    }
+    await refreshData();
+    renderSettings();
+    $('ds-save').textContent = 'Save and test';
+    $('ds-close').textContent = 'Close';
+    steps.append(el('li', { className: 'muted', textContent: `Asking ${entry.name} for a price…` }));
+    const r = await dataOps.test(name, $('ds-symbol').value.trim());
+    steps.textContent = '';
+    steps.append(el('li', {}, el('b', { className: r.ok ? 'ok' : 'no', textContent: r.ok ? '✓' : '✖' }),
+      el('span', { textContent: r.ok ? `${entry.name} is connected. ${r.message}` : `Saved, but the test failed: ${r.message}` })));
+  } catch (e) {
+    steps.textContent = '';
+    $('ds-error').textContent = e.message;
+    $('ds-error').hidden = false;
+  } finally { $('ds-save').disabled = false; }
+}
+
+function closeDataService() {
+  for (const k of dataService ? dataService.keys : []) k.input.value = '';
+  $('ds-modal').hidden = true;
+}
+
+/** The buttons on the Market data page. */
+function renderDataServices() {
+  const box = $('data-services');
+  box.textContent = '';
+  const known = gallery.entries.some((e) => e.group === 'data');
+  if (known) box.append(el('h3', { textContent: (live.data || []).length ? 'Add another' : 'Pick a provider' }), galleryButtons('data'));
+  $('data-else').hidden = !known;
 }
 
 /** The command that starts Studio on the database in the form. Studio picks its database at start. */
