@@ -2211,6 +2211,25 @@ mod tests {
     }
 
     #[test]
+    fn a_restarted_bot_does_not_enter_its_state_again() {
+        let src = "machine M { param sym: Symbol; param account: Account = SandBox; init { launch (p, A); }
+            process p { listen Tickers[sym]; state A: goto B on Tickers[sym] < 0 { on enter { account.buy(sym, 1); } } state B; } }";
+        let dir = tempfile::tempdir().unwrap();
+        let mut at = 3;
+        for _ in 0..3 {
+            let m = Manager::open(dir.path()).unwrap();
+            let dep = match m.list().first() {
+                Some(s) => m.get(&s.id).unwrap(),
+                None => m.get(&m.deploy(request(src, sim_feed(20))).unwrap().id).unwrap(),
+            };
+            wait_until("a few more bars", || bars(&dep) >= at);
+            m.shutdown();
+            assert_eq!(dep.detail(&Cursor::default()).trade_count, 1);
+            at = bars(&dep) + 3;
+        }
+    }
+
+    #[test]
     fn manual_flatten_is_part_of_the_replayed_history() {
         let dir = tempfile::tempdir().unwrap();
         let m1 = Manager::open(dir.path()).unwrap();

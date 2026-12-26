@@ -1,0 +1,103 @@
+// `on enter` runs once each time a state is entered: at the launch, after a `goto` from another
+// state and after one to the same state. It runs before the rest of the state's block.
+use std::*;
+
+machine OnEnter {
+    param sym: Symbol = "TEST" as "Symbol";
+    param account: Account = SandBox as "Brokerage Account";
+
+    init {
+        launch (trade(sym), WAIT);
+        launch (again(sym), COUNT);
+        launch (patient(sym), ASK);
+        launch (hasty(sym), ASK);
+        launch (last(sym), END);
+    }
+
+    // Guarded states: the orders are placed once however long the guards take.
+    process trade(sym: Symbol) {
+        listen Tickers[sym];
+        let entry = 0.0;
+        let held = 0.0;
+        let waited = 0;
+
+        state WAIT: goto LONG on Tickers[sym] < 95 && waited > 2 {
+            on enter {
+                waited = 0;
+                printf("waiting at %.2f", Tickers[sym].close);
+            }
+            waited = waited + 1;
+        }
+
+        state LONG: goto WAIT on Tickers[sym] >= entry * 1.05 {
+            on enter {
+                static trips = 0;
+                trips = trips + 1;
+                entry = Tickers[sym].close;
+                held = account.buy(sym, 10).shares;
+                waited = 0;
+                printf("trip %d: bought at %.2f, held %.0f", trips, entry, held);
+            }
+            waited = waited + 1;
+            if Tickers[sym] >= entry * 1.05 {
+                held = account.sell(sym, held).shares;
+                printf("sold after %d wakes, held %.0f", waited, held);
+            }
+        }
+    }
+
+    // A `goto` to the same state enters it again.
+    process again(sym: Symbol) {
+        listen Tickers[sym];
+        let wakes = 0;
+        let entries = 0;
+
+        state COUNT: goto COUNT on wakes % 4 == 0, goto SKIP on wakes % 22 == 21 {
+            on enter {
+                entries = entries + 1;
+                printf("entry %d at wake %d", entries, wakes);
+            }
+            wakes = wakes + 1;
+        }
+
+        state SKIP: goto COUNT { wakes = wakes + 1; }
+    }
+
+    // Not enough bars yet: the block is tried again at the next wake.
+    process patient(sym: Symbol) {
+        listen Tickers[sym];
+
+        state ASK: goto REST on true {
+            on enter {
+                let average = Tickers[sym].sma(6);
+                printf("average %.4f", average);
+            }
+        }
+
+        state REST;
+    }
+
+    // But never once it has ordered.
+    process hasty(sym: Symbol) {
+        listen Tickers[sym];
+
+        state ASK: goto REST on account.position(sym).shares > 0 {
+            on enter {
+                account.buy(sym, 1);
+                printf("ordered");
+                let average = Tickers[sym].sma(6);
+                printf("never printed: %.4f", average);
+            }
+            printf("then %.0f", account.position(sym).shares);
+        }
+
+        state REST;
+    }
+
+    // No other actions and no `goto`.
+    process last(sym: Symbol) {
+        listen Tickers[sym];
+
+        state END { on enter { printf("once"); } }
+    }
+}

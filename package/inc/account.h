@@ -53,6 +53,8 @@ unsigned current_run();
 bool last_price(const std::string &sym, double &price, int64_t &ts);
 /// Before an order changes a bot's account: false if the bot is being stopped.
 bool begin_order();
+/// Whether the wake running on this thread has ordered something.
+bool wake_has_ordered();
 /// Note what an order did to a bot's account during this wake, for its next saved state.
 void note_change(const Book &book, const std::string &sym, double shares, double cash);
 /// Tell the host about a fill (see `ezt_set_fill_hook`).

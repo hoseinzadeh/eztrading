@@ -2,9 +2,9 @@
 //! verify: transitions to states that do not exist, unreachable states,
 //! processes that are never launched, and so on.
 
-use crate::ast::{walk_expr, walk_stmt_exprs, walk_stmts, Expr, Stmt, StmtKind};
+use crate::ast::{walk_expr, walk_stmt_exprs, walk_stmts, BinOp, Expr, Stmt, StmtKind};
 use crate::members::MemberCheck;
-use crate::model::{Diagnostic, Interval, Machine, Severity, Strategy};
+use crate::model::{Diagnostic, Interval, Machine, Severity, State, Strategy};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 pub fn analyze(s: &Strategy) -> Vec<Diagnostic> {
@@ -80,8 +80,8 @@ fn machine(m: &Machine, out: &mut Vec<Diagnostic>) {
             if st.gotos.is_empty() && !st.actions.is_empty() {
                 out.push(Diagnostic::new(st.line, st.col, Severity::Info, format!("state `{}` has actions but no `goto`: they repeat on every wake-up and the process never leaves", st.name)));
             }
-            if !st.gotos.is_empty() && st.gotos.iter().all(|g| g.guard.is_some()) && places_orders(&st.actions) {
-                out.push(Diagnostic::new(st.line, st.col, Severity::Info, format!("state `{}` places orders and all its transitions are guarded: the orders repeat on every wake-up until a guard is true", st.name)));
+            if !st.gotos.is_empty() && st.gotos.iter().all(|g| g.guard.is_some()) && orders_can_repeat(st) {
+                out.push(Diagnostic::new(st.line, st.col, Severity::Info, format!("state `{}` places orders and all its transitions are guarded: the orders repeat on every wake-up until a guard is true (orders in `on enter {{ ... }}` are placed once)", st.name)));
             }
         }
 
@@ -121,18 +121,76 @@ fn reachable<'a>(p: &'a crate::model::Process, start: &BTreeSet<&'a str>) -> Has
     seen
 }
 
-fn places_orders(stmts: &[Stmt]) -> bool {
-    let mut found = false;
-    walk_stmt_exprs(stmts, &mut |e, _| {
+/// Whether an order in the state's block may be placed again at the next wake-up, given that every
+/// `goto` has a guard. A market order is not when a guard asks for what the order answered, as in
+/// `goto HOLD on held > 0 { held = account.buy(sym, n).shares; }`.
+fn orders_can_repeat(st: &State) -> bool {
+    let orders = |e: &Expr, names: &[&str]| {
+        let mut n = 0;
         walk_expr(e, &mut |x| {
             if let Expr::Call(f, _) = x {
-                if matches!(&**f, Expr::Member(_, m) if matches!(m.as_str(), "buy" | "sell" | "buy_limit" | "sell_limit" | "buy_stop" | "sell_stop" | "buy_spread" | "sell_spread")) {
-                    found = true;
+                n += matches!(&**f, Expr::Member(_, m) if names.contains(&m.as_str())) as usize;
+            }
+        });
+        n
+    };
+    const MARKET: [&str; 4] = ["buy", "sell", "short", "cover"];
+    // These answer before they fill, so a guard on the fill stays false for a while.
+    const RESTING: [&str; 6] = ["buy_limit", "sell_limit", "buy_stop", "sell_stop", "buy_spread", "sell_spread"];
+    let (mut placed, mut waited_for) = (0, 0);
+    walk_stmt_exprs(&st.actions, &mut |e, _| placed += orders(e, &MARKET) + orders(e, &RESTING));
+    walk_stmts(&st.actions, &mut |s| {
+        let (name, value) = match &s.kind {
+            StmtKind::Decl { name, init: Some(e), .. } => (name, e),
+            StmtKind::Expr(Expr::Assign(_, to, e)) => match &**to {
+                Expr::Ident(name) => (name, &**e),
+                _ => return,
+            },
+            _ => return,
+        };
+        let n = orders(value, &MARKET);
+        if n > 0 && st.gotos.iter().any(|g| g.target != st.name && g.guard.as_ref().is_some_and(|e| waits_for(e, &set_from(&st.actions, name)))) {
+            waited_for += n;
+        }
+    });
+    waited_for < placed
+}
+
+fn reads(e: &Expr, names: &HashSet<String>) -> bool {
+    let mut found = false;
+    walk_expr(e, &mut |x| found |= matches!(x, Expr::Ident(n) if names.contains(n)));
+    found
+}
+
+/// `name` and every variable the statements set from it, directly or through another.
+fn set_from(stmts: &[Stmt], name: &str) -> HashSet<String> {
+    let mut names = HashSet::from([name.to_owned()]);
+    loop {
+        let before = names.len();
+        walk_stmts(stmts, &mut |s| match &s.kind {
+            StmtKind::Decl { name, init: Some(e), .. } if reads(e, &names) => {
+                names.insert(name.clone());
+            }
+            StmtKind::Expr(Expr::Assign(_, to, e)) if reads(e, &names) => {
+                if let Expr::Ident(name) = &**to {
+                    names.insert(name.clone());
                 }
             }
-        })
-    });
-    found
+            _ => {}
+        });
+        if names.len() == before {
+            return names;
+        }
+    }
+}
+
+/// Whether the guard is about these variables and nothing else has to be true as well.
+fn waits_for(guard: &Expr, names: &HashSet<String>) -> bool {
+    match guard {
+        Expr::Bin(BinOp::And, a, b) => waits_for(a, names) && waits_for(b, names),
+        Expr::Bin(BinOp::Or, a, b) => waits_for(a, names) || waits_for(b, names),
+        e => reads(e, names),
+    }
 }
 
 /// Every identifier that appears in an expression of the machine.
@@ -164,7 +222,7 @@ fn identifiers(m: &Machine) -> HashSet<&str> {
                     take(e);
                 }
             }
-            stmt_lists.push(&st.actions);
+            stmt_lists.extend(st.bodies());
         }
     }
     for l in &m.launches {
@@ -189,7 +247,7 @@ fn bodies<'a>(s: &'a Strategy, m: &'a Machine) -> Vec<&'a [Stmt]> {
     let mut out: Vec<&[Stmt]> = vec![&m.vars];
     for p in &m.processes {
         out.push(&p.prologue);
-        out.extend(p.states.iter().map(|st| st.actions.as_slice()));
+        out.extend(p.states.iter().flat_map(|st| st.bodies()));
     }
     out.extend(s.events.iter().chain(&m.events).chain(&s.functions).chain(&m.functions).map(|e| e.body.as_slice()));
     out
@@ -329,7 +387,7 @@ pub fn simulation_blockers(s: &Strategy, machine_name: Option<&str>) -> Vec<Diag
     for p in &m.processes {
         check(&p.prologue, &mut out);
         for st in &p.states {
-            check(&st.actions, &mut out);
+            st.bodies().into_iter().for_each(|b| check(b, &mut out));
             for g in &st.gotos {
                 if let Some(e) = &g.guard {
                     unsupported_in(e, g.line, &mut out);
@@ -486,6 +544,53 @@ mod tests {
     fn hints_when_orders_repeat_while_waiting_for_a_guard() {
         let m = messages("machine M { param n: float = 1.0; init { launch (p, A); } process p { let pos: Position; state A: goto A on pos > 0 { pos = account.buy(s, n); } } }");
         assert!(m.iter().any(|x| x.contains("orders repeat")), "{m:?}");
+    }
+
+    #[test]
+    fn orders_repeat_unless_a_guard_asks_for_their_result() {
+        let repeats = |state: &str| {
+            let m = messages(&format!(
+                "machine M {{ param s: Symbol = \"X\"; param n: float = 1.0; param account: Account = SandBox; init {{ launch (p, A); }} process p {{ let pos: Position; let held = 0.0; let o: Order; state A: {state} state B; }} }}"
+            ));
+            m.iter().any(|x| x.contains("orders repeat"))
+        };
+        // The guard reads what the order answered.
+        for once in [
+            "goto B on held > 0 { held = account.buy(s, n).shares; }",
+            "goto B on pos > 0 { pos = account.buy(s, n); }",
+            "goto B on held > 0 { let p = account.buy(s, n); if n > 0 { held = p.shares; } }",
+            "goto B on held == 0 || Tickers[s] > 5 { held = account.sell(s, held).shares; }",
+            "goto B on held < 0 { held = account.short(s, n).shares; }",
+            "goto B on Tickers[s] > 5 { on enter { account.buy(s, n); } }",
+            "goto B on Tickers[s] > 5 { on enter { account.buy(s, n); } held = held + 1; }",
+            "goto B { account.buy(s, n); }",
+        ] {
+            assert!(!repeats(once), "{once}");
+        }
+        // Nothing the order answered makes these guards true, or something else has to be true too.
+        for again in [
+            "goto B on Tickers[s] > 5 { held = account.buy(s, n).shares; }",
+            "goto B on held > 0 && Tickers[s] > 5 { held = account.buy(s, n).shares; }",
+            "goto B on held > 0 { held = account.buy(s, n).shares; account.buy(s, 1); }",
+            "goto B on held > 0 { account.cover(s, n); }",
+            "goto B on o.filled > 0 { o = account.buy_limit(s, n, 5); }",
+            "goto A on held > 0 { held = account.buy(s, n).shares; }",
+            "goto B on Tickers[s] > 5 { on enter { held = 0; } account.short(s, n); }",
+        ] {
+            assert!(repeats(again), "{again}");
+        }
+    }
+
+    #[test]
+    fn the_enter_block_is_checked_like_the_rest() {
+        let m = messages("machine M { param n: float = 1.0; init { launch (p, A); } process p { state A { on enter { let x = n; break; nope(1); } } } }");
+        assert!(m.iter().any(|x| x.contains("`break` is only allowed inside a loop")), "{m:?}");
+        assert!(m.iter().any(|x| x.contains("unknown function `nope`")), "{m:?}");
+        assert!(!m.iter().any(|x| x.contains("never used") || x.contains("repeat")), "{m:?}");
+        for wrong in ["let y = 1; on enter { }", "on enter { } on enter { }"] {
+            let d = parse(&format!("machine M {{ init {{ launch (p, A); }} process p {{ state A {{ {wrong} }} }} }}")).unwrap_err();
+            assert!(format!("{d:?}").contains("is written once, as the first thing"), "{d:?}");
+        }
     }
 
     #[test]

@@ -36,7 +36,7 @@ fn cxx() -> String {
 }
 
 /// The strategies in tests/parity. They are all built together, before the first test runs.
-const STRATEGIES: [&str; 12] = ["session", "end_of_day", "division", "bars_back", "language", "indicators", "ai", "errors", "trend_rider", "per_run", "snapshot", "snapshot_static"];
+const STRATEGIES: [&str; 13] = ["on_enter", "session", "end_of_day", "division", "bars_back", "language", "indicators", "ai", "errors", "trend_rider", "per_run", "snapshot", "snapshot_static"];
 
 /// Where a strategy's source lives: tests/parity, or examples/ for a shipped example.
 fn source(name: &str) -> PathBuf {
@@ -891,6 +891,36 @@ fn static_variables_are_per_process_and_outlive_a_restart() {
         // the `transient` counter started again
         assert!(uptimes(&logs).last() < uptimes(&whole).last(), "restarted at {cuts:?}");
     }
+}
+
+#[test]
+fn on_enter_runs_once_per_entry_and_not_again_after_a_restart() {
+    let Some(so) = plugin("on_enter") else { return };
+    let closes: Vec<f64> = (0..160).map(|i| 100.0 + 12.0 * (i as f64 / 7.0).sin() + (i % 5) as f64).collect();
+    let studio = studio_run("on_enter", &closes, None).unwrap();
+    let count = |logs: &[String], what: &str| logs.iter().filter(|l| l.contains(what)).count();
+    let logs = &studio.logs;
+    assert!(count(logs, "bought at") >= 3 && count(logs, "bought at").abs_diff(count(logs, "sold after")) <= 1, "{logs:?}");
+    assert!(count(logs, "waiting at") >= 3 && count(logs, "entry ") > 30, "{logs:?}");
+    assert_eq!((count(logs, "average"), count(logs, "ordered"), count(logs, "never printed"), count(logs, "once")), (1, 1, 0, 1), "{logs:?}");
+    let engine = run_engine(&so, "on_enter::OnEnter", &closes, Ai::None, false);
+    assert!(engine.errors.is_empty(), "{:?}", engine.errors);
+    assert_same("on_enter.sm", logs, &engine.logs);
+
+    let (whole, _) = run_part(&so, "on_enter::OnEnter", &closes, 0, closes.len(), None);
+    // Restarted at every bar in turn: between entering a state and its first wake, and long after.
+    for cut in (1..closes.len()).step_by(3) {
+        let (mut logs, saved) = run_part(&so, "on_enter::OnEnter", &closes, 0, cut, None);
+        logs.extend(run_part(&so, "on_enter::OnEnter", &closes, cut, closes.len(), Some(&saved)).0);
+        assert_eq!(logs, whole, "restarted at {cut}; state:\n{}", saved.0);
+    }
+    // A bot saved by a version of the strategy without the blocks: they are not run for the
+    // states it is in.
+    let (before, saved) = run_part(&so, "on_enter::OnEnter", &closes, 0, 60, None);
+    let old: String = saved.0.lines().filter(|l| !l.starts_with("var\ton enter\t")).map(|l| format!("{l}\n")).collect();
+    assert_ne!(old, saved.0);
+    let (after, _) = run_part(&so, "on_enter::OnEnter", &closes, 60, 61, Some(&(old, saved.1)));
+    assert_eq!((count(&before, "once"), count(&after, "once"), count(&after, "ordered")), (1, 0, 0), "{after:?}");
 }
 
 #[test]

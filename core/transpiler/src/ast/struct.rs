@@ -369,8 +369,11 @@ impl Compile for Struct {
                     lines = lines << &s.ident << "," << NewLine;
                 }
                 lines = lines << "} state;" << NewLine
+                        // whether the state's `on enter` block has run since the state was entered
+                        << "bool __entered = false;" << NewLine
                         << "void change_state(state_t state) {" << NewLine
                         << "this->state = state;" << NewLine
+                        << "this->__entered = false;" << NewLine
                         << "}" << NewLine
                         << "static void launch(" << &self.ident << " *machine, uint32_t run_id, Scheduler *scheduler, state_t state";
                 for (arg, ty) in &func.args[1..] {

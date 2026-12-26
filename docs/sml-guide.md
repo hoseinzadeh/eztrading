@@ -86,7 +86,19 @@ machine TrendWithStops {
    buys on the next.
 4. **The `{ }` block runs on every wake-up spent in that state.** Put an order in a
    state of its own whose `goto` has no `on`, as `BUY` and `SELL` do above.
-   Otherwise the order repeats on every bar.
+   Otherwise the order repeats on every bar. Or put it in `on enter { }`, which runs
+   once each time the state is entered:
+
+   ```sml
+   state LONG: goto SELL on Tickers[sym] >= entry * 1.02 {
+       on enter {
+           entry = Tickers[sym].close;
+           pos = account.buy(sym, floor(invest / entry));
+       }
+   }
+   ```
+
+   `on enter` comes first in the block. A `goto` to the same state enters it again.
 
 ## Cheat sheet
 
@@ -108,6 +120,7 @@ machine TrendWithStops {
 | Sell everything held | `pos = account.sell(sym, pos.shares);` |
 | Buy with a limit order (Studio only) | `let o = account.buy_limit(sym, 5, T.close * 0.98);` |
 | Sell short (Studio's simulated account only) | `pos = account.short(sym, 5);` |
+| Act once on entering a state | `state LONG: goto SELL on ... { on enter { pos = account.buy(sym, 5); } }` |
 | Remember a value | `let entry: float;` next to `listen`, outside the states |
 | A setting | `param stop: float = 0.05 as "Stop loss";` |
 | How often to wake | `every 5 min`, `every 1 day`, `every day at 09:30` |
@@ -126,7 +139,7 @@ simply false until then, so no extra check is needed.
 | --- | --- | --- |
 | `account.buy(sym, 1000)` to spend $1,000 | It buys 1,000 **shares** | Divide by the price |
 | `let day = bar / bars_per_day;` for a day number | `/` keeps the fraction, so 389 / 390 is 0.9974 (see below) | `div(bar, bars_per_day)` |
-| An order in a state whose `goto` has an `on` | It orders again on every bar | Give the order its own state |
+| An order in a state whose `goto` has an `on` | It orders again on every bar | Give the order its own state, or put it in `on enter { }` |
 | No `every` and no `listen` | It never wakes up on a cluster | Add one |
 | A made-up field or function, such as `T.macd()` or `T.time` | Studio and the connector report it with its line. The compiler alone **accepts** it, and the run stops with an error when it gets there | Use only what this page or the reference lists, and check with Studio |
 | A variable called `top`, `ref`, `event`, `signal`, `on` or `every` | `... is a reserved word` | Use `top_price`, `trigger` and so on |
