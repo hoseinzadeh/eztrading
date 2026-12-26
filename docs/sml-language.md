@@ -6,6 +6,8 @@ machine** whose transitions fire when a condition on market data becomes true.
 The `compile` binary (`core/transpiler`) turns `.sm` files into C++, which
 `codesrv` builds into a plugin that `jobsrv` schedules.
 
+New to SML? Read [SML in five minutes](sml-guide.md) first.
+
 This page documents what the compiler actually accepts (see
 `core/transpiler/src/eztrading.pest` for the grammar and `package/libs/std.sm`
 for the built-in library). Each construct below was checked against the

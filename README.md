@@ -33,7 +33,8 @@ machine Threshold {
 }
 ```
 
-Full file: [`examples/threshold.sm`](examples/threshold.sm).
+Full file: [`examples/threshold.sm`](examples/threshold.sm). To read and write SML yourself, or to
+teach it to an AI agent, see [SML in five minutes](docs/sml-guide.md).
 
 ## Quick start
 
@@ -102,7 +103,8 @@ follow its results for weeks, see [docs/paper-trading.md](docs/paper-trading.md)
 | `examples/`, `tests/` | Example strategies (with `.test.json` tests) and test fixtures. |
 
 How the pieces fit together: [docs/architecture.md](docs/architecture.md).
-The language: [docs/sml-language.md](docs/sml-language.md).
+The language: [SML in five minutes](docs/sml-guide.md), then the full [reference](docs/sml-language.md).
+Coding agents start at [AGENTS.md](AGENTS.md).
 
 ## Running the full platform
 
