@@ -180,7 +180,7 @@ The smallest useful mapping: a quote endpoint.
 | `symbols` | `case` (`as_is`, `upper`, `lower`) and `rename` (`{"BTC/USD": "BTCUSD"}`); `slash`, what `/` becomes (`"-"` makes `BTC/USD` into `BTC-USD`, `""` into `BTCUSD`); `suffix`, added to a symbol that has no `.` (`".US"`). |
 | `bar_sizes` | Sizes the API serves itself: our name → the API's word, e.g. `{"1min": "1min", "1day": "daily"}`. |
 | `errors` | `when` (condition marking an error reply that came with HTTP 200), `message` (where its text is), `no_data` (condition for "no bars in this range", treated as an empty page). |
-| `history`, `quote`, `earliest`, `markets`, `stream` | Endpoints, below. |
+| `history`, `quote`, `earliest`, `markets`, `trading_hours`, `stream` | Endpoints, below. |
 
 **Bar sizes** are written `<count><unit>` with units `s`, `min`, `h`, `day`,
 `week`, `month` (`1min`, `15min`, `4h`, `1day`, `1week`). Any size that is a
@@ -229,6 +229,41 @@ polled.
 `markets` lists markets with `name` and `open` (required) and `code country
 opens_in closes_in opens_at closes_at`; the data server uses it to skip fetches
 while a market is closed.
+
+### `trading_hours` (optional)
+
+Where the API says when its market is open, for
+[trading calendars](settings.md#filled-from-a-provider). Brokerage mappings have the same part. The
+request is as above; `at` is the list of days.
+
+```json
+"trading_hours": {
+  "name": "us-stocks",
+  "path": "/v1/markets/calendar",
+  "query": { "year": "{year}", "month": "{month}" },
+  "at": "calendar.days.day",
+  "time_zone": "America/New_York",
+  "closed_when": "status=closed",
+  "map": { "date": "date", "open": "open.start", "close": "open.end" },
+  "days_back": 365
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `name` | What to call the calendar, unless you give it another name. |
+| placeholders | `{start}` and `{end}` (`YYYY-MM-DD`); or `{year}`, with or without `{month}`, for an API that answers a year or a month at a time: it is then asked once for each. |
+| `time_zone` | The market's own (IANA name). |
+| `map` | Of each day: `date` (`$key` when the list is an object whose keys are the dates), `open`, `close` (`09:30`, `0930`, or a full time with its offset). |
+| `when` | Use only the days that meet this condition, e.g. `exchange=NYSE`. |
+| `closed_when` | Condition that marks a day without a session. |
+| `hours` | For an API that lists only the days that differ: the regular hours, e.g. `["Mon-Fri 09:30-16:00"]`. |
+| `regular` | The same, for an API that has the regular hours in its reply: paths to `days`, `open` and `close`. |
+| `days_back`, `days_ahead` | How far to ask (730 and 365). |
+
+Without `hours` and `regular` the API is taken to list every trading day: the weekly hours are
+worked out from the list, and a day it leaves out is closed. If the API refuses a far-off month,
+the calendar ends before it.
 
 ### `stream` (optional)
 

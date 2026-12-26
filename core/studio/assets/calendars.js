@@ -27,6 +27,9 @@ function calendarFollows(c, info) {
   if (!source) return [];
   const [from, to, at] = ['covers_from', 'covers_to', 'filled_at'].map((k) => calendarValue(c, k));
   const line = el('div', { className: 'cd', textContent: `Filled from ${hoursFrom(source)}` + (from && to ? `, ${dayText(from)} to ${dayText(to)}` : '') + (at ? `. Last checked ${ago(at * 1000)}. Checked once a day, which replaces your own changes to those dates.` : '.') });
+  const list = (key) => calendarValue(c, key) || [];
+  const days = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+  const holds = el('div', { className: 'cd', textContent: `Hours: ${list('hours').join(', ')}, with ${days(list('closed').length, 'closed day', 'closed days')} and ${days(list('special').length, 'day', 'days')} with other hours.` });
   const problem = el('div', { className: 'cd cal-problem', hidden: true });
   info.then((v) => {
     const p = v.problems[c.name];
@@ -34,11 +37,11 @@ function calendarFollows(c, info) {
     problem.textContent = `The last check ${ago(p.at * 1000)} did not work, so the calendar stays as it was: ${p.message}`;
     problem.hidden = false;
   }).catch(() => {});
-  if (!settingsUi.data.editable) return [line, problem];
+  if (!settingsUi.data.editable) return [holds, line, problem];
   const refresh = el('button', { type: 'button', className: 'btn', textContent: 'Refresh now' });
   refresh.addEventListener('click', async () => {
     refresh.disabled = true;
-    say(`Asking ${hoursFrom(source)} for its trading hours…`);
+    say(`Asking ${hoursFrom(source)} for its trading hours. This can take half a minute…`);
     let told;
     try {
       const r = await api('POST', `/api/calendars/${encodeURIComponent(c.name)}/refresh`, {});
@@ -57,7 +60,7 @@ function calendarFollows(c, info) {
       say(`${c.name} keeps its days, and only you change it from now on.`, 'ok');
     } catch (e) { say(e.message, 'err'); stop.disabled = false; }
   });
-  return [line, problem, el('div', { className: 'row cal-follow' }, refresh, stop)];
+  return [holds, line, problem, el('div', { className: 'row cal-follow' }, refresh, stop)];
 }
 
 /** Fills a calendar, after a yes when one with days of its own would change. */
@@ -73,7 +76,7 @@ async function fillCalendar(choice, name) {
     if (!ok) return;
     how.replace = true;
   }
-  say(`Asking ${hoursFrom(choice.id)} for its trading hours…`);
+  say(`Asking ${hoursFrom(choice.id)} for its trading hours. This can take half a minute…`);
   try {
     const r = await api('POST', '/api/calendars/fill', how);
     await openSettings('calendars');
@@ -109,7 +112,7 @@ function calendarFiller(info) {
       body.append(el('div', { className: 'row' }, el('label', {}, 'From ', pick), el('label', {}, 'Calendar ', name), go), old);
     } else {
       body.append(el('p', { textContent: able.length ? `Add the keys of ${able.map((x) => hoursFrom(x.id)).join(', ')} first, or connect one of these:` : 'None of your connections can do this yet. Connect one of these, then come back here:' }),
-        galleryButtons(gallery.entries.filter(givesHours)));
+        galleryButtons(gallery.entries.filter(givesHours).map((e) => ({ ...e, about: `${e.group === 'broker' ? 'Brokerage' : 'Market data'}: ${e.about}` }))));
     }
     const not = sources.filter((x) => !x.can && !x.upgrade);
     if (not.length) body.append(el('p', { className: 'hint', textContent: `No trading hours in the setup of ${not.map((x) => hoursFrom(x.id)).join(', ')}.` }));

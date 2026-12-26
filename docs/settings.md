@@ -37,7 +37,7 @@ needs a change.
 | Service cluster | srvman address (`EZT_SRVMAN`), request timeout (20 s), build timeout (300 s), deploy tasks kept (50), subscription length (365 days). Has a **Test** button. |
 | Strategy assistant (in the AI section, with the AI connections) | on/off, AI connection (empty = the default one), model (empty = the connection's), longest answer per turn (16000 tokens), temperature, reasoning effort, timeout (600 s), retries, wait for the connection's rate limit, turns per task, largest strategy, longest description (8000 characters), prompts folder. Applied to the next request. Keys belong to the [AI connections](inference.md), not to this section. |
 | AI connections | The AI providers (provider mappings) and the connections that use them: add, edit, copy, remove and test them, and see each connection's key source, today's usage and cost limit. Keys are entered here and never shown again. See [AI connections](inference.md#the-settings-page). |
-| Trading calendars | The trading hours of each market, for strategies that read `session`. See [below](#trading-calendars). |
+| Trading calendars | The trading hours of each market, for strategies that read `session`: filled from a provider, imported or typed in. See [below](#trading-calendars). |
 | Compiler | compiler path (`EZT_COMPILER`), standard library folder (`EZT_STDLIB`, `package/libs`), compile timeout (30 s). Restart. |
 
 The defaults are the values that used to be in the code, so an existing setup behaves the same.
@@ -60,13 +60,63 @@ none. Add a calendar for each market under **Settings → Trading calendars**:
 **Test** shows the next seven days as the strategy will see them. Mistakes are refused when you
 save.
 
-Two files to start from are in [`examples/calendars/`](../examples/calendars/): `us-stocks.json`
+There are three ways to get one: fill it from a provider, import a file, or type it in.
+
+### Filled from a provider
+
+**Fill from a provider** asks a market-data provider or brokerage you have connected for its
+trading hours, holidays and half days. Pick the connection, give the calendar a name and press
+**Fill**. If it is your first calendar, it is also used for every symbol that no calendar lists.
+How each service is asked is in its mapping
+([`trading_hours`](data-providers.md#trading_hours-optional)), not in Studio's code:
+
+| Service | Needs | What it knows |
+| --- | --- | --- |
+| Alpaca (brokerage) | any account, paper too | Every trading day, ten years back and a year ahead |
+| Tradier (brokerage or market data) | an access token, sandbox too | Every day, a year back and as far ahead as Tradier has published. It answers one month at a time, so filling takes about half a minute. |
+| EODHD | a plan with its exchange details | Holidays and half days of this calendar year |
+| Massive | a Stocks plan | Only the holidays and half days still to come. The regular hours are in the mapping. |
+
+Twelve Data has market hours only on its Ultra and Enterprise plans, for one date per request, so
+its example leaves them out. Tiingo has none. For Coinbase and Binance.US, which never close,
+import `around-the-clock.json`. All of this is from the services' own pages in December 2026 and
+was tested against local stand-ins, not the services.
+
+* **It stays up to date.** Studio asks again once a day while it runs, and **Refresh now** asks at
+  once. An answer replaces the closed days and other hours of the dates it speaks for, your own
+  changes to those dates included. Dates outside them stay, and so do the symbols and the default.
+  If the regular hours have changed, all dates are asked for again.
+* **A check that fails changes nothing.** The calendar keeps the days it has, the page shows what
+  went wrong, and Studio tries again after six hours. The same goes for a plan that does not
+  include the request.
+* **Stop checking** keeps the calendar as it is; from then on only you change it. Calendars you
+  typed in or imported are never touched, unless you fill one with the same name and say yes.
+* **Dates the provider said nothing about use the regular hours**, so a backtest over older prices
+  than the page shows needs those years' holidays added by hand or from a file.
+* **Connected before this was added?** The mapping saved then has no `trading_hours`. Fill adds just
+  that part for a service Studio has an example of; your key and your own changes stay. For any
+  other API, add the part to its mapping yourself.
+
+The calendars of the examples are for US stocks. For another market, change the request in the
+mapping, e.g. the exchange in EODHD's address, and its time zone.
+
+### From a file
+
+Two files to start from, which need no provider, are in [`examples/calendars/`](../examples/calendars/): `us-stocks.json`
 (New York Stock Exchange, closed and half days of 2026 to 2028, as the exchange published them) and
 `around-the-clock.json`. Use **Import JSON**; nothing loads them by itself. For prices from other
 years, add those years' dates, and add new ones as the exchange publishes them.
 
-A bot keeps the calendar it started with, also when it restarts. Changes apply to runs you start
-afterwards.
+### When a change applies
+
+A bot keeps the calendar it started with, also when it restarts. Changes, those of the daily check
+included, apply to backtests at once and to bots you start afterwards.
+
+| Route | |
+| --- | --- |
+| `GET /api/calendars` | The connections a calendar can be filled from, and what went wrong at the last check |
+| `POST /api/calendars/fill` `{"source": "data:tradier", "name"?, "replace"?}` | Fill a calendar. `source` is `data:` and a provider, or `broker:` and a connection; `replace` is needed for a calendar that was not filled from it. |
+| `POST /api/calendars/{name}/refresh` | Ask again now |
 
 ## Where settings are kept, and JSON files
 
