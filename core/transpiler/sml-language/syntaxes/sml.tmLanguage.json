@@ -23,6 +23,12 @@
 	"repository": {
 		"keywords": {
 			"patterns": [{
+				"match": "\\b(goto)\\s+(\\w+)\\s+(now)\\b",
+				"captures": {
+					"1": { "name": "keyword.control" },
+					"3": { "name": "keyword.control" }
+				}
+			},{
 				"name": "keyword.control",
 				"match": "\\b(if|builtin|else|every|continuously|update|true|false|as|listen|options|record|at|fn|for|from|in|pub|index|ref|machine|on|loop|state|process|param|init|signal|let|state|goto|event|launch|return|rust|use|top|emit|class|const|static)\\b"
 			},{

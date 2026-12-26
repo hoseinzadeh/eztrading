@@ -36,7 +36,7 @@ fn cxx() -> String {
 }
 
 /// The strategies in tests/parity. They are all built together, before the first test runs.
-const STRATEGIES: [&str; 13] = ["on_enter", "session", "end_of_day", "division", "bars_back", "language", "indicators", "ai", "errors", "trend_rider", "per_run", "snapshot", "snapshot_static"];
+const STRATEGIES: [&str; 14] = ["on_enter", "same_bar", "session", "end_of_day", "division", "bars_back", "language", "indicators", "ai", "errors", "trend_rider", "per_run", "snapshot", "snapshot_static"];
 
 /// Where a strategy's source lives: tests/parity, or examples/ for a shipped example.
 fn source(name: &str) -> PathBuf {
@@ -921,6 +921,38 @@ fn on_enter_runs_once_per_entry_and_not_again_after_a_restart() {
     assert_ne!(old, saved.0);
     let (after, _) = run_part(&so, "on_enter::OnEnter", &closes, 60, 61, Some(&(old, saved.1)));
     assert_eq!((count(&before, "once"), count(&after, "once"), count(&after, "ordered")), (1, 0, 0), "{after:?}");
+}
+
+#[test]
+fn goto_now_runs_the_next_state_on_the_same_bar_in_both() {
+    let Some(so) = plugin("same_bar") else { return };
+    let closes: Vec<f64> = (0..160).map(|i| 100.0 + 12.0 * (i as f64 / 7.0).sin() + (i % 5) as f64).collect();
+    let studio = studio_run("same_bar", &closes, None).unwrap();
+    let logs = &studio.logs;
+    let of = |bar: usize| logs.iter().filter_map(|l| l.strip_prefix(&format!("bar {bar}: "))).collect::<Vec<_>>();
+    // The order is on the bar whose price sent it there: below 95, or 5% above the entry.
+    let bought: Vec<_> = studio.trades.iter().filter(|t| t.state == "BUY").collect();
+    assert!(bought.len() >= 3 && bought.iter().all(|t| t.price < 95.0 && closes[t.bar - 1] >= 95.0), "{logs:?}");
+    // A ring of `now` ends: each state runs once per wake-up.
+    assert_eq!(of(0).iter().filter(|l| l.starts_with("ring")).collect::<Vec<_>>(), [&"ring: A 1", &"ring: B 1", &"ring: into C 1"]);
+    assert_eq!(of(1).iter().filter(|l| l.starts_with("ring")).collect::<Vec<_>>(), [&"ring: A 2", &"ring: B 2", &"ring: into C 2"]);
+    // Too few bars in the new state: the process waits there, and what ran before is not repeated.
+    let patient: Vec<_> = logs.iter().filter(|l| l.contains("patient: ") && !l.contains("asks")).map(|l| l.split(' ').take(4).collect::<Vec<_>>().join(" ")).collect();
+    assert_eq!(patient, ["bar 0: patient: once", "bar 5: patient: average", "bar 5: patient: done"]);
+    let hasty: Vec<_> = logs.iter().filter(|l| l.contains("hasty: ")).map(|l| l.split(' ').take(4).collect::<Vec<_>>().join(" ")).collect();
+    assert_eq!(hasty, ["bar 0: hasty: ordered", "bar 7: hasty: average", "bar 7: hasty: second"]);
+
+    let engine = run_engine(&so, "same_bar::SameBar", &closes, Ai::None, false);
+    assert!(engine.errors.is_empty(), "{:?}", engine.errors);
+    assert_same("same_bar.sm", logs, &engine.logs);
+
+    // Restarted at any bar, it goes on as if it had not stopped.
+    let (whole, _) = run_part(&so, "same_bar::SameBar", &closes, 0, closes.len(), None);
+    for cut in (1..closes.len()).step_by(3) {
+        let (mut logs, saved) = run_part(&so, "same_bar::SameBar", &closes, 0, cut, None);
+        logs.extend(run_part(&so, "same_bar::SameBar", &closes, cut, closes.len(), Some(&saved)).0);
+        assert_eq!(logs, whole, "restarted at {cut}; state:\n{}", saved.0);
+    }
 }
 
 #[test]

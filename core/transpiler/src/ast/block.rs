@@ -587,6 +587,27 @@ impl Compile for While {
 pub struct Transition {
     target: Token,
     cond: Option<Expr>,
+    /// `goto X now`: X runs in the same wake, unless it already has.
+    #[serde(default)]
+    pub(crate) now: bool,
+}
+
+impl Transition {
+    /// In a process that uses `goto X now` anywhere. `__ran` and `__run_state` are its
+    /// (see `ProcFn::source`): the states that ran in this wake, and where a state starts.
+    fn source_with_now(&self, process: &str) -> Lines {
+        let state = format!("__{process}_process_t::{}", self.target.as_str());
+        let mut go = format!("__{process}_process->change_state({state});\n");
+        if self.now {
+            go += &format!("if (!__ran[{state}]) {{\nsml::next_state();\ngoto __run_state;\n}}\n");
+        }
+        go += "break;\n";
+        match &self.cond {
+            Some(cond) => Lines::new() << "if (__on_changed_event::changed(" << cond.source("") << ", __" << process << "_process)) {" << NewLine
+                << go.as_str() << "}",
+            None => Lines::new() << go.as_str(),
+        }
+    }
 }
 
 impl Compile for Transition {
@@ -596,8 +617,11 @@ impl Compile for Transition {
         let mut tokens = token.into_inner();
         let mut t = Transition::default();
         t.target = token!(tokens.next().unwrap());
-        if let Some(when) = tokens.next() {
-            t.cond = Some(Expr::compile(when, ns)?);
+        for next in tokens {
+            match next.as_rule() {
+                Rule::now_kw => t.now = true,
+                _ => t.cond = Some(Expr::compile(next, ns)?),
+            }
         }
         Ok(t)
     }
@@ -660,6 +684,26 @@ impl Compile for State {
     }
 
     fn source(&self, process: &str) -> Lines {
+        self.lines(process, false)
+    }
+
+    fn specialize(mut self, generics: &mut HashMap<Token, Type>, ns: &NameSpace) -> Self {
+        self.transitions = self.transitions.iter().map(|t| t.clone().specialize(generics, ns)).collect();
+        self
+    }
+
+    fn goto_def(&self) -> Option<Token> {
+        Some(self.ident.clone())
+    }
+}
+
+impl State {
+    pub(crate) fn uses_now(&self) -> bool {
+        self.transitions.iter().any(|t| t.now)
+    }
+
+    /// `with_now`: whether a state of the process uses `goto X now`.
+    pub(crate) fn lines(&self, process: &str, with_now: bool) -> Lines {
         let mut lines = Lines::new()
             << "case __" << process << "_process_t::" << &self.ident << ": {" << NewLine;
         if let Some(enter) = &self.on_enter {
@@ -677,19 +721,10 @@ impl Compile for State {
         }
         lines = lines << self.block.source("");
             for t in &self.transitions {
-                lines += t.source(process) << NewLine;
+                lines += (if with_now { t.source_with_now(process) } else { t.source(process) }) << NewLine;
             }
         lines << "break;" << NewLine
             << "}" << NewLine
-    }
-
-    fn specialize(mut self, generics: &mut HashMap<Token, Type>, ns: &NameSpace) -> Self {
-        self.transitions = self.transitions.iter().map(|t| t.clone().specialize(generics, ns)).collect();
-        self
-    }
-
-    fn goto_def(&self) -> Option<Token> {
-        Some(self.ident.clone())
     }
 }
 

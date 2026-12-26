@@ -72,7 +72,7 @@ squiggles in the editor:
 | Source | When | Examples |
 | --- | --- | --- |
 | Parser | as you type | `syntax error: unexpected `of`, expected …` with line and column |
-| Analysis | as you type | `goto` to a state that does not exist; `launch` of an unknown process; unreachable states; a process that is never launched; unused parameters; orders in a state whose transitions are all guarded (they repeat on every wake-up; not reported for orders in `on enter { }`, nor when a guard asks for what the order answered); a field or method that a ticker, the account, a position or an order does not have, with the likely name (`clsoe`: did you mean `close`?) |
+| Analysis | as you type | `goto` to a state that does not exist; `launch` of an unknown process; unreachable states; a process that is never launched; unused parameters; orders in a state whose transitions are all guarded (they repeat on every wake-up; not reported for orders in `on enter { }`, nor when a guard asks for what the order answered); a `now` that does nothing; a field or method that a ticker, the account, a position or an order does not have, with the likely name (`clsoe`: did you mean `close`?) |
 | Compiler | **⋯ → Compile** | whatever the real `compile` binary rejects |
 | Simulator | after a failed backtest | the line of a construct it cannot run |
 
@@ -161,7 +161,10 @@ provide, a range with no bars, or a range longer than a backtest takes.
 It interprets the strategy and follows the execution model of the generated C++
 (see [sml-language.md](sml-language.md#processes-and-states)): a process wakes on
 its interval (every bar if it `listen`s), runs the actions of its current state,
-then tries the `goto`s in order, and the new state runs on the next wake-up.
+then tries the `goto`s in order, and the new state runs on the next wake-up, or in
+the same one after [`goto X now`](sml-language.md#acting-on-the-same-bar). The state
+timeline shows the state each bar began in, so a state that was only passed through
+is not in it; the trades name the state that ordered.
 
 | Behaviour | In the simulator |
 | --- | --- |

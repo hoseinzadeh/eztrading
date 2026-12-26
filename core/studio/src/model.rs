@@ -50,6 +50,8 @@ pub enum Interval {
 #[derive(Debug, Clone)]
 pub struct Goto {
     pub target: String,
+    /// `goto X now`: X runs in the same wake-up, unless it already has.
+    pub now: bool,
     pub guard: Option<Expr>,
     pub line: usize,
     pub col: usize,
@@ -181,6 +183,7 @@ fn friendly(rule: Rule) -> &'static str {
         typ | typ_path | primary_types => "a type",
         goto => "`goto`",
         on_enter => "`on enter`",
+        now_kw => "`now`",
         state => "`state`",
         interval => "`every`",
         display => "`as \"label\"`",
@@ -465,8 +468,9 @@ fn state(p: Pair<Rule>) -> State {
                 let (line, col) = (line_of(&part), col_of(&part));
                 let mut it = part.into_inner();
                 let target = it.next().unwrap().as_str().trim().to_owned();
-                let guard = it.next().map(ast::expr);
-                st.gotos.push(Goto { target, guard, line, col });
+                let now = it.peek().is_some_and(|p| p.as_rule() == Rule::now_kw);
+                let guard = it.nth(now as usize).map(ast::expr);
+                st.gotos.push(Goto { target, now, guard, line, col });
             }
             Rule::state_block => {
                 if let Some(enter) = part.clone().into_inner().next().filter(|p| p.as_rule() == Rule::on_enter) {
@@ -517,6 +521,15 @@ mod tests {
         assert_eq!(ast::show(wait.gotos[0].guard.as_ref().unwrap()), "Tickers[sym] < floor");
         assert!(p.states[1].gotos[0].guard.is_none());
         assert_eq!(p.states[1].actions.len(), 1);
+    }
+
+    #[test]
+    fn now_after_the_target_is_a_word_only_there() {
+        let s = parse("machine M { init { launch (p, now); } process p { let now = 1; state now: goto B now on now > 1, goto nowhere on now > 0, goto now; state B: goto now now; state nowhere: goto B now; } }").unwrap();
+        let gotos: Vec<_> = s.machines[0].processes[0].states.iter().flat_map(|s| &s.gotos).map(|g| (g.target.as_str(), g.now, g.guard.as_ref().map(ast::show))).collect();
+        assert_eq!(gotos, [("B", true, Some("now > 1".into())), ("nowhere", false, Some("now > 0".into())), ("now", false, None), ("now", true, None), ("B", true, None)]);
+        let err = parse("machine M { process p { state A: goto A nov; } }").unwrap_err();
+        assert!(err.message.contains("`now`"), "{}", err.message);
     }
 
     #[test]

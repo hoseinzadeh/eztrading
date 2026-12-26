@@ -6,7 +6,8 @@
 //! * a process wakes up on its interval (or on every bar if it `listen`s);
 //! * on each wake-up it runs the actions of its **current** state, then tries the
 //!   state's `goto`s in order; the first true guard changes the state, and the
-//!   new state runs on the *next* wake-up;
+//!   new state runs on the *next* wake-up, or in the same one after `goto X now`
+//!   (each state at most once per wake-up);
 //! * guards are plain booleans, evaluated on every wake-up.
 //!
 //! What it deliberately is **not**: the C++ engine. `SandBox` in the runtime
@@ -377,6 +378,8 @@ struct Instance {
     state: usize,
     /// Whether the state's `on enter` block has run since the state was entered.
     entered: bool,
+    /// The states it was in during the latest wake, from the one it woke in to the one it is in now.
+    path: Vec<usize>,
     env: Env,
     started: bool,
     every: usize,
@@ -1897,7 +1900,7 @@ impl<'a> Interp<'a> {
                 let every_secs = self.every_secs(process, &mut inst_env)?;
                 let every = every_secs.map_or(1, |s| ((s / self.market.bar_secs).round() as usize).max(1));
                 let every_ms = every_secs.map(|s| s * 1000.0);
-                out.push(Instance { name, proc_idx, state, entered: false, env: inst_env, started: false, every, wakes_every_bar: process.listens, every_ms, due_ms: None });
+                out.push(Instance { name, proc_idx, state, entered: false, path: vec![], env: inst_env, started: false, every, wakes_every_bar: process.listens, every_ms, due_ms: None });
             }
         }
         Ok(out)
@@ -1922,10 +1925,25 @@ impl<'a> Interp<'a> {
     fn wake(&mut self, inst: &mut Instance) -> R<()> {
         let process = &self.machine.processes[inst.proc_idx];
         self.st.cur_process = inst.name.clone();
+        inst.path.clear();
+        inst.path.push(inst.state);
         if !inst.started {
             inst.started = true;
             self.exec_stmts(&process.prologue, &mut inst.env)?;
         }
+        // Each state runs at most once per wake, so a ring of `goto X now` ends.
+        let mut ran = vec![];
+        while !ran.contains(&inst.state) {
+            ran.push(inst.state);
+            if !self.run_state(process, inst)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs the state the process is in. True if a `goto X now` moved it.
+    fn run_state(&mut self, process: &Process, inst: &mut Instance) -> R<bool> {
         let state = &process.states[inst.state];
         self.st.cur_state = state.name.clone();
         self.st.line = state.line;
@@ -1951,16 +1969,19 @@ impl<'a> Interp<'a> {
             };
             if fire {
                 match process.states.iter().position(|s| s.name == g.target) {
-                    Some(i) => (inst.state, inst.entered) = (i, false),
+                    Some(i) => {
+                        (inst.state, inst.entered) = (i, false);
+                        inst.path.push(i);
+                    }
                     None => {
                         self.st.line = g.line;
                         return self.err(format!("`goto {}`: process `{}` has no state with that name", g.target, process.name));
                     }
                 }
-                break;
+                return Ok(g.now);
             }
         }
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -2369,7 +2390,6 @@ impl Engine {
                 Some((at, fresh)) => wakes_at(inst, at, fresh),
             };
             if wakes {
-                let before = inst.state;
                 match it.wake(inst) {
                     Ok(()) | Err(Fail::NoHistory) => {}
                     Err(f) => {
@@ -2377,9 +2397,9 @@ impl Engine {
                         break;
                     }
                 }
-                if inst.state != before {
-                    let states = &machine.processes[inst.proc_idx].states;
-                    transitions.push(Transition { bar: idx, process: inst.name.clone(), from: states[before].name.clone(), to: states[inst.state].name.clone() });
+                let states = &machine.processes[inst.proc_idx].states;
+                for hop in inst.path.windows(2).filter(|hop| hop[0] != hop[1]) {
+                    transitions.push(Transition { bar: idx, process: inst.name.clone(), from: states[hop[0]].name.clone(), to: states[hop[1]].name.clone() });
                 }
             }
         }
@@ -2980,6 +3000,86 @@ machine M {
         let seen: Vec<_> = b.trades.iter().map(|t| (t.bar, t.side, t.state.as_str())).collect();
         // Entered by the launch, once more by each `goto B` out of B, and again on coming back.
         assert_eq!(seen, [(0, "buy", "A"), (4, "sell", "B"), (5, "sell", "B"), (7, "buy", "A")]);
+    }
+
+    #[test]
+    fn goto_now_runs_the_new_state_on_the_same_bar() {
+        let src = |now: &str| format!("machine M {{ param sym: Symbol; param account: Account = SandBox; init {{ launch (p, WAIT); }}
+            process p {{ listen Tickers[sym];
+              state WAIT: goto BUY {now} on Tickers[sym] < 10;
+              state BUY: goto HOLD {{ account.buy(sym, 1); }}
+              state HOLD: goto SELL {now} on Tickers[sym] > 15;
+              state SELL: goto WAIT {{ account.sell(sym, 1); }} }} }}");
+        let closes = [12.0, 9.0, 11.0, 16.0, 17.0, 9.5, 9.0, 16.5, 18.0];
+        for fill in [bk::FillRule::SameClose, bk::FillRule::NextOpen] {
+            let seen = |now: &str| {
+                let b = run(&src(now), &closes, Config { fill, ..Config::default() }).unwrap();
+                b.trades.iter().map(|t| (t.bar, t.side, t.price, t.state.clone())).collect::<Vec<_>>()
+            };
+            // Prices given as closes open at the close before, so the next open is the signal's close.
+            let later = (fill == bk::FillRule::NextOpen) as usize;
+            let at = |bar: usize, side: &'static str, state: &str| (bar + later, side, closes[bar], state.to_string());
+            assert_eq!(seen("now"), [at(1, "buy", "BUY"), at(3, "sell", "SELL"), at(5, "buy", "BUY"), at(7, "sell", "SELL")], "{fill:?}");
+            assert_eq!(seen("")[..3], [at(2, "buy", "BUY"), at(4, "sell", "SELL"), at(6, "buy", "BUY")], "{fill:?}");
+        }
+    }
+
+    #[test]
+    fn goto_now_trades_like_an_order_written_into_the_block() {
+        // The same strategy three ways: with `now`, with the order in an `if` in the block of the
+        // state that sees the signal, and with a plain `goto`.
+        let machine = |states: &str| format!("machine M {{ param sym: Symbol; param account: Account = SandBox; init {{ launch (p, START); }}
+            process p {{ listen Tickers[sym]; let stretched = false; let calm = false; let core = 0.0;
+              state START: goto HOLD {{ core = floor(9000 / Tickers[sym].close); account.buy(sym, core); }} {states} }} }}");
+        let with = |now: &str| machine(&format!("
+              state HOLD: goto TRIM {now} on Tickers[sym] > Tickers[sym].sma(10) * 1.03;
+              state TRIM: goto WAIT {{ account.sell(sym, floor(core / 4)); }}
+              state WAIT: goto REFILL {now} on Tickers[sym] < Tickers[sym].sma(10);
+              state REFILL: goto HOLD {{ account.buy(sym, floor(core / 4)); }}"));
+        let by_hand = machine("
+              state HOLD: goto WAIT on stretched { stretched = Tickers[sym] > Tickers[sym].sma(10) * 1.03; if stretched { account.sell(sym, floor(core / 4)); } }
+              state WAIT: goto HOLD on calm { calm = Tickers[sym] < Tickers[sym].sma(10); if calm { account.buy(sym, floor(core / 4)); } }");
+        let mut x = 7u64;
+        let mut price = 100.0;
+        let bars: Vec<Bar> = (0..1000).map(|i| {
+            let mut step = || {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (x >> 33) as f64 / (1u64 << 31) as f64 - 0.5
+            };
+            let open = price * (1.0 + 0.02 * step());
+            price = open * (1.0 + 0.04 * step());
+            Bar { label: market::label(i, 86_400.0), open, high: open.max(price) * 1.003, low: open.min(price) * 0.997, close: price, volume: 1000.0 }
+        }).collect();
+        for fill in [bk::FillRule::SameClose, bk::FillRule::NextOpen] {
+            let result = |src: &str| {
+                let market = Market::single("TEST", bars.clone(), 86_400.0);
+                let b = backtest(&parse(src).unwrap(), &market, &Config { fill, initial_cash: 10_000.0, fee_bps: 1.0, slippage_bps: 5.0, ..Config::default() }).unwrap();
+                (b.trades.iter().map(|t| (t.bar, t.side, t.shares, t.price)).collect::<Vec<_>>(), b.equity.clone())
+            };
+            let (now, hand, plain) = (result(&with("now")), result(&by_hand), result(&with("")));
+            assert!(now.0.len() > 30, "{}", now.0.len());
+            assert_eq!(now, hand, "{fill:?}");
+            assert_ne!(now, plain, "{fill:?}");
+        }
+    }
+
+    #[test]
+    fn goto_now_runs_each_state_once_per_wake_up_and_reports_every_step() {
+        let src = "machine M { param sym: Symbol; param account: Account = SandBox; init { launch (p, A); }
+            process p { listen Tickers[sym];
+              state A: goto B now { account.buy(sym, 1); }
+              state B: goto C now on Tickers[sym] > 10, goto B now { on enter { account.buy(sym, 2); } }
+              state C: goto A now { account.sell(sym, 1); } } }";
+        let mut e = engine(src, &Config::default());
+        let mut seen = vec![];
+        for (i, p) in [11.0, 9.0, 9.0, 12.0].iter().enumerate() {
+            let r = e.step(&bar_of(*p, i)).unwrap();
+            let states: Vec<_> = r.trades.iter().map(|t| t.state.as_str()).collect();
+            let steps: Vec<_> = r.transitions.iter().map(|t| format!("{}{}", t.from, t.to)).collect();
+            seen.push(format!("{} | {} | {}", states.join(" "), steps.join(" "), e.processes()[0].state));
+        }
+        // Back in A, A waits for the next wake-up; B sent to itself is entered again at the next.
+        assert_eq!(seen, ["A B C | AB BC CA | A", "A B | AB | B", "B |  | B", "B C A | BC CA AB | B"]);
     }
 
     #[test]

@@ -83,7 +83,14 @@ machine TrendWithStops {
 2. **On each wake-up it runs only its current state:** first the `{ }` block, then
    the `goto`s from top to bottom. The first one that is true moves it.
 3. **The new state runs on the next wake-up**, not right away. A signal on one bar
-   buys on the next.
+   buys on the next. To act on the same bar, write `now` after the state's name:
+
+   ```sml
+   state FLAT: goto BUY now on Tickers[sym] < floor;
+   ```
+
+   `BUY` then runs at once, on the same prices. Each state runs at most once per
+   wake-up, so states that send each other on with `now` cannot go round for ever.
 4. **The `{ }` block runs on every wake-up spent in that state.** Put an order in a
    state of its own whose `goto` has no `on`, as `BUY` and `SELL` do above.
    Otherwise the order repeats on every bar. Or put it in `on enter { }`, which runs
@@ -122,6 +129,7 @@ machine TrendWithStops {
 | Buy with a limit order (Studio only) | `let o = account.buy_limit(sym, 5, T.close * 0.98);` |
 | Sell short (Studio's simulated account only) | `pos = account.short(sym, 5);` |
 | Act once on entering a state | `state LONG: goto SELL on ... { on enter { pos = account.buy(sym, 5); } }` |
+| Act on the bar of the signal, not the next | `state FLAT: goto BUY now on ...;` |
 | Remember a value | `let entry: float;` next to `listen`, outside the states |
 | A setting | `param stop: float = 0.05 as "Stop loss";` |
 | How often to wake | `every 5 min`, `every 1 day`, `every day at 09:30` |

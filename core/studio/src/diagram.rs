@@ -38,6 +38,8 @@ pub struct Edge {
     pub from: String,
     pub to: String,
     pub guard: Option<String>,
+    /// `goto X now`: the target runs in the same wake-up.
+    pub now: bool,
     /// 1-based position among the state's transitions (they are tried in order).
     pub priority: usize,
     pub line: usize,
@@ -82,6 +84,7 @@ fn process_graph(m: &Machine, p: &Process) -> ProcessGraph {
                 from: st.name.clone(),
                 to: g.target.clone(),
                 guard: g.guard.as_ref().map(show),
+                now: g.now,
                 priority: i + 1,
                 line: g.line,
             })
@@ -153,11 +156,12 @@ fn mermaid_for(m: &MachineGraph) -> String {
             if !p.states.iter().any(|s| s.name == e.to) {
                 continue; // a goto to a missing state is reported by the analysis
             }
+            let now = if e.now { "now " } else { "" };
             let text = match (&e.guard, multi(&e.from)) {
-                (Some(g), true) => format!("{}. {}", e.priority, shorten(g, 40)),
-                (Some(g), false) => shorten(g, 40),
-                (None, true) => format!("{}. otherwise", e.priority),
-                (None, false) => String::new(),
+                (Some(g), true) => format!("{}. {now}{}", e.priority, shorten(g, 40)),
+                (Some(g), false) => format!("{now}{}", shorten(g, 40)),
+                (None, true) => format!("{}. {now}otherwise", e.priority),
+                (None, false) => now.trim_end().to_owned(),
             };
             if text.is_empty() {
                 out.push_str(&format!("    p{pi}_{} --> p{pi}_{}\n", e.from, e.to));
@@ -221,6 +225,16 @@ mod tests {
         let d = diagram(&s, Some("TrailingStopWithProfit"));
         assert!(d.mermaid.contains("1. pos #gt; 0"), "{}", d.mermaid);
         assert!(d.mermaid.contains("2. pos == 0"), "{}", d.mermaid);
+    }
+
+    #[test]
+    fn a_goto_on_the_same_bar_is_marked() {
+        let s = parse("machine M { init { launch (p, A); } process p { state A: goto B now on x < 1; state B: goto C now; state C: goto A now on x < 1, goto B; } }").unwrap();
+        let d = diagram(&s, None);
+        for line in ["p0_A -->|\"now x #lt; 1\"| p0_B", "p0_B -->|\"now\"| p0_C", "p0_C -->|\"1. now x #lt; 1\"| p0_A", "p0_C -->|\"2. otherwise\"| p0_B"] {
+            assert!(d.mermaid.contains(line), "{line}\n{}", d.mermaid);
+        }
+        assert_eq!(d.machines[0].processes[0].edges.iter().map(|e| e.now).collect::<Vec<_>>(), [true, true, true, false]);
     }
 
     #[test]

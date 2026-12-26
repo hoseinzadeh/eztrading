@@ -1,0 +1,131 @@
+// `goto X now` runs state X in the same wake-up, on the same bar.
+use std::*;
+
+machine SameBar {
+    param sym: Symbol = "TEST" as "Symbol";
+    param account: Account = SandBox as "Brokerage Account";
+
+    init {
+        launch (trade(sym), FLAT);
+        launch (ring(sym), A);
+        launch (itself(sym), A);
+        launch (patient(sym), WAIT);
+        launch (hasty(sym), FIRST);
+        launch (word(sym), now);
+        launch (loops(sym), ODD);
+    }
+
+    // The order is placed on the bar of the signal, and the state after it runs on the next bar.
+    process trade(sym: Symbol) {
+        listen Tickers[sym];
+        let bar = 0;
+        let entry = 0.0;
+        let held = 0.0;
+
+        state FLAT: goto BUY now on Tickers[sym] < 95 { bar = bar + 1; }
+
+        state BUY: goto HOLD {
+            on enter {
+                entry = Tickers[sym].close;
+                held = account.buy(sym, 10, "dip").shares;
+            }
+            printf("trade: bought at %.2f on bar %d, held %.0f", entry, bar, held);
+        }
+
+        state HOLD:
+            goto SELL now on Tickers[sym] >= entry * 1.05,
+            goto STOP now on Tickers[sym] <= entry * 0.9
+        { bar = bar + 1; }
+
+        // two in a row: SELL, then REST, all on one bar
+        state SELL: goto REST now {
+            held = account.sell(sym, 10, "target").shares;
+            printf("trade: sold at %.2f on bar %d, held %.0f", Tickers[sym].close, bar, held);
+        }
+
+        state STOP: goto REST now {
+            held = account.sell(sym, 10, "stop").shares;
+            printf("trade: stopped at %.2f on bar %d, held %.0f", Tickers[sym].close, bar, held);
+        }
+
+        state REST: goto FLAT on Tickers[sym] > 100 {
+            on enter { printf("trade: resting from bar %d", bar); }
+            bar = bar + 1;
+        }
+    }
+
+    // Three states that send each other on for ever: each runs once per wake-up.
+    process ring(sym: Symbol) {
+        listen Tickers[sym];
+        let laps = 0;
+
+        state A: goto B now { on enter { laps = laps + 1; } printf("ring: A %d", laps); }
+        state B: goto C now on laps % 3 > 0, goto A on true { printf("ring: B %d", laps); }
+        state C: goto A now { on enter { printf("ring: into C %d", laps); } }
+    }
+
+    // `now` to the state itself is a plain `goto`.
+    process itself(sym: Symbol) {
+        listen Tickers[sym];
+        let wakes = 0;
+
+        state A: goto A now on wakes % 2 == 1 {
+            on enter { printf("itself: entered at wake %d", wakes); }
+            wakes = wakes + 1;
+        }
+    }
+
+    // The state it goes to has too few bars yet: it is tried again at the next wake-up.
+    process patient(sym: Symbol) {
+        listen Tickers[sym];
+
+        state WAIT: goto ASK now { printf("patient: once"); }
+
+        state ASK: goto DONE now {
+            on enter { printf("patient: asks"); let average = Tickers[sym].sma(5); }
+            printf("patient: average %.4f", Tickers[sym].sma(6));
+        }
+
+        state DONE { on enter { printf("patient: done"); } }
+    }
+
+    // An order in one state does not end the `on enter` of the next one early.
+    process hasty(sym: Symbol) {
+        listen Tickers[sym];
+
+        state FIRST: goto SECOND now { account.buy(sym, 1); printf("hasty: ordered"); }
+
+        state SECOND: goto DONE on true {
+            on enter { let average = Tickers[sym].sma(8); printf("hasty: average %.4f", average); }
+            printf("hasty: second");
+        }
+
+        state DONE;
+    }
+
+    // `now` is still a name like any other.
+    process word(sym: Symbol) {
+        listen Tickers[sym];
+        let now = 0;
+
+        state now: goto nowhere on now > 2, goto now { now = now + 1; }
+        state nowhere: goto now now { printf("word: %d", now); now = 0; }
+    }
+
+    // Loops in the block, and `now` with and without a condition.
+    process loops(sym: Symbol) {
+        listen Tickers[sym];
+        let n = 0;
+
+        state ODD: goto SKIP now on n % 4 == 3, goto EVEN now {
+            for i in 0..4 {
+                if i == 1 { continue; }
+                if i == 3 { break; }
+                n = n + i;
+            }
+            n = n + 1;
+        }
+        state EVEN: goto ODD { printf("loops: %d", n); }
+        state SKIP: goto ODD { printf("loops: skipped %d", n); n = 0; }
+    }
+}

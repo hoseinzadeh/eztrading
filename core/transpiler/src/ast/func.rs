@@ -345,10 +345,15 @@ impl Compile for ProcFn {
         }
         // An indicator without enough bars skips the wake (as in Studio); any other error is
         // reported and stops the whole run, as in Studio.
-        lines = lines << "try {" << NewLine
-            <<    "switch (__current_process__->state) {" << NewLine;
+        lines = lines << "try {" << NewLine;
+        // `goto X now` runs X in this wake too, but no state twice, so a ring of them ends.
+        let with_now = self.func.block.states().iter().any(|s| s.uses_now());
+        if with_now {
+            lines = lines << format!("bool __ran[{}] = {{}};\n__run_state:\n__ran[__current_process__->state] = true;\n", states.len()).as_str();
+        }
+        lines = lines << "switch (__current_process__->state) {" << NewLine;
         for state in self.func.block.states() {
-            lines += state.source(self.func.ident.as_str());
+            lines += state.lines(self.func.ident.as_str(), with_now);
         }
         let named: String = states.iter().map(|s| format!("case __{1}_process_t::{0}: __out.state(\"{0}\"); break;\n", s.as_str(), self.func.ident.as_str())).collect();
         let keep: String = vars.iter().map(|v| format!("__out.var(\"{0}\", {0});\n", v.as_str())).collect();
