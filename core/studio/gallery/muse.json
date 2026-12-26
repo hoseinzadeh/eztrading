@@ -1,0 +1,16 @@
+{
+  "id": "muse",
+  "group": "ai",
+  "name": "Muse",
+  "about": "By Meta",
+  "page": {
+    "label": "Open Meta's developer page",
+    "url": "https://dev.meta.ai/"
+  },
+  "steps": [
+    "Open the developer page and sign in, or make an account. Add credit if it has none.",
+    "Open API keys, press Create API key, and copy it.",
+    "Paste the key below, press Test, then Save."
+  ],
+  "note": "This uses Meta's API, which is billed apart from the Muse app. Meta may not offer it in every country yet."
+}

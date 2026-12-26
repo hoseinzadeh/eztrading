@@ -2014,7 +2014,7 @@ const aiOpen = { apps: false, assistant: false, providers: false };
 function renderAiApps(page) {
   const { address, sign_in: signIn, apps } = aiUi.apps;
   const own = ['localhost', '127.0.0.1', '[::1]'].includes(new URL(address).hostname);
-  const body = el('details', { className: 'more', id: 'ai-apps', open: aiOpen.apps }, el('summary', { textContent: 'Use EZTrading from Claude or ChatGPT' + (apps.length ? ` (${apps.length} connected)` : '') }));
+  const body = el('details', { className: 'more', id: 'ai-apps', open: aiOpen.apps }, el('summary', { textContent: 'Use EZTrading from Claude, ChatGPT, Muse and other AI apps' + (apps.length ? ` (${apps.length} connected)` : '') }));
   body.addEventListener('toggle', (ev) => { aiOpen.apps = ev.target.open; });
   page.append(body);
   body.append(el('p', { className: 'hint', textContent: 'Ask the AI app you already use to write a strategy, test it and run it as a practice bot here. It uses your subscription there, not a key. It cannot trade real money or see your keys.' }));
@@ -2031,14 +2031,26 @@ function renderAiApps(page) {
   guide.append(el('div', { className: 'ai-app-address' }, box, copy));
   const site = (href, text) => el('a', { href, target: '_blank', rel: 'noopener noreferrer', textContent: text });
   if (own) {
-    guide.append(el('p', { className: 'hint', textContent: 'This Studio is on your own computer, so only apps on this computer reach it. Claude and ChatGPT in the browser need a Studio with a public https address.' }));
+    guide.append(el('p', { className: 'hint', textContent: 'This Studio is on your own computer, so only apps on this computer reach it. Claude, ChatGPT, Muse and other apps on the web need a Studio with a public https address.' }));
   } else {
     guide.append(el('ul', {},
       el('li', {}, el('b', { textContent: 'Claude: ' }), 'open ', site('https://claude.ai/customize/connectors', 'Connectors'), ', choose Add, then Add custom connector, and paste the address.'),
-      el('li', {}, el('b', { textContent: 'ChatGPT: ' }), 'open ', site('https://chatgpt.com/plugins', 'Plugins'), ', choose +, then Add custom MCP server, paste the address and pick OAuth.')),
+      el('li', {}, el('b', { textContent: 'ChatGPT: ' }), 'open ', site('https://chatgpt.com/plugins', 'Plugins'), ', choose +, then Add custom MCP server, paste the address and pick OAuth.'),
+      el('li', {}, el('b', { textContent: 'Muse: ' }), 'open Settings, then Connectors, add a custom connector and paste the address.'),
+      el('li', {}, el('b', { textContent: 'Gemini: ' }), 'open ', site('https://gemini.google.com/apps', 'Connected apps'), ', find Custom apps, choose Add a custom app and paste the address.'),
+      el('li', {}, el('b', { textContent: 'Grok: ' }), 'open ', site('https://grok.com/connectors', 'Connectors'), ', choose New Connector, then Custom, and paste the address.'),
+      el('li', {}, el('b', { textContent: 'Mistral: ' }), 'open Connectors, choose Add Connector, then Custom MCP Connector, name it eztrading and paste the address.'),
+      el('li', {}, el('b', { textContent: 'Perplexity: ' }), 'open Plugins, choose Add custom, then Add MCP connector, then Remote, and paste the address.')),
       el('p', { textContent: 'It then opens this site: sign in and allow it.' }));
   }
-  guide.append(el('p', { className: 'hint', textContent: 'Claude Code, in a terminal:' }), el('code', { className: 'ai-app-command', textContent: `claude mcp add --transport http eztrading ${address}` }));
+  const command = (text) => el('code', { className: 'ai-app-command', textContent: text });
+  guide.append(el('details', { className: 'more' }, el('summary', { textContent: 'Apps on your computer: Claude Code, Codex, Gemini CLI, Cursor, VS Code' }),
+    el('ul', {},
+      el('li', {}, el('b', { textContent: 'Claude Code' }), command(`claude mcp add --transport http eztrading ${address}`)),
+      el('li', {}, el('b', { textContent: 'Codex' }), command(`codex mcp add eztrading --url ${address}`)),
+      el('li', {}, el('b', { textContent: 'Gemini CLI' }), command(`gemini mcp add --transport http eztrading ${address}`)),
+      el('li', {}, el('b', { textContent: 'Cursor' }), ', in ~/.cursor/mcp.json', command(JSON.stringify({ mcpServers: { eztrading: { url: address } } }))),
+      el('li', {}, el('b', { textContent: 'VS Code: ' }), 'run the command MCP: Add Server, choose HTTP and paste the address.'))));
   if (!signIn) guide.append(el('p', { className: 'hint', textContent: 'This Studio runs without sign-in, so any program on this computer can use this address.' }));
   body.append(guide);
 

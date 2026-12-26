@@ -211,6 +211,11 @@ impl HttpChat {
         self.spec.chat.as_ref().map(|c| c.format).unwrap_or(ChatFormat::Openai)
     }
 
+    /// The extra text fields of an assistant message that the next request returns.
+    fn send_back(&self) -> &[String] {
+        self.spec.chat.as_ref().map(|c| c.send_back.as_slice()).unwrap_or_default()
+    }
+
     fn redact(&self, s: &str) -> String {
         match self.key.as_deref().filter(|k| k.len() >= 4) {
             Some(k) => s.replace(k, "<key>"),
@@ -223,7 +228,7 @@ impl HttpChat {
         let chat = self.spec.chat.as_ref().expect("checked in new");
         let mut body = match chat.format {
             ChatFormat::Anthropic => anthropic::body(&self.model, req),
-            ChatFormat::Openai => openai::body(&self.model, req),
+            ChatFormat::Openai => openai::body(&self.model, req, &chat.send_back),
             ChatFormat::Gemini => gemini::body(req),
         };
         let (tokens_at, temp_at) = match chat.format {
@@ -245,7 +250,7 @@ impl HttpChat {
     fn decode(&self, reply: &Value) -> Result<ChatReply, AiError> {
         match self.format() {
             ChatFormat::Anthropic => anthropic::decode(reply),
-            ChatFormat::Openai => openai::decode(reply),
+            ChatFormat::Openai => openai::decode(reply, self.send_back()),
             ChatFormat::Gemini => gemini::decode(reply),
         }
     }
@@ -357,7 +362,7 @@ impl HttpChat {
                 break;
             }
             // From here on text may already have reached the reader, so there is no retry.
-            let mut acc = openai::Stream::default();
+            let mut acc = openai::Stream::new(self.send_back());
             let mut total = 0u64;
             loop {
                 match rx.recv() {
@@ -562,7 +567,7 @@ mod anthropic {
 mod openai {
     use super::*;
 
-    pub fn body(model: &str, req: &ChatRequest) -> Value {
+    pub fn body(model: &str, req: &ChatRequest, send_back: &[String]) -> Value {
         let mut messages = vec![];
         if !req.system.is_empty() {
             messages.push(json!({"role": "system", "content": req.system}));
@@ -570,13 +575,18 @@ mod openai {
         for m in req.messages {
             match m {
                 ChatMessage::User(t) => messages.push(json!({"role": "user", "content": t})),
-                ChatMessage::Assistant { text, calls, .. } => {
+                ChatMessage::Assistant { text, calls, raw } => {
                     let mut msg = json!({"role": "assistant", "content": if text.is_empty() && !calls.is_empty() { Value::Null } else { json!(text) }});
                     if !calls.is_empty() {
                         msg["tool_calls"] = json!(calls
                             .iter()
                             .map(|c| json!({"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.input.to_string()}}))
                             .collect::<Vec<_>>());
+                    }
+                    for k in send_back {
+                        if let Some(v) = raw.as_ref().and_then(|r| r.get(k)).filter(|v| v.is_string()) {
+                            msg[k] = v.clone();
+                        }
                     }
                     messages.push(msg);
                 }
@@ -599,7 +609,7 @@ mod openai {
         body
     }
 
-    pub fn decode(v: &Value) -> Result<ChatReply, AiError> {
+    pub fn decode(v: &Value, send_back: &[String]) -> Result<ChatReply, AiError> {
         let choice = v.get("choices").and_then(|c| c.get(0)).ok_or_else(|| AiError::BadReply("no `choices` in the reply".into()))?;
         let msg = &choice["message"];
         let text = match &msg["content"] {
@@ -625,6 +635,7 @@ mod openai {
                     .collect()
             })
             .unwrap_or_default();
+        let kept: Map<String, Value> = send_back.iter().filter(|k| msg[k.as_str()].is_string()).map(|k| (k.clone(), msg[k.as_str()].clone())).collect();
         let refused = msg["refusal"].as_str().map_or(false, |r| !r.trim().is_empty());
         let stop = match choice["finish_reason"].as_str().unwrap_or("") {
             _ if refused => Stop::Refusal,
@@ -641,7 +652,7 @@ mod openai {
             stop,
             input_tokens: v["usage"]["prompt_tokens"].as_u64().unwrap_or(0),
             output_tokens: v["usage"]["completion_tokens"].as_u64().unwrap_or(0),
-            raw: None,
+            raw: (!kept.is_empty()).then(|| Value::Object(kept)),
         })
     }
 
@@ -655,9 +666,15 @@ mod openai {
         finish: Option<String>,
         input_tokens: u64,
         output_tokens: u64,
+        /// The fields the next request returns, with their text so far.
+        send_back: Vec<(String, String)>,
     }
 
     impl Stream {
+        pub fn new(send_back: &[String]) -> Self {
+            Stream { send_back: send_back.iter().map(|k| (k.clone(), String::new())).collect(), ..Default::default() }
+        }
+
         /// Takes one line of the event stream. True once the stream says it is done.
         pub fn feed(&mut self, line: &str, on_text: &mut dyn FnMut(&str) -> bool) -> Result<bool, AiError> {
             let line = line.trim();
@@ -685,6 +702,9 @@ mod openai {
                 if !on_text(t) {
                     return Err(AiError::Provider("the request was cancelled".into()));
                 }
+            }
+            for (k, text) in &mut self.send_back {
+                text.push_str(delta[k.as_str()].as_str().unwrap_or_default());
             }
             if let Some(r) = delta["refusal"].as_str() {
                 self.refusal.push_str(r);
@@ -725,10 +745,20 @@ mod openai {
                     .map(|(id, name, args)| json!({"id": id, "type": "function", "function": {"name": name, "arguments": args}}))
                     .collect::<Vec<_>>());
             }
-            decode(&json!({
-                "choices": [{"message": msg, "finish_reason": self.finish}],
-                "usage": {"prompt_tokens": self.input_tokens, "completion_tokens": self.output_tokens},
-            }))
+            let mut names = vec![];
+            for (k, text) in self.send_back {
+                if !text.is_empty() {
+                    msg[k.as_str()] = json!(text);
+                }
+                names.push(k);
+            }
+            decode(
+                &json!({
+                    "choices": [{"message": msg, "finish_reason": self.finish}],
+                    "usage": {"prompt_tokens": self.input_tokens, "completion_tokens": self.output_tokens},
+                }),
+                &names,
+            )
         }
     }
 }
@@ -1135,11 +1165,11 @@ mod tests {
 
     #[test]
     fn refusals_and_cut_off_answers_are_reported() {
-        let r = openai::decode(&json!({"choices":[{"finish_reason":"stop","message":{"content":null,"refusal":"no"}}]})).unwrap();
+        let r = openai::decode(&json!({"choices":[{"finish_reason":"stop","message":{"content":null,"refusal":"no"}}]}), &[]).unwrap();
         assert_eq!((r.stop, r.text.as_str()), (Stop::Refusal, "no"));
         assert_eq!(anthropic::decode(&json!({"content":[],"stop_reason":"max_tokens"})).unwrap().stop, Stop::MaxTokens);
         assert_eq!(gemini::decode(&json!({"promptFeedback":{"blockReason":"SAFETY"}})).unwrap().stop, Stop::Refusal);
-        assert!(matches!(openai::decode(&json!({"error": "x"})), Err(AiError::BadReply(_))));
+        assert!(matches!(openai::decode(&json!({"error": "x"}), &[]), Err(AiError::BadReply(_))));
     }
 
     #[test]
@@ -1232,6 +1262,35 @@ mod tests {
         assert_eq!(r.calls, vec![ToolCall { id: "c1".into(), name: "check".into(), input: json!({"source": "x"}) }]);
         assert_eq!(r.stop, Stop::ToolUse);
         assert_eq!((r.input_tokens, r.output_tokens), (11, 7));
+    }
+
+    /// Some models want their thinking back while they work with tools; a mapping names the field.
+    #[test]
+    fn thinking_goes_back_when_the_mapping_asks_for_it() {
+        let whole = r#"{"choices":[{"finish_reason":"tool_calls","message":{"content":"","reasoning_content":"let me see","tool_calls":[{"id":"c1","type":"function","function":{"name":"check","arguments":"{}"}}]}}]}"#;
+        let pieces: &'static str = Box::leak(
+            events(&[
+                json!({"choices": [{"delta": {"role": "assistant", "content": null, "reasoning_content": "let "}}]}),
+                json!({"choices": [{"delta": {"reasoning_content": "me see"}}]}),
+                json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "check", "arguments": "{}"}}]}, "finish_reason": "tool_calls"}]}),
+            ])
+            .into_boxed_str(),
+        );
+        let (addr, _rx) = stand_in(vec![(200, "", whole), (200, "", pieces)]);
+        let mut c = chat("openai-chat", &addr, Some("sk-test-key"), ChatOptions::default());
+        c.spec.chat.as_mut().unwrap().send_back = vec!["reasoning_content".into()];
+        let msgs = [ChatMessage::User("hi".into())];
+        let req = ChatRequest { system: "", messages: &msgs, tools: &[] };
+        let mut shown = String::new();
+        for r in [c.chat(&req).unwrap(), c.chat_stream(&req, &mut |t| { shown.push_str(t); true }).unwrap()] {
+            assert_eq!((r.text.as_str(), r.raw.clone()), ("", Some(json!({"reasoning_content": "let me see"}))));
+            let sent = c.body(&ChatRequest { system: "", messages: &history(r.raw.clone()), tools: &[] });
+            assert_eq!((&sent["messages"][1]["reasoning_content"], &sent["messages"][1]["tool_calls"][0]["id"]), (&json!("let me see"), &json!("c1")));
+            // Without the setting nothing is kept or sent.
+            let plain = chat("openai-chat", &addr, Some("sk-test-key"), ChatOptions::default());
+            assert!(plain.body(&ChatRequest { system: "", messages: &history(r.raw), tools: &[] })["messages"][1].get("reasoning_content").is_none());
+        }
+        assert_eq!(shown, "", "thinking is not part of the answer");
     }
 
     #[test]

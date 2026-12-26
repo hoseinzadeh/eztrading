@@ -408,13 +408,14 @@ saves the key and tests it, and Coinbase and Binance.US need no key.
   market data, the button uses yours.
 * Pressing the button of a service you already connected opens your connection,
   with its saved key left alone.
+* A long list shows its first eight buttons, and **Show all** the rest.
 * A service shows its logo only where its owner's brand rules allow this use
   (`core/studio/gallery/logos/README.md`); the others show their name.
 
 To add a service, write its setup file and its steps, and list both in `ENTRIES`
 in `core/studio/src/gallery.rs`. The tests there check every entry.
 
-## From Claude, ChatGPT and other AI apps
+## From Claude, ChatGPT, Muse and other AI apps
 
 Studio is also an MCP server: an AI app you already use can write, test and
 backtest strategies here and run them as practice bots, never with real money.

@@ -1,0 +1,15 @@
+{
+  "id": "fireworks",
+  "group": "ai",
+  "name": "Fireworks AI",
+  "about": "Many open models",
+  "page": {
+    "label": "Open Fireworks AI's keys page",
+    "url": "https://app.fireworks.ai/settings/users/api-keys"
+  },
+  "steps": [
+    "Open the keys page and sign in, or make an account. Add credit if it has none.",
+    "Create an API key and copy it.",
+    "Paste the key below, press Test, then Save."
+  ]
+}

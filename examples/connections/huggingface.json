@@ -1,0 +1,83 @@
+{
+  "format": "eztrading-config",
+  "version": 1,
+  "configs": [
+    {
+      "kind": "inference_provider",
+      "name": "huggingface",
+      "body": {
+        "name": "huggingface",
+        "description": "Hugging Face's Inference Providers",
+        "base_url": "https://router.huggingface.co",
+        "path": "/v1/chat/completions",
+        "key": {
+          "env": "HF_TOKEN",
+          "required": true
+        },
+        "headers": {
+          "authorization": "Bearer {{key}}"
+        },
+        "fields": [
+          {
+            "key": "effort",
+            "label": "Thinking effort",
+            "kind": "select",
+            "options": [
+              "low",
+              "medium",
+              "high"
+            ],
+            "default": "low",
+            "help": "For strategy questions (AI.ask and the rest). Higher is slower and costs more. The strategy assistant has its own setting."
+          }
+        ],
+        "body": {
+          "model": "{{model}}",
+          "messages": [
+            {
+              "role": "system",
+              "content": "{{system}}"
+            },
+            {
+              "role": "user",
+              "content": "{{prompt}}"
+            }
+          ],
+          "max_tokens": "{{max_tokens}}",
+          "reasoning_effort": "{{effort}}"
+        },
+        "response": {
+          "text": "choices.0.message.content",
+          "input_tokens": "usage.prompt_tokens",
+          "output_tokens": "usage.completion_tokens",
+          "error": "error.message"
+        },
+        "chat": {
+          "format": "openai",
+          "effort": "reasoning_effort"
+        }
+      }
+    },
+    {
+      "kind": "inference_connection",
+      "name": "Hugging-Face",
+      "body": {
+        "name": "Hugging-Face",
+        "provider": "huggingface",
+        "description": "gpt-oss 120B by Together AI, through Hugging Face",
+        "model": "openai/gpt-oss-120b:together",
+        "max_tokens": 4096,
+        "timeout_secs": 60,
+        "calls_per_minute": 10,
+        "calls_per_day": 500,
+        "max_prompt_chars": 8000,
+        "input_cost_per_mtok": 0.15,
+        "output_cost_per_mtok": 0.6,
+        "max_cost_per_day": 2.0,
+        "params": {
+          "effort": "low"
+        }
+      }
+    }
+  ]
+}

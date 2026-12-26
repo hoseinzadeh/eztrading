@@ -3,7 +3,10 @@
 // (/api/gallery). A button only fills in a form: nothing is a connection until it is saved.
 'use strict';
 
-const gallery = { entries: [] };
+const gallery = { entries: [], all: false };
+
+/** How many buttons a group shows before "Show all". */
+const GALLERY_FIRST = 8;
 
 async function loadGallery() {
   if (!gallery.entries.length) gallery.entries = (await api('GET', '/api/gallery')).entries;
@@ -32,10 +35,13 @@ function galleryExisting(entry) {
   return s && s.connections.find((c) => c.name === name);
 }
 
-/** A button for each service of a group. */
+/** A button for each service of a group. A long list starts with its first few. */
 function galleryButtons(group) {
   const grid = el('div', { className: 'svc-grid' });
-  for (const entry of gallery.entries.filter((e) => e.group === group)) {
+  const entries = gallery.entries.filter((e) => e.group === group);
+  // One more button than fits is no longer than the "Show all" that would stand for it.
+  const long = entries.length > GALLERY_FIRST + 2;
+  entries.forEach((entry, n) => {
     const mark = entry.logo
       ? el('span', { className: 'svc-logo' }, el('img', { src: '/gallery/' + entry.logo, alt: '' }))
       : el('span', { className: 'svc-letter', textContent: entry.name[0] });
@@ -48,9 +54,19 @@ function galleryButtons(group) {
       b.disabled = true;
       try { await openGalleryEntry(entry); } catch (e) { say(`Cannot set up ${entry.name}: ${e.message}`, 'err'); } finally { b.disabled = false; }
     });
+    b.hidden = long && !gallery.all && n >= GALLERY_FIRST;
     grid.append(b);
-  }
-  return grid;
+  });
+  if (!long || gallery.all) return grid;
+  const more = el('button', { type: 'button', className: 'btn svc-all', textContent: `Show all ${entries.length}` });
+  more.addEventListener('click', () => {
+    gallery.all = true;
+    const hidden = [...grid.children].filter((b) => b.hidden);
+    hidden.forEach((b) => { b.hidden = false; });
+    more.remove();
+    hidden[0].focus();
+  });
+  return el('div', {}, grid, more);
 }
 
 function sameJson(a, b) {

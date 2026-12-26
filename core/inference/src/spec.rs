@@ -179,6 +179,11 @@ pub struct ChatSpec {
     /// Extra fields added to every conversation request (no placeholders).
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub body: Map<String, Value>,
+    /// Text fields of an assistant message that go back unchanged with the
+    /// next request, for the `openai` format: some models that think want
+    /// their `reasoning_content` back while they work with tools.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub send_back: Vec<String>,
 }
 
 impl ChatSpec {
@@ -199,6 +204,14 @@ impl ChatSpec {
                     return Err(format!("`chat.{name}` must be a dot path of field names, like `generationConfig.maxOutputTokens`"));
                 }
             }
+        }
+        if !self.send_back.is_empty() && self.format != ChatFormat::Openai {
+            return Err("`chat.send_back` is for the `openai` format only; the others send everything back already".into());
+        }
+        if let Some(bad) = self.send_back.iter().find(|k| {
+            k.is_empty() || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || ["role", "content", "refusal", "tool_calls", "tool_call_id"].contains(&k.as_str())
+        }) {
+            return Err(format!("`chat.send_back` takes the names of extra text fields, like `reasoning_content`, not `{bad}`"));
         }
         let mut used = vec![];
         walk_strings(&Value::Object(self.body.clone()), &mut |s| placeholders_in(s, &mut used));
@@ -647,6 +660,11 @@ mod tests {
         assert!(ProviderSpec::parse(&base(r#"{"format":"cobol"}"#)).is_err());
         let plain = ProviderSpec::parse(&base(r#"{"format":"openai"}"#)).unwrap();
         assert_eq!(plain.render_chat_path("m"), "/x");
+        // chat.send_back names extra text fields of the openai format.
+        assert!(ProviderSpec::parse(&base(r#"{"format":"openai","send_back":["reasoning_content"]}"#)).is_ok());
+        for bad in [r#"{"format":"openai","send_back":["content"]}"#, r#"{"format":"openai","send_back":["a.b"]}"#, r#"{"format":"gemini","send_back":["x"]}"#] {
+            assert!(ProviderSpec::parse(&base(bad)).unwrap_err().contains("send_back"), "{bad}");
+        }
     }
 
     fn with_fields(fields: &str, body: &str) -> Result<ProviderSpec, String> {
