@@ -62,6 +62,9 @@ pub(super) struct Grant {
     site: String,
     /// Whether it may start and stop practice bots.
     bots: bool,
+    /// Whether it asked for lasting access by that name (`offline_access`), so it is told so.
+    #[serde(default)]
+    lasting: bool,
     created: u64,
     last_used: u64,
     access: Vec<Token>,
@@ -83,6 +86,7 @@ pub(super) struct Code {
     redirect: String,
     challenge: String,
     bots: bool,
+    lasting: bool,
     until: u64,
     /// The connection made with it, once it has been used.
     used: Option<String>,
@@ -125,6 +129,7 @@ pub struct Allowed<'a> {
     /// The app's PKCE challenge (S256).
     pub challenge: &'a str,
     pub bots: bool,
+    pub lasting: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -132,6 +137,7 @@ pub struct Tokens {
     pub access: String,
     pub renew: String,
     pub bots: bool,
+    pub lasting: bool,
 }
 
 /// Why no tokens were given, as OAuth names it.
@@ -182,7 +188,7 @@ fn issue(id: &str, g: &mut Grant, now: u64) -> Result<Tokens, String> {
         let extra = list.len().saturating_sub(MAX_TOKENS);
         list.drain(..extra);
     }
-    Ok(Tokens { access, renew, bots: g.bots })
+    Ok(Tokens { access, renew, bots: g.bots, lasting: g.lasting })
 }
 
 impl Accounts {
@@ -237,7 +243,7 @@ impl Accounts {
         }
         i.apps.codes.insert(
             token_key(&code),
-            Code { user: user.into(), client: a.client.into(), name, site: a.site.into(), redirect: a.redirect.into(), challenge: a.challenge.into(), bots: a.bots, until: now + CODE_SECS, used: None },
+            Code { user: user.into(), client: a.client.into(), name, site: a.site.into(), redirect: a.redirect.into(), challenge: a.challenge.into(), bots: a.bots, lasting: a.lasting, until: now + CODE_SECS, used: None },
         );
         Ok(code)
     }
@@ -264,7 +270,7 @@ impl Accounts {
         if !ok {
             return Err(WRONG);
         }
-        let mut grant = Grant { user: c.user.clone(), client: client.into(), name: c.name.clone(), site: c.site.clone(), bots: c.bots, created: now, last_used: now, access: vec![], renew: vec![] };
+        let mut grant = Grant { user: c.user.clone(), client: client.into(), name: c.name.clone(), site: c.site.clone(), bots: c.bots, lasting: c.lasting, created: now, last_used: now, access: vec![], renew: vec![] };
         let tokens = issue(&id, &mut grant, now).map_err(Refused::Failed)?;
         i.apps.grants.retain(|_, g| g.alive(now));
         i.apps.grants.insert(id, grant);
@@ -354,7 +360,7 @@ mod tests {
     }
 
     fn code(a: &Accounts, user: &str, client: &str, bots: bool) -> String {
-        a.allow_app(user, &Allowed { client, redirect: BACK, site: "app.example", challenge: &encode(&sha256(VERIFIER.as_bytes())), bots }, NOW).unwrap()
+        a.allow_app(user, &Allowed { client, redirect: BACK, site: "app.example", challenge: &encode(&sha256(VERIFIER.as_bytes())), bots, lasting: false }, NOW).unwrap()
     }
 
     fn connect(a: &Accounts, user: &str, client: &str) -> Tokens {

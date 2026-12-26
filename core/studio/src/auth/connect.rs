@@ -19,7 +19,8 @@ use actix_web::{web, HttpRequest, HttpResponse};
 use reqwest::Url;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::cmp::Ordering;
+use std::sync::{Arc, Mutex, PoisonError};
 
 const PAGE: &str = include_str!("../../assets/connect.html");
 const PAGE_JS: &str = include_str!("../../assets/connect.js");
@@ -34,9 +35,55 @@ const STRATEGIES: &str = "strategies";
 /// Starting and stopping practice bots.
 const BOTS: &str = "practice-bots";
 
+/// What OAuth calls access that lasts. Every connection has a renewal token anyway; some apps are
+/// said to use theirs only when a server lists this and gives it back to them.
+const LASTING: &str = "offline_access";
+
 /// The parts of this that work without a Studio session.
 pub(super) fn public(path: &str) -> bool {
     matches!(path, "/connect" | "/connect.js" | "/connect/token" | "/connect/register") || [RESOURCE, SERVER].iter().any(|p| path.strip_prefix(p).is_some_and(|rest| rest.is_empty() || rest == MCP))
+}
+
+/// Writes down in Studio's log how an app's sign-in went, since the app may show no reason. Never
+/// a code, a token or a full address. Anyone can cause these lines, so what an app wrote is cut
+/// short, and only [`LOG_LINES`] are written in ten minutes.
+fn log(what: &str) {
+    static WRITTEN: Mutex<(u64, u32)> = Mutex::new((0, 0));
+    if let Some(line) = log_line(what, now(), &mut WRITTEN.lock().unwrap_or_else(PoisonError::into_inner)) {
+        eprintln!("{line}");
+    }
+}
+
+const LOG_LINES: u32 = 40;
+
+fn log_line(what: &str, at: u64, (since, count): &mut (u64, u32)) -> Option<String> {
+    if at.saturating_sub(*since) >= 600 {
+        (*since, *count) = (at, 0);
+    }
+    *count += 1;
+    match (*count).cmp(&LOG_LINES) {
+        Ordering::Less => Some(format!("app sign-in: {}", plain(what, 300))),
+        Ordering::Equal => Some("app sign-in: more tries follow; they are not written down for up to ten minutes".into()),
+        Ordering::Greater => None,
+    }
+}
+
+/// Text from outside, safe for one line of the log.
+fn plain(text: &str, most: usize) -> String {
+    text.chars().map(|c| if c.is_ascii_graphic() || c == ' ' || (c.is_alphanumeric() && !c.is_ascii()) { c } else { '?' }).take(most).collect()
+}
+
+/// The site of an address, without what follows it.
+fn site_of(address: &str) -> String {
+    let site = Url::parse(address).ok().and_then(|u| u.host_str().map(|h| format!("{}://{h}", u.scheme())));
+    plain(site.as_deref().unwrap_or("no site"), 80)
+}
+
+/// A request to the sign-in that the gate turned away because of the site it came from.
+pub(super) fn log_foreign(path: &str, origin: Option<&str>) {
+    if path == MCP || public(path) {
+        log(&format!("refused a request to {path}: it came from a page of another site ({})", origin.map_or_else(|| "none named".into(), site_of)));
+    }
 }
 
 /// The token in `Authorization: Bearer ...`.
@@ -82,7 +129,7 @@ async fn server_doc(req: HttpRequest) -> HttpResponse {
         "token_endpoint_auth_methods_supported": ["none"],
         "code_challenge_methods_supported": ["S256"],
         "authorization_response_iss_parameter_supported": true,
-        "scopes_supported": [STRATEGIES, BOTS],
+        "scopes_supported": [STRATEGIES, BOTS, LASTING],
     }))
 }
 
@@ -131,31 +178,46 @@ struct Registration {
     #[serde(default)]
     client_name: String,
     redirect_uris: Vec<String>,
+    #[serde(default)]
+    scope: Option<String>,
 }
 
 async fn register(auth: web::Data<Arc<Auth>>, body: web::Bytes) -> HttpResponse {
     let r: Registration = match serde_json::from_slice(&body) {
         Ok(r) => r,
-        Err(e) => return oauth_error(StatusCode::BAD_REQUEST, "invalid_client_metadata", &e.to_string()),
+        Err(e) => {
+            log(&format!("refused to register an app: {}", if e.is_data() { "a field is missing or not of the right kind" } else { "it sent no JSON" }));
+            return oauth_error(StatusCode::BAD_REQUEST, "invalid_client_metadata", &e.to_string());
+        }
     };
+    let name = plain(&r.client_name, 60);
+    let sites = r.redirect_uris.iter().take(4).map(|u| site_of(u)).collect::<Vec<_>>().join(", ");
     // Some apps list every address they might use. The ones Studio will not send anyone to are
     // left out, and the reply says which were kept.
     let redirects: Vec<String> = r.redirect_uris.into_iter().filter(|u| redirect(u).is_some()).collect();
     if redirects.is_empty() {
+        log(&format!("refused to register \"{name}\": Studio sends nobody to its return address ({sites})"));
         return oauth_error(StatusCode::BAD_REQUEST, "invalid_redirect_uri", "redirect addresses must be https, or http on localhost");
     }
     let at = now();
     match auth.accounts.register_app(&r.client_name, redirects.clone(), at) {
-        Ok(id) => HttpResponse::Created().insert_header((header::CACHE_CONTROL, "no-store")).json(json!({
-            "client_id": id,
-            "client_id_issued_at": at,
-            "client_name": r.client_name,
-            "redirect_uris": redirects,
-            "grant_types": ["authorization_code", "refresh_token"],
-            "response_types": ["code"],
-            "token_endpoint_auth_method": "none",
-        })),
-        Err(e) => oauth_error(StatusCode::BAD_REQUEST, "invalid_client_metadata", &e),
+        Ok(id) => {
+            log(&format!("registered \"{name}\", which returns to {sites}"));
+            HttpResponse::Created().insert_header((header::CACHE_CONTROL, "no-store")).json(json!({
+                "client_id": id,
+                "client_id_issued_at": at,
+                "client_name": r.client_name,
+                "redirect_uris": redirects,
+                "grant_types": ["authorization_code", "refresh_token"],
+                "response_types": ["code"],
+                "token_endpoint_auth_method": "none",
+                "scope": scopes(true, lasting(r.scope.as_deref())),
+            }))
+        }
+        Err(e) => {
+            log(&format!("refused to register \"{name}\": {e}"));
+            oauth_error(StatusCode::BAD_REQUEST, "invalid_client_metadata", &e)
+        }
     }
 }
 
@@ -207,6 +269,15 @@ fn wants_bots(a: &Ask) -> bool {
     asked.contains(&BOTS) || !asked.contains(&STRATEGIES)
 }
 
+fn lasting(scope: Option<&str>) -> bool {
+    scope.is_some_and(|s| s.split_whitespace().any(|w| w == LASTING))
+}
+
+/// The permissions as an app is told them.
+fn scopes(bots: bool, lasting: bool) -> String {
+    [Some(STRATEGIES), bots.then_some(BOTS), lasting.then_some(LASTING)].into_iter().flatten().collect::<Vec<_>>().join(" ")
+}
+
 /// What the consent page shows.
 async fn asked(auth: web::Data<Arc<Auth>>, req: HttpRequest, a: web::Json<Ask>) -> HttpResponse {
     let Some(who) = signed_in(&req) else { return HttpResponse::Unauthorized().finish() };
@@ -241,7 +312,7 @@ async fn answer(auth: web::Data<Arc<Auth>>, req: HttpRequest, body: web::Json<An
     };
     let site = back.host_str().unwrap_or("").to_owned();
     let result = if allow {
-        let allowed = Allowed { client: &ask.client_id, redirect: &ask.redirect_uri, site: &site, challenge: &ask.code_challenge, bots: bots && wants_bots(&ask) };
+        let allowed = Allowed { client: &ask.client_id, redirect: &ask.redirect_uri, site: &site, challenge: &ask.code_challenge, bots: bots && wants_bots(&ask), lasting: lasting(ask.scope.as_deref()) };
         match auth.accounts.allow_app(&who.name, &allowed, now()) {
             Ok(code) => ("code", code),
             Err(e) => return bad(e),
@@ -278,30 +349,52 @@ struct TokenAsk {
     resource: Option<String>,
 }
 
+/// The app's id in `Authorization: Basic ...`, where some apps put it. Studio gives out no
+/// secrets, so whatever stands in the secret's place means nothing: the PKCE proof counts.
+fn basic_id(req: &HttpRequest) -> Option<String> {
+    let (kind, text) = req.headers().get(header::AUTHORIZATION)?.to_str().ok()?.split_once(' ')?;
+    if !kind.eq_ignore_ascii_case("basic") {
+        return None;
+    }
+    let pair = String::from_utf8(crate::passkeys::decode(&text.trim().replace('+', "-").replace('/', "_")).ok()?).ok()?;
+    pair.split_once(':').map(|(id, _)| id.to_owned())
+}
+
 async fn token(auth: web::Data<Arc<Auth>>, req: HttpRequest, form: Result<web::Form<TokenAsk>, actix_web::Error>) -> HttpResponse {
-    let f = match form {
+    let refused = |status, error: &str, why: &str| {
+        log(&format!("refused an app's tokens: {why}"));
+        oauth_error(status, error, why)
+    };
+    let mut f = match form {
         Ok(f) => f.into_inner(),
-        Err(e) => return oauth_error(StatusCode::BAD_REQUEST, "invalid_request", &e.to_string()),
+        Err(e) => return refused(StatusCode::BAD_REQUEST, "invalid_request", &e.to_string()),
     };
     if !right_resource(f.resource.as_deref(), &req) {
-        return oauth_error(StatusCode::BAD_REQUEST, "invalid_target", "this sign-in is for this Studio's /mcp address only");
+        return refused(StatusCode::BAD_REQUEST, "invalid_target", "this sign-in is for this Studio's /mcp address only");
+    }
+    if let Some(id) = basic_id(&req) {
+        if f.client_id.is_empty() {
+            f.client_id = id;
+        } else if f.client_id != id {
+            return refused(StatusCode::BAD_REQUEST, "invalid_request", "the app gave two different ids");
+        }
     }
     let a = &auth.accounts;
     let given = match f.grant_type.as_str() {
         "authorization_code" => a.app_tokens(&f.code, &f.client_id, &f.redirect_uri, &f.code_verifier, now()),
         "refresh_token" => a.renew_app(&f.refresh_token, &f.client_id, now()),
-        _ => return oauth_error(StatusCode::BAD_REQUEST, "unsupported_grant_type", "use authorization_code or refresh_token"),
+        _ => return refused(StatusCode::BAD_REQUEST, "unsupported_grant_type", "use authorization_code or refresh_token"),
     };
     match given {
-        Ok(Tokens { access, renew, bots }) => json_doc(json!({
+        Ok(Tokens { access, renew, bots, lasting }) => json_doc(json!({
             "access_token": access,
             "token_type": "Bearer",
             "expires_in": ACCESS_SECS,
             "refresh_token": renew,
-            "scope": if bots { format!("{STRATEGIES} {BOTS}") } else { STRATEGIES.to_owned() },
+            "scope": scopes(bots, lasting),
         })),
-        Err(Refused::Client) => oauth_error(StatusCode::UNAUTHORIZED, "invalid_client", "this app is not registered here"),
-        Err(Refused::Grant(why)) => oauth_error(StatusCode::BAD_REQUEST, "invalid_grant", why),
+        Err(Refused::Client) => refused(StatusCode::UNAUTHORIZED, "invalid_client", "this app is not registered here"),
+        Err(Refused::Grant(why)) => refused(StatusCode::BAD_REQUEST, "invalid_grant", why),
         Err(Refused::Failed(e)) => {
             eprintln!("warning: connecting an app: {e}");
             oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "Studio could not save the connection")
@@ -535,6 +628,37 @@ mod tests {
         }
         assert_eq!(post!("/api/connect/ask", Some(&ann), json!({ "response_type": "code", "client_id": reg["client_id"], "redirect_uri": "javascript:alert(1)", "code_challenge": challenge(), "code_challenge_method": "S256" })).0, StatusCode::BAD_REQUEST);
 
+        // Muse returns to either of its own sites. Its id may come in a Basic header instead of
+        // the form, with a made-up secret.
+        let basic = |id: &str| format!("Basic {}", crate::passkeys::encode(format!("{id}:none").as_bytes()));
+        for back in ["https://agent.meta.ai/api/hatch/oauth/callback", "https://muse.ai/api/hatch/oauth/callback"] {
+            let (status, reg, ..) = post!("/connect/register", None, json!({ "client_name": "Meta (Muse)", "redirect_uris": [back], "token_endpoint_auth_method": "client_secret_basic", "grant_types": ["authorization_code", "refresh_token"], "scope": "strategies practice-bots offline_access" }));
+            assert_eq!((status, reg["token_endpoint_auth_method"].as_str(), reg["scope"].as_str()), (StatusCode::CREATED, Some("none"), Some("strategies practice-bots offline_access")));
+            let id = reg["client_id"].as_str().unwrap();
+            let mut a = changed("client_id", json!(id));
+            a["redirect_uri"] = json!(back);
+            a["scope"] = json!("strategies practice-bots offline_access");
+            assert_eq!(post!("/api/connect/ask", Some(&ann), &a).1["app"], "Meta (Muse)");
+            (a["allow"], a["bots"]) = (json!(true), json!(true));
+            macro_rules! swap {
+                ($who:expr, $form:expr) => {
+                    send!(atest::TestRequest::post().uri("/connect/token").insert_header((header::AUTHORIZATION, basic($who))).set_form($form))
+                };
+            }
+            let go = post!("/api/connect/answer", Some(&ann), &a).1;
+            let code = query(go["go"].as_str().unwrap())["code"].clone();
+            let mut form = json!({ "grant_type": "authorization_code", "code": code, "client_id": "someone else", "redirect_uri": back, "code_verifier": VERIFIER });
+            assert_eq!(swap!(id, &form).1["error"], "invalid_request");
+            form.as_object_mut().unwrap().remove("client_id");
+            assert_eq!(swap!("someone else", &form).1["error"], "invalid_client");
+            assert_eq!(tokens!(&form).1["error"], "invalid_client");
+            let (status, t, ..) = swap!(id, &form);
+            assert_eq!((status, t["scope"].as_str()), (StatusCode::OK, Some("strategies practice-bots offline_access")), "{t}");
+            let (status, t, ..) = swap!(id, json!({ "grant_type": "refresh_token", "refresh_token": text(&t, "refresh_token") }));
+            assert_eq!((status, t["scope"].as_str()), (StatusCode::OK, Some("strategies practice-bots offline_access")), "{t}");
+            assert_eq!(rpc!(text(&t, "access_token"), "ping", json!({})).0, StatusCode::OK);
+        }
+
         // Renewing gives new tokens; everyone sees and ends only their own connections.
         let renew = |token: String| json!({ "grant_type": "refresh_token", "refresh_token": token, "client_id": client });
         let (status, next, ..) = tokens!(renew(text(&t, "refresh_token")));
@@ -558,6 +682,20 @@ mod tests {
         assert_eq!(send!(atest::TestRequest::delete().uri("/api/auth/users/bob").cookie(ann.clone())).0, StatusCode::OK);
         assert_eq!(rpc!(again, "ping", json!({})).0, StatusCode::UNAUTHORIZED);
         assert_eq!(rpc!(less_token, "ping", json!({})).0, StatusCode::OK);
+    }
+
+    #[test]
+    fn the_log_is_short_and_says_no_more_than_the_site() {
+        assert_eq!(site_of("https://app.example/callback?code=secret#x"), "https://app.example");
+        assert_eq!(site_of("not an address"), "no site");
+        assert_eq!(plain("a\nb\u{1b}[31m\u{202e}é", 60), "a?b?[31m?é");
+        let mut written = (0, 0);
+        let mut lines = |at| (0..100).filter_map(|_| log_line("x", at, &mut written)).collect::<Vec<_>>();
+        let first = lines(1000);
+        assert_eq!((first.len(), first[0].as_str()), (LOG_LINES as usize, "app sign-in: x"));
+        assert!(first[LOG_LINES as usize - 1].contains("not written down"));
+        assert!(lines(1599).is_empty());
+        assert_eq!(lines(1600).len(), LOG_LINES as usize);
     }
 
     #[test]

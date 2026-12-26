@@ -83,12 +83,18 @@ OAuth 2.1 as the MCP authorization specification describes it, for apps without 
 * `/connect` is the page you allow it on. It needs your Studio session, shows the site you go back
   to, and hands the app a code that works once, for five minutes, with the app's PKCE proof (S256).
 * `/connect/token` gives an access token for one hour and a renewal token that changes each time. A
-  code or an old renewal token used a second time ends the connection.
+  code or an old renewal token used a second time ends the connection. The app gives its id in the
+  form or in an HTTP Basic header; Studio gives out no secrets and ignores one that is sent.
 * An access token opens `/mcp` and nothing else in Studio, and a browser session does not open
   `/mcp`. Only hashes of the tokens are kept.
 
 Permissions (scopes): `strategies`, and `practice-bots` for `start_bot` and `control_bot`.
 An app that asks for neither by name leaves the choice to you on the page.
+`offline_access` is accepted too and adds nothing: every connection can be renewed.
+
+When an app cannot connect and does not say why, look in Studio's log
+(`journalctl -u eztrading-studio` on a server). Lines that start with `app sign-in:` say which apps
+registered and why a request was refused. They hold no codes, tokens or full addresses.
 
 A Studio started with `--no-login` has no accounts, so `/mcp` needs no sign-in there: like the rest
 of such a Studio, it is open to every program on the computer.
@@ -96,6 +102,7 @@ of such a Studio, it is open to every program on the computer.
 ## What was tested
 
 The whole sign-in and every tool in automated tests, and end to end against a running Studio with
-the official MCP Python SDK as the app. The way Cursor registers and the permission Muse asks
-for are imitated in the tests. None of the apps above has been tried itself: the steps come from
-their makers' help pages and, for Muse, partly from another company's guide, and they may change.
+the official MCP Python SDK as the app. The way Cursor registers, the permission Muse asks
+for, its return addresses and an id in a Basic header are imitated in the tests. None of the apps
+above has been tried itself: the steps come from their makers' help pages and, for Muse, partly from
+another company's guide, and they may change.
