@@ -3018,6 +3018,10 @@ function renderData() {
     const caps = [p.bar_sizes.length ? 'bars: ' + p.bar_sizes.join(', ') : '', p.quotes ? 'quotes' : '', p.streaming ? 'streaming' : ''].filter(Boolean);
     li.append(el('div', { className: 'bd', textContent: [p.hosts.join(', '), caps.join(' · ')].filter(Boolean).join(' · ') }));
     if (p.error && !p.keys.length) li.append(el('div', { className: 'bw', textContent: p.error }));
+    // Keys that are set fold away; one that is missing is asked for in plain sight.
+    const saved = p.keys.length && p.keys.every((k) => k.origin);
+    const keyBox = saved ? el('details', { className: 'more' }, el('summary', { textContent: p.keys.length > 1 ? 'Change the keys' : 'Change the key' })) : li;
+    if (saved) li.append(keyBox);
     for (const k of p.keys) {
       const row = el('form', { className: 'key-row' });
       const how = el('select');
@@ -3050,7 +3054,7 @@ function renderData() {
         });
         row.append(clear);
       }
-      li.append(row);
+      keyBox.append(row);
       if (k.note) li.append(el('div', { className: 'bw', textContent: k.note }));
     }
     ul.append(li);
@@ -3754,8 +3758,8 @@ function wire() {
   $('conn-form').addEventListener('input', databaseNote);
   $('cn-test').addEventListener('click', testConnection);
   $('cn-cancel').addEventListener('click', () => { $('conn-modal').hidden = true; });
-  $('ds-form').addEventListener('submit', connectDataService);
-  $('ds-close').addEventListener('click', closeDataService);
+  $('ds-form').addEventListener('submit', (ev) => connectDataService(ev));
+  $('ds-close').addEventListener('click', () => closeDataService());
   $('ai-conn-form').addEventListener('submit', saveAiConnection);
   $('aic-provider').addEventListener('change', () => { renderAiConnectionFields(); aiKeyHelp(); });
   $('aic-key').addEventListener('input', aiKeyHelp);

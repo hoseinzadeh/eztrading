@@ -165,6 +165,7 @@ async function connectDataService(ev) {
       k.input.placeholder = 'saved; type to replace';
     }
     await refreshData();
+    renderSettings();
     $('ds-save').textContent = 'Save and test';
     $('ds-close').textContent = 'Close';
     steps.append(el('li', { className: 'muted', textContent: `Asking ${entry.name} for a price…` }));
