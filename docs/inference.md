@@ -128,6 +128,13 @@ mapping gives the address, the headers and the request body with placeholders
 and `{{key}}`, which is allowed only in headers), and the dotted paths of the
 answer, token counts and error message in the reply.
 
+In a reply path, a number picks one item of a list and `*` picks the first item
+that has the rest of the path: `content.*.text` finds the answer also when a
+model puts its thinking before it, where `content.0.text` would find nothing. A
+token count may add paths up with `+`, for services that count thinking apart
+from the answer
+(`usageMetadata.candidatesTokenCount+usageMetadata.thoughtsTokenCount`).
+
 ### A mapping's own fields
 
 A service may take settings that every connection should choose, such as
@@ -182,6 +189,10 @@ account kept as files before are moved in when it is opened (the files are
 kept as `*.moved`), and removing an account removes its connections and keys.
 The section lists:
 
+* **Service buttons**: Claude, OpenAI, Gemini, DeepSeek and others. A press
+  opens the connection form with that service's setup and short steps; nothing
+  is saved until you press **Save**. See
+  [One-click services](studio.md#one-click-services).
 * **Connections**: provider, model, server, where the key comes from, whether
   it is ready, today's usage and the daily cost limit, with **Test**, **Edit**
   and **Remove**. **Add connection** opens a form built from the provider's
@@ -202,7 +213,9 @@ The section lists:
 
 `examples/deepseek-connection.json` holds a `deepseek` provider and a
 `DeepSeek` connection (model `deepseek-flash`, with daily limits and prices).
-It has no key in it.
+It has no key in it. The **DeepSeek** button in **Settings → AI** uses this same
+file: press it, paste your key, press **Test**, then **Save**. To import the
+file by hand:
 
 1. In **Settings → AI**, press **Import a connection file…** and choose the file.
 2. The `DeepSeek` connection shows *not ready*: press **Edit** on it, paste

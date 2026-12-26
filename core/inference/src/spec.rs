@@ -25,7 +25,8 @@ pub struct KeySpec {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ResponseSpec {
-    /// Dot path to the answer text, e.g. `choices.0.message.content`.
+    /// Dot path to the answer text, e.g. `choices.0.message.content`. A `*`
+    /// stands for the first item of a list that has the rest of the path.
     pub text: String,
     #[serde(default)]
     pub input_tokens: Option<String>,

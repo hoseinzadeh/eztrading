@@ -1761,7 +1761,7 @@ function serviceButtons(s, body) {
   const known = !!group && gallery.entries.length > 0;
   if (known) {
     body.append(el('h3', { textContent: list.length ? 'Add another' : group === 'broker' ? 'Pick your broker' : 'Pick your database' }), galleryButtons(group));
-    if (group === 'broker') body.append(el('p', { className: 'hint', textContent: 'These two work today. Interactive Brokers, Schwab, Robinhood, Coinbase and others sign in or sign orders in ways Studio does not support yet.' }));
+    if (group === 'broker') body.append(el('p', { className: 'hint', textContent: 'These two connect with an API key. Robinhood, Interactive Brokers and others need a sign-in in the browser, which Studio does not support yet.' }));
   }
   const row = el('div', { className: 'row other-ways' });
   if (known) row.append(el('span', { className: 'muted', textContent: 'Something else?' }));

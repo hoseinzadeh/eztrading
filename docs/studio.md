@@ -388,6 +388,28 @@ no password reset.
   (`--host 0.0.0.0` prints a warning). The compiler is only ever asked to
   translate SML to C++; nothing is built or executed.
 
+## One-click services
+
+**Settings** has a button for each well-known service: AI services under **AI**,
+brokers under **Brokerage**, and databases under **Database** (the owner only). A
+press opens the ordinary form, filled in from a setup file, with short steps
+beside it and a link to the page where the service gives out keys. The press
+alone connects nothing: you paste your own key, press **Test**, then **Save**, and
+the records are yours like any others.
+
+* The setup files are in `examples/` (`connections/`, `brokers/` and
+  `deepseek-connection.json`), in the same format as an import file, and hold no
+  keys. The steps are in `core/studio/gallery/<id>.json`.
+* If you already have a provider or broker mapping with the same name and
+  different contents, yours is kept and the new one is saved as `name-2`.
+* Pressing the button of a service you already connected opens your connection,
+  with its saved key left alone.
+* A service shows its logo only where its owner's brand rules allow this use
+  (`core/studio/gallery/logos/README.md`); the others show their name.
+
+To add a service, write its setup file and its steps, and list both in `ENTRIES`
+in `core/studio/src/gallery.rs`. The tests there check every entry.
+
 ## HTTP API
 
 The page is a thin client over a JSON API you can script (the deployment
@@ -404,6 +426,7 @@ endpoints are in [live.md](live.md#http-api)):
 | `GET /api/options/sources` | Where a chain can come from: `simulated`, the brokerage connections and the data providers |
 | `POST /api/options/chain` `{source, symbol, expiry?, spot?, volatility?, provider?, strikes_around?}` | One expiry's chain with greeks; `source` is `simulated` or a connection name. Read-only |
 | `GET /api/options/positions?source=` | Option positions of every deployment, and of the named connection's account |
+| `GET /api/gallery` | The one-click services: steps, links and setup files (no keys) |
 | `GET /api/settings` and the routes in [settings.md](settings.md#http-api) | Settings |
 
 Domain errors (a strategy that cannot be simulated) come back as HTTP 200 with
@@ -415,6 +438,7 @@ Domain errors (a strategy that cannot be simulated) come back as HTTP 200 with
 `model.rs` (strategy structure), `analyze.rs`, `diagram.rs`, `market.rs` (CSV and
 generators), `sim.rs` (interpreter, the incremental `Engine`, backtest), `testing.rs`,
 `feed.rs` and `live.rs` (price feeds and the deployment manager), `options_view.rs`
-(option chains and positions for the Options tab), `server.rs` (API); the UI is
-`core/studio/assets/` (`index.html`, `app.js`, `options.js`, `app.css`,
+(option chains and positions for the Options tab), `gallery.rs` (the one-click
+services), `server.rs` (API); the UI is
+`core/studio/assets/` (`index.html`, `app.js`, `gallery.js`, `options.js`, `app.css`,
 `sml-language.js`), embedded in the binary.

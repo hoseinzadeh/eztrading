@@ -164,9 +164,6 @@
         "order_id": {
           "charset": "alnum_dash"
         },
-        "quantity": {
-          "equity": "round_down"
-        },
         "price_decimals": 2
       }
     },
