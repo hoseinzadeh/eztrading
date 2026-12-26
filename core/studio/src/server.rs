@@ -2336,7 +2336,7 @@ mod tests {
         s
     }
 
-    fn state(dir: &std::path::Path) -> web::Data<AppState> {
+    pub(super) fn state(dir: &std::path::Path) -> web::Data<AppState> {
         prepare_workspace(dir).unwrap();
         // The compiler binary is not needed by these tests (compile is exercised in the CLI tests).
         let checker = Arc::new(Checker::new(PathBuf::from("/nonexistent/compile"), PathBuf::from("/nonexistent/libs")));

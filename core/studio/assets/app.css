@@ -273,7 +273,7 @@ pre.wrap { white-space: pre-wrap; max-height: 420px; font-family: inherit; font-
 .broker-list .key-row input { flex: 1; min-width: 0; font-size: 11.5px; }
 .broker-list .key-row select { font-size: 11.5px; }
 .broker-list .key-row .btn { font-size: 11px; padding: 1px 8px; }
-#dm-text { width: 100%; font-family: var(--mono, monospace); font-size: 12px; }
+#dm-text { width: 100%; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
 .broker-list .bd { color: var(--muted); font-size: 11.5px; margin-top: 3px; overflow-wrap: anywhere; }
 .broker-list .bw { color: var(--warn); font-size: 11.5px; margin-top: 3px; overflow-wrap: anywhere; }
 .env { display: inline-block; padding: 0 7px; border-radius: 9px; font-size: 10.5px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; background: var(--panel-2); color: var(--muted); }
@@ -595,3 +595,11 @@ td[colspan] { text-align: left; }
 }
 .files li .tag:hover { color: var(--accent); }
 .files li .tag { margin-left: auto; }
+.ai-app-address { display: flex; gap: 8px; margin-bottom: 10px; }
+.ai-app-address input { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.ai-app-command { display: block; margin-top: 4px; font-size: 11.5px; overflow-wrap: anywhere; user-select: all; }
+.connect-box { width: min(440px, 92vw); }
+.connect-box h2 { font-size: 13px; margin: 2px 0 0; }
+.connect-box ul { margin: 0; padding-left: 18px; font-size: 12.5px; line-height: 1.5; }
+.connect-box .connect-site { font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
+.connect-buttons { display: flex; gap: 8px; margin-top: 4px; }

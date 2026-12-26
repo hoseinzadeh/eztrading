@@ -1965,18 +1965,20 @@ const AI_SECTION = '@ai';
 const DATA_SECTION = '@data';
 const NOTIFY_SECTION = '@notify';
 const PAGE_SECTIONS = [AI_SECTION, DATA_SECTION, NOTIFY_SECTION, SAVED_SECRETS];
-const aiUi = { schema: null, providers: [], errors: [], connections: [], storage: '', loadError: '', edit: null, provEdit: null };
+const aiUi = { schema: null, providers: [], errors: [], connections: [], apps: null, storage: '', loadError: '', edit: null, provEdit: null };
 
 function hostOf(url) {
   try { return new URL(url).host.toLowerCase(); } catch { return ''; }
 }
 
 async function loadAi() {
-  const [schema, prov, conns] = await Promise.all([
+  const [schema, prov, conns, apps] = await Promise.all([
     api('GET', '/api/inference/schema'),
     api('GET', '/api/inference/providers'),
     api('GET', '/api/inference/connections'),
+    api('GET', '/api/connect/apps'),
   ]);
+  aiUi.apps = apps;
   aiUi.schema = schema;
   aiUi.providers = prov.providers || [];
   aiUi.errors = prov.errors || [];
@@ -2006,7 +2008,56 @@ function aiResult(ul, r) {
 }
 
 // Which folded parts of the AI page are open; kept while the page is drawn again.
-const aiOpen = { assistant: false, providers: false };
+const aiOpen = { apps: false, assistant: false, providers: false };
+
+/** How to let an AI app write and test strategies here, and the apps that may. */
+function renderAiApps(page) {
+  const { address, sign_in: signIn, apps } = aiUi.apps;
+  const own = ['localhost', '127.0.0.1', '[::1]'].includes(new URL(address).hostname);
+  const body = el('details', { className: 'more', id: 'ai-apps', open: aiOpen.apps }, el('summary', { textContent: 'Use EZTrading from Claude or ChatGPT' + (apps.length ? ` (${apps.length} connected)` : '') }));
+  body.addEventListener('toggle', (ev) => { aiOpen.apps = ev.target.open; });
+  page.append(body);
+  body.append(el('p', { className: 'hint', textContent: 'Ask the AI app you already use to write a strategy, test it and run it as a practice bot here. It uses your subscription there, not a key. It cannot trade real money or see your keys.' }));
+
+  const box = el('input', { type: 'text', id: 'ai-app-address', readOnly: true, value: address });
+  box.setAttribute('aria-label', 'Address to give the app');
+  box.addEventListener('focus', () => box.select());
+  const copy = el('button', { type: 'button', className: 'btn', textContent: 'Copy' });
+  copy.addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText(address); copy.textContent = 'Copied'; } catch { box.select(); copy.textContent = 'Press Ctrl+C or ⌘C'; }
+    setTimeout(() => { copy.textContent = 'Copy'; }, 2000);
+  });
+  const guide = el('div', { className: 'guide' });
+  guide.append(el('div', { className: 'ai-app-address' }, box, copy));
+  const site = (href, text) => el('a', { href, target: '_blank', rel: 'noopener noreferrer', textContent: text });
+  if (own) {
+    guide.append(el('p', { className: 'hint', textContent: 'This Studio is on your own computer, so only apps on this computer reach it. Claude and ChatGPT in the browser need a Studio with a public https address.' }));
+  } else {
+    guide.append(el('ol', {},
+      el('li', {}, el('b', { textContent: 'Claude: ' }), 'open ', site('https://claude.ai/customize/connectors', 'Connectors'), ', choose Add, then Add custom connector, and paste the address.'),
+      el('li', {}, el('b', { textContent: 'ChatGPT: ' }), 'open ', site('https://chatgpt.com/plugins', 'Plugins'), ', choose +, then Add custom MCP server, paste the address and pick OAuth.'),
+      el('li', {}, 'Sign in here when it asks, and allow it.')));
+  }
+  guide.append(el('p', { className: 'hint', textContent: 'Claude Code, in a terminal:' }), el('code', { className: 'ai-app-command', textContent: `claude mcp add --transport http eztrading ${address}` }));
+  if (!signIn) guide.append(el('p', { className: 'hint', textContent: 'This Studio runs without sign-in, so any program on this computer can use this address.' }));
+  body.append(guide);
+
+  if (!apps.length) return;
+  const ul = el('ul', { className: 'conn-list' });
+  for (const a of apps) {
+    const remove = el('button', { type: 'button', className: 'btn danger', textContent: 'Disconnect' });
+    remove.addEventListener('click', async () => {
+      const ok = await choose({ title: `Disconnect ${a.name}?`, text: 'It can no longer use your Studio. Bots it started keep running.', options: [{ id: 'yes', label: 'Disconnect', cls: 'danger' }] });
+      if (!ok) return;
+      try { await api('DELETE', `/api/connect/apps/${encodeURIComponent(a.id)}`); say(`Disconnected ${a.name}.`, 'ok'); await openSettings(AI_SECTION); } catch (e) { say(e.message, 'err'); }
+    });
+    const when = (secs) => new Date(secs * 1000).toLocaleString();
+    ul.append(el('li', {},
+      el('div', { className: 'cn' }, el('span', { textContent: a.name }), el('span', { className: 'badge', textContent: a.site }), el('span', { className: 'grow' }), remove),
+      el('div', { className: 'cd', textContent: [a.bots ? 'Strategies and practice bots' : 'Strategies only', `connected ${when(a.created)}`, a.last_used ? `last used ${when(a.last_used)}` : 'not used yet'].join(' · ') })));
+  }
+  body.append(ul);
+}
 
 function renderAi(body) {
   const editable = settingsUi.data.editable;
@@ -2065,6 +2116,7 @@ function renderAi(body) {
     row.append(imp);
     body.append(row);
   }
+  if (aiUi.apps) renderAiApps(body);
   // The strategy assistant: which connection it uses and how it works.
   const assistant = settingsSection('assistant');
   if (assistant && aiUi.connections.length) {

@@ -39,6 +39,7 @@ jobs:
           node --check core/studio/assets/broker-sign-in.js
           node --check core/studio/assets/charts.js
           node --check core/studio/assets/compare.js
+          node --check core/studio/assets/connect.js
           node --check core/studio/assets/gallery.js
           node --check core/studio/assets/notify.js
           node --check core/studio/assets/sml-language.js

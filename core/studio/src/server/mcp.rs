@@ -675,3 +675,102 @@ async fn control(state: &web::Data<AppState>, c: Control) -> Answer {
     json_of(live_action(state.clone(), web::Path::from((c.id.clone(), c.action)), web::Json(ActionBody { flatten: c.sell_first })).await).await?;
     text(&brief(&state.live.get(&c.id).map_err(|e| live_err(e).message)?.summary()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use actix_web::{test as atest, App};
+
+    const STRATEGY: &str = crate::builtins::BUILTINS[0].source;
+
+    #[actix_web::test]
+    async fn an_app_writes_tests_and_runs_a_practice_bot() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = super::super::tests::state(dir.path());
+        let app = atest::init_service(App::new().configure(|c| configure(c, state.clone()))).await;
+        macro_rules! send {
+            ($body:expr $(, $name:expr => $value:expr)*) => {{
+                let req = atest::TestRequest::post().uri("/mcp").insert_header(("Host", "127.0.0.1:8787"))$(.insert_header(($name, $value)))*.set_payload($body.to_string());
+                let res = atest::call_service(&app, req.to_request()).await;
+                let status = res.status().as_u16();
+                (status, serde_json::from_slice::<Value>(&atest::read_body(res).await).unwrap_or(Value::Null))
+            }};
+        }
+        macro_rules! rpc {
+            ($method:expr, $params:expr) => {
+                send!(json!({ "jsonrpc": "2.0", "id": 7, "method": $method, "params": $params }), "Content-Type" => "application/json")
+            };
+        }
+        // Calls a tool; gives its text, read as JSON where it is, and whether it failed.
+        macro_rules! tool {
+            ($name:expr, $args:expr) => {{
+                let v = rpc!("tools/call", json!({ "name": $name, "arguments": $args })).1;
+                let text = v["result"]["content"][0]["text"].as_str().unwrap_or_else(|| panic!("{v}")).to_owned();
+                (serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text)), v["result"]["isError"] == json!(true))
+            }};
+        }
+
+        // The protocol.
+        let (_, v) = rpc!("initialize", json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "t", "version": "1" } }));
+        assert_eq!((v["id"].as_i64(), v["result"]["protocolVersion"].as_str()), (Some(7), Some("2025-06-18")));
+        assert_eq!(rpc!("initialize", json!({ "protocolVersion": "1999-01-01" })).1["result"]["protocolVersion"], VERSIONS[0]);
+        let ping = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" });
+        assert_eq!(send!(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }), "Content-Type" => "application/json").0, 202);
+        assert_eq!(send!(ping, "Content-Type" => "text/plain").0, 415);
+        assert_eq!(send!(ping, "Content-Type" => "application/json", "MCP-Protocol-Version" => "1999-01-01").0, 400);
+        assert_eq!(send!(ping, "Content-Type" => "application/json", "Origin" => "https://evil.example").0, 404);
+        assert_eq!(send!("{", "Content-Type" => "application/json").1["error"]["code"], PARSE_ERROR);
+        assert_eq!(send!(json!([ping]), "Content-Type" => "application/json").1["error"]["code"], INVALID_REQUEST);
+        assert_eq!(rpc!("resources/list", json!({})).1["error"]["code"], NO_SUCH_METHOD);
+        assert_eq!(rpc!("tools/call", json!({ "name": "rm" })).1["error"]["code"], INVALID_PARAMS);
+        let get = atest::call_service(&app, atest::TestRequest::get().uri("/mcp").insert_header(("Host", "127.0.0.1:8787")).to_request()).await;
+        assert_eq!(get.status().as_u16(), 405);
+        let tools = rpc!("tools/list", json!({})).1;
+        for t in tools["result"]["tools"].as_array().unwrap() {
+            assert!(t["inputSchema"]["properties"].is_object() && t["description"].as_str().unwrap().len() > 20, "{t}");
+        }
+
+        // Writing a strategy.
+        assert!(tool!("read_guide", json!({})).0.as_str().unwrap().contains("machine"));
+        assert!(tool!("read_guide", json!({ "part": "examples" })).0.as_str().unwrap().contains("```sml"));
+        let (v, failed) = tool!("write_strategy", json!({ "name": "mine.sm", "content": "machine {" }));
+        assert!(!failed && v["check"]["ok"] == json!(false) && !v["check"]["problems"].as_array().unwrap().is_empty(), "{v}");
+        assert!(tool!("write_strategy", json!({ "name": "mine.sm", "content": STRATEGY })).1, "it must not write over a file unasked");
+        assert!(!tool!("write_strategy", json!({ "name": "mine.sm", "content": STRATEGY, "replace": true })).1);
+        assert_eq!(tool!("read_strategy", json!({ "name": "mine.sm" })).0, STRATEGY);
+        for bad in ["../mine.sm", "settings.json", ".auth/accounts.json"] {
+            assert!(tool!("read_strategy", json!({ "name": bad })).1 && tool!("write_strategy", json!({ "name": bad, "content": "x" })).1, "{bad}");
+        }
+        let (v, failed) = tool!("check_strategy", json!({ "strategy": "mine.sm" }));
+        assert!(!failed && v["machines"].as_array().is_some_and(|m| !m.is_empty()), "{v}");
+        assert!(tool!("check_strategy", json!({})).1 && tool!("check_strategy", json!({ "sauce": "x" })).1);
+
+        // Trying it.
+        let (v, failed) = tool!("backtest", json!({ "strategy": "mine.sm", "symbols": ["ABC"], "generated_prices": { "kind": "sine", "bars": 300 } }));
+        assert!(!failed && v["prices"] == "generated, not real" && v["stats"].is_object() && v["trades"]["count"].is_u64(), "{v}");
+        assert!(tool!("backtest", json!({ "strategy": "mine.sm", "provider": "none" })).1);
+        assert!(tool!("run_tests", json!({ "strategy": "mine.sm" })).0.as_str().unwrap().contains("no saved tests"));
+        assert_eq!(tool!("list_data_providers", json!({})).0["providers"], json!([]));
+
+        // A bot trades simulated money, and can be paused and stopped again.
+        let (bot, failed) = tool!("start_bot", json!({ "name": "Try", "strategy": "mine.sm", "generated_prices": { "kind": "sine" }, "max_drawdown_pct": 20 }));
+        assert!(!failed && bot["money"] == "simulated", "{bot}");
+        let id = bot["id"].as_str().unwrap();
+        assert_eq!(tool!("list_bots", json!({})).0["bots"][0]["id"], id);
+        let (v, failed) = tool!("get_bot", json!({ "id": id }));
+        assert!(!failed && v["limits"].is_object() && v["positions"].is_array(), "{v}");
+        assert_eq!(tool!("control_bot", json!({ "id": id, "action": "pause" })).0["status"], "paused");
+        assert!(tool!("control_bot", json!({ "id": id, "action": "delete" })).1);
+        assert_eq!(tool!("control_bot", json!({ "id": id, "action": "stop" })).0["status"], "stopped");
+        // Neither an account at a brokerage nor the person's paid AI connection can be asked for.
+        assert!(tool!("start_bot", json!({ "name": "Real", "strategy": "mine.sm", "execution": { "kind": "broker", "connection": "x" } })).1);
+    }
+
+    #[test]
+    fn strategies_that_ask_an_ai_are_recognised_wherever_the_question_is() {
+        for asks in [include_str!("../../../../examples/ai_news_gate.sm"), include_str!("../../../../tests/parity/ai.sm")] {
+            assert!(asks_ai(&model::parse(asks).unwrap()));
+        }
+        assert!(!asks_ai(&model::parse(STRATEGY).unwrap()));
+    }
+}
