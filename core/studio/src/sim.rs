@@ -18,6 +18,7 @@
 use crate::ast::{self, BinOp, Expr, Stmt, StmtKind};
 use ezt_broker::{self as bk, options, Broker};
 use crate::market::{self, Bar, Market};
+use crate::members::Kind;
 use crate::model::{EventDef, Interval, Machine, Process, Strategy};
 use crate::syntax::{Rule, SmlParser};
 use pest::Parser;
@@ -101,6 +102,18 @@ enum Value {
 }
 
 impl Value {
+    /// The built-in value whose listed fields and methods it has.
+    fn members(&self) -> Option<Kind> {
+        Some(match self {
+            Value::Tick { .. } => Kind::Ticker,
+            Value::Ind { .. } => Kind::Indicator,
+            Value::Account => Kind::Account,
+            Value::Pos { .. } => Kind::Position,
+            Value::Order(_) => Kind::Order,
+            _ => return None,
+        })
+    }
+
     fn kind(&self) -> &'static str {
         match self {
             Value::Unit => "an uninitialised value",
@@ -446,7 +459,7 @@ impl<'a> Interp<'a> {
             "high" => Ok(b.high),
             "low" => Ok(b.low),
             "volume" => Ok(b.volume),
-            other => self.err(format!("a ticker has no field `{other}` (close, open, high, low, volume)")),
+            other => self.err(Kind::Ticker.problem(other, false).unwrap_or_else(|| format!("not simulated: a ticker's `{other}`"))),
         }
     }
 
@@ -605,6 +618,9 @@ impl<'a> Interp<'a> {
     }
 
     fn field(&self, obj: &Value, field: &str) -> R<Value> {
+        if let Some(problem) = obj.members().and_then(|k| k.problem(field, false)) {
+            return self.err(problem);
+        }
         match obj {
             Value::Pos { shares, .. } if field == "shares" => Ok(Value::Num(*shares)),
             Value::Tick { sym, off } => Ok(Value::Num(self.tick_field(sym, *off, field)?)),
@@ -712,6 +728,9 @@ impl<'a> Interp<'a> {
     }
 
     fn call_method(&mut self, target: Value, method: &str, args: Vec<Value>) -> R<Value> {
+        if let Some(problem) = target.members().and_then(|k| k.problem(method, true)) {
+            return self.err(problem);
+        }
         match (&target, method) {
             (Value::Account, "buy" | "sell") => {
                 let [Value::Str(sym), qty] = &args[..] else {

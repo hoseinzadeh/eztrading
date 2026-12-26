@@ -16,7 +16,12 @@ compiler (`compile -I package/libs file.sm`); snippets with `...` are abbreviate
 > **What the compiler checks.** It checks *syntax* and resolves names it
 > knows about. It does **not** check member access (`pos.shares`), call
 > arguments, or that a `goto` target exists. `ezt-agent` adds a small lint for
-> the last one. Always read generated strategies before trading real money.
+> the last one. Studio's analysis (the page, the `check_strategy` tool, the
+> assistant and `ezt-studio --check file.sm`) also reports a field or method that a
+> ticker, an indicator, the account, a position or an order does not have, when it
+> can tell which of these the value is. A value it cannot tell (a map, a function's
+> result) is left alone, and a wrong name there stops the run when it is reached.
+> Always read generated strategies before trading real money.
 
 ## File layout
 

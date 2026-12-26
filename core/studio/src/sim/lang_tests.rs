@@ -342,3 +342,28 @@ fn without_a_news_source_there_are_no_headlines_and_a_warning() {
     assert_eq!(last_log(&b), "0");
     assert_eq!(b.warnings.iter().filter(|w| w.contains("no news source")).count(), 1);
 }
+
+/// Every field and method the checker lets through is one the simulator knows.
+#[test]
+fn the_simulator_has_every_listed_member() {
+    use crate::members::Kind;
+    let values = [
+        (Kind::Ticker, "Tickers[sym]"),
+        (Kind::Indicator, "Tickers[sym].sma(1)"),
+        (Kind::Account, "account"),
+        (Kind::Position, "account.position(sym)"),
+        (Kind::Order, "account.buy_limit(sym, 1, 1)"),
+    ];
+    for (kind, value) in values {
+        let uses = kind.fields().iter().map(|f| format!("{value}.{f}")).chain(kind.methods().iter().map(|m| format!("{value}.{m}()")));
+        for text in uses {
+            let src = format!("machine M {{ param account: Account; param sym: Symbol; init {{ launch (p, A); }} process p {{ state A: goto A {{ let x = {text}; }} }} }}");
+            let strategy = crate::model::parse(&src).unwrap();
+            let r = super::backtest(&strategy, &super::market_from_closes("TEST", &[10.0, 11.0], 86_400.0), &super::Config::default());
+            // Called without arguments most methods complain about that, never about the name.
+            if let Err(e) = r {
+                assert!(!e.message.contains("has no"), "{text}: {}", e.message);
+            }
+        }
+    }
+}

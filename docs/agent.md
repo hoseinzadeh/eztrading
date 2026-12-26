@@ -57,6 +57,9 @@ Run it from the repository root, or point it at the library with `--stdlib`
 * **Compiler**: syntax, and the names the transpiler resolves.
 * **Lints** (in `core/agent/src/compiler.rs`): a machine exists; every `goto`
   and `launch` names a declared `state`.
+* **In Studio**, the assistant's check also runs Studio's analysis, which reports
+  misspelt fields and methods. The command line does not: use
+  `ezt-studio --check file.sm` for that.
 * **Policy** (enforced by the harness, not left to the model): no inline C++
   (`{% ... %}`) unless `--allow-cpp`; source is at most `max_source_bytes`
   (64 KiB unless you change it).
