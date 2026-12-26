@@ -2745,20 +2745,45 @@ fn paper_account(cfg: &Config) -> bk::PaperBroker {
 
 /// A backtest whose AI calls are answered by `ai` (see `AiMode`).
 pub fn backtest_with_ai(strat: &Strategy, market: &Market, cfg: &Config, ai: Option<Box<dyn ezt_inference::Inference>>) -> Result<Backtest, SimError> {
+    let mut engine = replay_engine(strat, market, cfg, ai)?;
+    engine.note_intervals();
+    for i in 0..market.len() {
+        engine.step(&bars_at(market, i))?;
+    }
+    Ok(engine.into_backtest())
+}
+
+/// How a strategy did on the bars of `period` alone. It starts there with its cash and can read
+/// the prices before (averages, recent highs), but did not trade on them. Gives up with `None`
+/// once it is `until`.
+pub fn backtest_period(strat: &Strategy, market: &Market, period: std::ops::Range<usize>, cfg: &Config, until: std::time::Instant) -> Result<Option<Stats>, SimError> {
+    let mut engine = replay_engine(strat, market, cfg, None)?;
+    for i in 0..period.end.min(market.len()) {
+        if i % 64 == 0 && std::time::Instant::now() >= until {
+            return Ok(None);
+        }
+        if i < period.start {
+            engine.seed(&bars_at(market, i))?;
+        } else {
+            engine.step(&bars_at(market, i))?;
+        }
+    }
+    Ok(Some(engine.stats()))
+}
+
+/// An engine with a simulated account for these prices, which are not fed to it yet.
+fn replay_engine(strat: &Strategy, market: &Market, cfg: &Config, ai: Option<Box<dyn ezt_inference::Inference>>) -> Result<Engine, SimError> {
     market.validate().map_err(plain)?;
     if cfg.fill == bk::FillRule::NextOpen {
         if let Some((sym, i)) = market.series.iter().find_map(|(s, v)| Some((s, v.iter().position(|b| !(b.open.is_finite() && b.open > 0.0))?))) {
             return Err(plain(format!("orders cannot fill at the next open: {sym} has no opening price on bar {i}. Use prices with opens, or let orders fill at the same close")));
         }
     }
-    let broker = paper_account(cfg);
-    let mut engine = Engine::with_broker_and_ai(Arc::new(strat.clone()), &market.symbols(), market.bar_secs, cfg, Box::new(broker), ai)?;
-    engine.note_intervals();
-    for i in 0..market.len() {
-        let bars: BTreeMap<String, Bar> = market.series.iter().map(|(s, v)| (s.clone(), v[i].clone())).collect();
-        engine.step(&bars)?;
-    }
-    Ok(engine.into_backtest())
+    Engine::with_broker_and_ai(Arc::new(strat.clone()), &market.symbols(), market.bar_secs, cfg, Box::new(paper_account(cfg)), ai)
+}
+
+fn bars_at(market: &Market, i: usize) -> BTreeMap<String, Bar> {
+    market.series.iter().map(|(s, v)| (s.clone(), v[i].clone())).collect()
 }
 
 /// Convenience for tests and the CLI: close prices for a single symbol.

@@ -28,6 +28,7 @@ pub mod runs;
 pub mod server;
 pub mod session;
 pub mod settings;
+pub mod sweep;
 pub mod sign_in;
 pub mod sim;
 pub mod syntax;
