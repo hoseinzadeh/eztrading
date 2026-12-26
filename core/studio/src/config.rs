@@ -66,8 +66,8 @@ pub fn register(s: &Settings) {
                 .help("Charged on the value of every buy and sell."),
             Field::number("slippage_bps", "Slippage (bps, 100 = 1%)").default(c.slippage_bps).range(0.0, 1000.0)
                 .help("How much worse than the price market and stop orders fill: what the gap between the buying and the selling price costs you."),
-            Field::select("fill", "Market orders in a backtest fill at", &FillRule::NAMES).default(c.fill.as_str())
-                .help("same_close: the close the strategy has just read, which makes results look somewhat better than they would be. next_open: the open of the next bar, as an order sent after the price is known. Tests and bots do not use this."),
+            Field::select("fill", "Market orders in a backtest fill at", &FillRule::NAMES).option_labels(&["The same close", "The next open"]).default(c.fill.as_str())
+                .help("The same close: the close the strategy has just read, which makes results look somewhat better than they would be. The next open: the open of the next bar, as an order sent after the price is known. Tests and bots do not use this."),
         ])
         .description("What trading costs in backtests and practice bots that do not say so themselves, and when a backtest's orders fill. Zero makes results look better than they would be. Bots keep the costs they started with, and orders at a brokerage never get these.")
         .order(25),
