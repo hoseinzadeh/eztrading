@@ -1,0 +1,92 @@
+{
+  "format": "eztrading-config",
+  "version": 1,
+  "configs": [
+    {
+      "kind": "data_provider",
+      "name": "coinbase",
+      "body": {
+        "name": "coinbase",
+        "description": "Coinbase Exchange: crypto. Public prices, history and a live stream. No account and no key.",
+        "docs_url": "https://docs.cdp.coinbase.com/exchange/docs/intro",
+        "base_url": "https://api.exchange.coinbase.com",
+        "base_url_env": [
+          "COINBASE_API_URL"
+        ],
+        "min_request_interval_ms": 110,
+        "time_zone": "UTC",
+        "symbols": {
+          "case": "upper",
+          "slash": "-"
+        },
+        "bar_sizes": {
+          "1min": "60",
+          "5min": "300",
+          "15min": "900",
+          "1h": "3600",
+          "6h": "21600",
+          "1day": "86400"
+        },
+        "errors": {
+          "message": "message"
+        },
+        "history": [
+          {
+            "path": "/products/{symbol}/candles",
+            "query": {
+              "granularity": "{bar_size}",
+              "start": "{start}",
+              "end": "{end}"
+            },
+            "time_format": "%Y-%m-%dT%H:%M:%SZ",
+            "window_bars": 300,
+            "map": {
+              "time": "[0]",
+              "low": "[1]",
+              "high": "[2]",
+              "open": "[3]",
+              "close": "[4]",
+              "volume": "[5]"
+            }
+          }
+        ],
+        "quote": {
+          "path": "/products/{symbol}/ticker",
+          "map": {
+            "last": "price",
+            "bid": "bid",
+            "ask": "ask",
+            "volume": "volume",
+            "time": "time"
+          },
+          "poll_secs": 5
+        },
+        "stream": {
+          "url": "wss://ws-feed.exchange.coinbase.com",
+          "url_env": [
+            "COINBASE_WS_URL"
+          ],
+          "subscribe": {
+            "type": "subscribe",
+            "product_ids": [
+              "{each_symbol}"
+            ],
+            "channels": [
+              "ticker"
+            ]
+          },
+          "when": "type=ticker",
+          "error_when": "type=error",
+          "error_message": "reason|message",
+          "map": {
+            "symbol": "product_id",
+            "price": "price",
+            "time": "time",
+            "volume": "last_size"
+          },
+          "volume": "per_tick"
+        }
+      }
+    }
+  ]
+}

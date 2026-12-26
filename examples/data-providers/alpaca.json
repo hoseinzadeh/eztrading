@@ -1,0 +1,143 @@
+{
+  "format": "eztrading-config",
+  "version": 1,
+  "configs": [
+    {
+      "kind": "data_provider",
+      "name": "alpaca",
+      "body": {
+        "name": "alpaca",
+        "description": "Alpaca: US stocks. The free plan has full-market daily history, and live prices and intraday bars from the IEX exchange.",
+        "docs_url": "https://docs.alpaca.markets/us/docs/about-market-data-api",
+        "base_url": "https://data.alpaca.markets",
+        "base_url_env": [
+          "ALPACA_DATA_URL"
+        ],
+        "keys": [
+          {
+            "name": "ALPACA_KEY_ID",
+            "label": "API key ID",
+            "help": "From Alpaca's dashboard, under API Keys. Paper keys work."
+          },
+          {
+            "name": "ALPACA_SECRET_KEY",
+            "label": "Secret key",
+            "help": "Shown once, when the key is made."
+          }
+        ],
+        "headers": {
+          "APCA-API-KEY-ID": "${ALPACA_KEY_ID}",
+          "APCA-API-SECRET-KEY": "${ALPACA_SECRET_KEY}"
+        },
+        "min_request_interval_ms": 300,
+        "time_zone": "UTC",
+        "symbols": {
+          "case": "upper"
+        },
+        "bar_sizes": {
+          "1min": "1Min",
+          "5min": "5Min",
+          "15min": "15Min",
+          "30min": "30Min",
+          "1h": "1Hour",
+          "1day": "1Day"
+        },
+        "errors": {
+          "message": "message"
+        },
+        "history": [
+          {
+            "bar_sizes": [
+              "1day"
+            ],
+            "path": "/v2/stocks/{symbol}/bars",
+            "query": {
+              "timeframe": "{bar_size}",
+              "start": "{start}",
+              "limit": "{limit}",
+              "adjustment": "split",
+              "sort": "asc"
+            },
+            "at": "bars",
+            "time_format": "%Y-%m-%d",
+            "limit": 10000,
+            "page": "forward",
+            "more": "next_page_token",
+            "map": {
+              "time": "t",
+              "time_format": "utc_date",
+              "open": "o",
+              "high": "h",
+              "low": "l",
+              "close": "c",
+              "volume": "v"
+            }
+          },
+          {
+            "path": "/v2/stocks/{symbol}/bars",
+            "query": {
+              "timeframe": "{bar_size}",
+              "start": "{start}",
+              "end": "{end}",
+              "limit": "{limit}",
+              "adjustment": "split",
+              "feed": "iex",
+              "sort": "asc"
+            },
+            "at": "bars",
+            "time_format": "%Y-%m-%dT%H:%M:%SZ",
+            "limit": 10000,
+            "page": "forward",
+            "more": "next_page_token",
+            "map": {
+              "time": "t",
+              "open": "o",
+              "high": "h",
+              "low": "l",
+              "close": "c",
+              "volume": "v"
+            }
+          }
+        ],
+        "quote": {
+          "path": "/v2/stocks/{symbol}/trades/latest",
+          "query": {
+            "feed": "iex"
+          },
+          "at": "trade",
+          "map": {
+            "last": "p",
+            "time": "t"
+          },
+          "poll_secs": 5
+        },
+        "stream": {
+          "url": "wss://stream.data.alpaca.markets/v2/iex",
+          "url_env": [
+            "ALPACA_STREAM_URL"
+          ],
+          "headers": {
+            "APCA-API-KEY-ID": "${ALPACA_KEY_ID}",
+            "APCA-API-SECRET-KEY": "${ALPACA_SECRET_KEY}"
+          },
+          "subscribe": {
+            "action": "subscribe",
+            "trades": [
+              "{each_symbol}"
+            ]
+          },
+          "when": "T=t",
+          "error_when": "T=error",
+          "error_message": "msg",
+          "map": {
+            "symbol": "S",
+            "price": "p",
+            "time": "t",
+            "volume": "s"
+          },
+          "volume": "per_tick"
+        }
+      }
+    }
+  ]
+}

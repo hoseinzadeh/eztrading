@@ -79,7 +79,7 @@ impl Source {
         for (k, v) in &keyed {
             vars.insert(k.as_str(), v.clone());
         }
-        let sub = json::render_value(&spec.subscribe, &vars).map_err(|e| Error::new(ErrorKind::Config, e))?;
+        let sub = json::render_value(&json::each_symbol(&spec.subscribe, &api), &vars).map_err(|e| Error::new(ErrorKind::Config, e))?;
         let send = |ws: &mut WebSocket<MaybeTlsStream<TcpStream>>, v: &Value| -> Result<()> {
             let msg = match v {
                 Value::String(s) => s.clone(),
@@ -118,6 +118,10 @@ impl Source {
             };
             let Ok(v) = serde_json::from_str::<Value>(&txt) else { continue };
             for ev in json::list_at(&v, spec.at.as_deref()) {
+                if spec.error_when.as_deref().is_some_and(|w| matches(&ev, w)) {
+                    let why = spec.error_message.as_deref().and_then(|p| pick(&ev, p)).and_then(text).unwrap_or_else(|| "the provider refused the subscription".into());
+                    return Err(Error::new(ErrorKind::Provider, self.redact(format!("{}: stream: {why}", self.name()))));
+                }
                 if let Some(t) = self.tick(&ev, symbols) {
                     on_tick(t);
                 }

@@ -1,0 +1,143 @@
+{
+  "format": "eztrading-config",
+  "version": 1,
+  "configs": [
+    {
+      "kind": "data_provider",
+      "name": "eodhd",
+      "body": {
+        "name": "eodhd",
+        "description": "EODHD: stocks and funds on exchanges around the world. The free plan has a year of end-of-day history and 20 requests a day.",
+        "docs_url": "https://eodhd.com/financial-apis/api-for-historical-data-and-volumes",
+        "base_url": "https://eodhd.com/api",
+        "base_url_env": [
+          "EODHD_API_URL"
+        ],
+        "keys": [
+          {
+            "name": "EODHD_API_TOKEN",
+            "label": "API token",
+            "help": "On your EODHD dashboard."
+          }
+        ],
+        "query": {
+          "api_token": "${EODHD_API_TOKEN}",
+          "fmt": "json"
+        },
+        "time_zone": "UTC",
+        "symbols": {
+          "case": "upper",
+          "suffix": ".US"
+        },
+        "bar_sizes": {
+          "1min": "1m",
+          "5min": "5m",
+          "1h": "1h",
+          "1day": "d"
+        },
+        "errors": {
+          "message": "message|error"
+        },
+        "history": [
+          {
+            "bar_sizes": [
+              "1day"
+            ],
+            "path": "/eod/{symbol}",
+            "query": {
+              "from": "{start}",
+              "to": "{end}",
+              "period": "{bar_size}",
+              "order": "a"
+            },
+            "time_format": "%Y-%m-%d",
+            "map": {
+              "time": "date",
+              "open": "open",
+              "high": "high",
+              "low": "low",
+              "close": "close",
+              "volume": "volume",
+              "adjusted_close": "adjusted_close"
+            }
+          },
+          {
+            "bar_sizes": [
+              "1min"
+            ],
+            "path": "/intraday/{symbol}",
+            "query": {
+              "interval": "{bar_size}",
+              "from": "{start}",
+              "to": "{end}"
+            },
+            "time_format": "unix",
+            "window_days": 120,
+            "map": {
+              "time": "timestamp",
+              "open": "open",
+              "high": "high",
+              "low": "low",
+              "close": "close",
+              "volume": "volume"
+            }
+          },
+          {
+            "bar_sizes": [
+              "5min"
+            ],
+            "path": "/intraday/{symbol}",
+            "query": {
+              "interval": "{bar_size}",
+              "from": "{start}",
+              "to": "{end}"
+            },
+            "time_format": "unix",
+            "window_days": 600,
+            "map": {
+              "time": "timestamp",
+              "open": "open",
+              "high": "high",
+              "low": "low",
+              "close": "close",
+              "volume": "volume"
+            }
+          },
+          {
+            "bar_sizes": [
+              "1h"
+            ],
+            "path": "/intraday/{symbol}",
+            "query": {
+              "interval": "{bar_size}",
+              "from": "{start}",
+              "to": "{end}"
+            },
+            "time_format": "unix",
+            "window_days": 7200,
+            "map": {
+              "time": "timestamp",
+              "open": "open",
+              "high": "high",
+              "low": "low",
+              "close": "close",
+              "volume": "volume"
+            }
+          }
+        ],
+        "quote": {
+          "path": "/real-time/{symbol}",
+          "map": {
+            "last": "close",
+            "open": "open",
+            "high": "high",
+            "low": "low",
+            "volume": "volume",
+            "time": "timestamp"
+          },
+          "poll_secs": 300
+        }
+      }
+    }
+  ]
+}

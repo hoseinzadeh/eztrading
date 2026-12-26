@@ -372,3 +372,351 @@ fn import_files_load_providers_and_saved_keys_but_never_name_local_variables_or_
     assert!(reg.import(&misnamed).is_err());
     assert!(ezt_data::check_mapping(&mapping).is_ok() && ezt_data::check_mapping(&json!({"name": "x"})).is_err());
 }
+
+// ---- the other examples ---------------------------------------------------------------------
+
+const DAY: i64 = 86_400;
+const DEC9: i64 = 1_796_774_400; // 2026-12-09 00:00 UTC, a Wednesday
+
+fn size(s: &str) -> BarSize {
+    BarSize::parse(s).unwrap()
+}
+
+/// `name` pointed at a stand-in, with every key it declares set to `SECRET`.
+fn at_stand_in(spec: Spec, url: &str) -> Source {
+    let mut vars: Vec<(&str, &str)> = spec.base_url_env.iter().map(|n| (n.as_str(), url)).collect();
+    vars.extend(spec.keys.iter().map(|k| (k.name.as_str(), SECRET)));
+    let stream_env = spec.stream.iter().flat_map(|s| s.url_env.iter()).map(|n| (n.as_str(), "ws://127.0.0.1:9"));
+    vars.extend(stream_env);
+    Source::connect(&spec, &Keys::new(env(&vars))).unwrap()
+}
+
+fn iso(t: i64) -> String {
+    chrono::DateTime::from_timestamp(t, 0).unwrap().format("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
+fn instant(s: &str) -> i64 {
+    match chrono::DateTime::parse_from_rfc3339(s) {
+        Ok(t) => t.timestamp(),
+        Err(_) => date(s),
+    }
+}
+
+fn date(s: &str) -> i64 {
+    chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap().and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp()
+}
+
+fn refuse_without(header: &str, value: String, r: &Seen) -> Option<(u16, Value)> {
+    (r.headers.get(header) != Some(&value)).then(|| (403, json!({"message": "forbidden.", "status": "ERROR", "error": "Unknown API Key", "detail": "Please supply a token"})))
+}
+
+#[test]
+fn every_example_parses_and_none_holds_a_key() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/data-providers");
+    let mut names = vec![];
+    for f in std::fs::read_dir(dir).unwrap() {
+        let f = f.unwrap().path();
+        if f.extension().is_some_and(|e| e == "json") {
+            let name = f.file_stem().unwrap().to_str().unwrap().to_owned();
+            assert_eq!(shipped(&name).name, name);
+            assert!(!std::fs::read_to_string(&f).unwrap().contains("\"secrets\""), "{name}");
+            names.push(name);
+        }
+    }
+    names.sort();
+    assert_eq!(names, ["alpaca", "binanceus", "coinbase", "eodhd", "massive", "tiingo", "tradier", "twelvedata"]);
+}
+
+#[test]
+fn alpaca_pages_by_token_and_dates_daily_bars() {
+    let (url, seen) = serve(Arc::new(|r: &Seen| {
+        if let Some(no) = refuse_without("apca-api-secret-key", SECRET.into(), r) {
+            return no;
+        }
+        let bar = |t: i64, c: i64| json!({"t": iso(t), "o": c, "h": c + 1, "l": c - 1, "c": c, "v": 10, "n": 3, "vw": c});
+        match r.path.as_str() {
+            "/v2/stocks/AAPL/trades/latest" => (200, json!({"symbol": "AAPL", "trade": {"t": "2026-12-09T14:30:00.123456789Z", "p": 187.5, "s": 100, "x": "V"}})),
+            "/v2/stocks/AAPL/bars" => {
+                // Daily bars start at midnight in New York; two to a page, whatever the limit.
+                let daily = r.query["timeframe"] == "1Day";
+                let all: Vec<i64> = if daily { (0..5).map(|i| DEC9 + i * DAY + 5 * 3600).collect() } else { (0..5).map(|i| T0 + i * 60).collect() };
+                let from = instant(&r.query["start"]);
+                let left: Vec<i64> = all.into_iter().filter(|t| *t >= from).collect();
+                let page: Vec<Value> = left.iter().take(2).map(|t| bar(*t, 100 + (*t - T0) / 60)).collect();
+                (200, json!({"bars": page, "symbol": "AAPL", "next_page_token": if left.len() > 2 { json!("abc") } else { Value::Null }}))
+            }
+            _ => (404, json!({"message": "not found"})),
+        }
+    }));
+    let src = at_stand_in(shipped("alpaca"), &url);
+    let q = src.quote("aapl").unwrap();
+    assert_eq!((q.price(), q.time), (Some(187.5), Some(T0)));
+
+    let h = src.history("AAPL", &size("1min"), T0, T0 + 3600).unwrap();
+    assert_eq!(h.bars.iter().map(|b| b.close).collect::<Vec<_>>(), [100.0, 101.0, 102.0, 103.0, 104.0]);
+    let d = src.history("AAPL", &size("1day"), DEC9, DEC9 + 10 * DAY).unwrap();
+    assert_eq!(d.bars.iter().map(|b| (b.time - DEC9) / DAY).collect::<Vec<_>>(), [0, 1, 2, 3, 4], "each at 00:00 UTC of its own date");
+    assert_eq!(src.history("AAPL", &size("1week"), DEC9 - 2 * DAY, DEC9 + 10 * DAY).unwrap().bars.len(), 1, "Wednesday to Sunday");
+
+    let seen = seen.lock().unwrap();
+    let bars = |tf: &str| seen.iter().find(|s| s.query.get("timeframe").is_some_and(|t| t == tf)).unwrap().query.clone();
+    assert_eq!((bars("1Min")["feed"].as_str(), bars("1Min")["end"].as_str()), ("iex", "2026-12-09T15:30:00Z"));
+    assert!(!bars("1Day").contains_key("feed") && !bars("1Day").contains_key("end"), "the full market, which the free plan has up to 15 minutes ago");
+    assert_eq!(seen[0].headers["apca-api-key-id"], SECRET);
+}
+
+#[test]
+fn massive_follows_next_url_waits_out_the_rate_limit_and_works_without_live_quotes() {
+    let refusals = Arc::new(Mutex::new(2));
+    let left = refusals.clone();
+    let handler: Handler = Arc::new(move |r: &Seen| {
+        if r.headers.get("authorization") != Some(&format!("Bearer {SECRET}")) {
+            return (401, json!({"status": "ERROR", "error": "Unknown API Key"}));
+        }
+        let mut n = left.lock().unwrap();
+        if *n > 0 {
+            *n -= 1;
+            return (429, json!({"status": "ERROR", "error": "You've exceeded the maximum requests per minute"}));
+        }
+        if r.path.starts_with("/v2/snapshot/") {
+            return (403, json!({"status": "NOT_AUTHORIZED", "message": "You are not entitled to this data."}));
+        }
+        let p: Vec<&str> = r.path.split('/').collect();
+        assert_eq!((p[1], p[2], p[3], p[5], p[6]), ("v2", "aggs", "ticker", "range", "1"));
+        let (from, step) = match p[7] {
+            "day" => (date(p[8]), DAY),
+            "minute" => (p[8].parse::<i64>().unwrap() / 1000, 60),
+            other => panic!("{other}"),
+        };
+        // Three to a page, far fewer than the limit asked for. Days are stamped 9 PM the evening before, New York time.
+        let base = if step == DAY { DEC9 + 2 * 3600 } else { T0 };
+        let all: Vec<i64> = (0..7).map(|i| base + i * step).filter(|t| *t >= from).collect();
+        let rows: Vec<Value> = all.iter().take(3).map(|t| json!({"t": t * 1000, "o": 1.0, "h": 2.0, "l": 0.5, "c": 1.5, "v": 100})).collect();
+        let mut v = json!({"status": "OK", "ticker": p[4], "resultsCount": rows.len(), "results": rows});
+        if all.len() > 3 {
+            v["next_url"] = json!("https://api.massive.com/v2/aggs/next?cursor=x");
+        }
+        (200, v)
+    });
+    let (url, seen) = serve(handler);
+    let mut spec = shipped("massive");
+    spec.rate_limit_wait_ms = Some(1);
+    let src = at_stand_in(spec.clone(), &url);
+    let h = src.history("AAPL", &size("1min"), T0, T0 + 3600).unwrap();
+    assert_eq!(h.bars.len(), 7);
+    assert_eq!(*refusals.lock().unwrap(), 0);
+    let d = src.history("AAPL", &size("1day"), DEC9, DEC9 + 30 * DAY).unwrap();
+    assert_eq!(d.bars.iter().map(|b| (b.time - DEC9) / DAY).collect::<Vec<_>>(), [0, 1, 2, 3, 4, 5, 6]);
+    assert!(seen.lock().unwrap().iter().any(|s| s.path == "/v2/aggs/ticker/AAPL/range/1/day/2026-12-09/2027-01-08"));
+
+    // Test in Settings: the free plan has no live prices, and that is not a broken connection.
+    let config = MemoryConfig::new();
+    let vars = [("MASSIVE_API_URL", url.as_str())];
+    let reg = Registry::new(config.clone(), Keys::new(env(&vars)).with_store(SecretStore::new(config)));
+    let mut body: Value = serde_json::from_str(&example_text("massive")).unwrap();
+    body["rate_limit_wait_ms"] = json!(1);
+    reg.import(&body.to_string()).unwrap();
+    reg.set_key("massive", "MASSIVE_API_KEY", SECRET).unwrap();
+    let t = reg.test("massive", "AAPL", DEC9 + 5 * DAY);
+    assert!(t.ok && t.message.contains("1day") && t.message.contains("refused live quotes"), "{t:?}");
+    reg.set_key("massive", "MASSIVE_API_KEY", "wrong-key").unwrap();
+    let t = reg.test("massive", "AAPL", DEC9 + 5 * DAY);
+    assert!(!t.ok && t.message.contains("Unknown API Key"), "{t:?}");
+    // A limit that never lifts is an error in the end.
+    *refusals.lock().unwrap() = 100;
+    assert!(src.history("AAPL", &size("1day"), DEC9, DEC9 + DAY).unwrap_err().message.contains("HTTP 429"));
+}
+
+#[test]
+fn tiingo_asks_for_intraday_bars_a_few_days_at_a_time() {
+    let (url, seen) = serve(Arc::new(|r: &Seen| {
+        if let Some(no) = refuse_without("authorization", format!("Token {SECRET}"), r) {
+            return no;
+        }
+        match r.path.as_str() {
+            "/iex/AAPL" => (200, json!([{"ticker": "AAPL", "tngoLast": 187.5, "last": null, "timestamp": "2026-12-09T14:30:00+00:00"}])),
+            "/tiingo/daily/AAPL/prices" => (200, json!([{"date": "2026-12-09T00:00:00.000Z", "close": 200.0, "open": 198.0, "high": 202.0, "low": 196.0, "volume": 5, "adjClose": 100.0, "adjOpen": 99.0, "adjHigh": 101.0, "adjLow": 98.0, "adjVolume": 10}])),
+            "/iex/AAPL/prices" => {
+                let (a, b) = (date(&r.query["startDate"]), date(&r.query["endDate"]) + DAY);
+                let rows: Vec<Value> = (0..30).map(|i| T0 - i * DAY).rev().filter(|t| *t >= a && *t < b).map(|t| json!({"date": iso(t).replace('Z', ".000Z"), "open": 1.0, "high": 2.0, "low": 0.5, "close": 1.5, "volume": 7})).collect();
+                (200, json!(rows))
+            }
+            _ => (404, json!({"detail": "Not found."})),
+        }
+    }));
+    let src = at_stand_in(shipped("tiingo"), &url);
+    assert_eq!(src.quote("AAPL").unwrap().price(), Some(187.5));
+    let d = src.history("AAPL", &size("1day"), DEC9, DEC9).unwrap().bars;
+    assert_eq!((d[0].time, d[0].open, d[0].close, d[0].volume), (DEC9, 99.0, 100.0, 10.0), "adjusted prices");
+    let h = src.history("AAPL", &size("1min"), T0 - 29 * DAY, T0 + 60).unwrap();
+    assert_eq!(h.bars.len(), 30);
+    assert!(h.bars.windows(2).all(|w| w[0].time < w[1].time));
+    let seen = seen.lock().unwrap();
+    let asked: Vec<&Seen> = seen.iter().filter(|s| s.path.ends_with("/prices") && s.query["resampleFreq"] == "1min").collect();
+    assert_eq!(asked.len(), 5, "30 days, 7 at a time");
+    assert_eq!(asked[0].query["columns"], "open,high,low,close,volume");
+}
+
+#[test]
+fn eodhd_adjusts_prices_and_names_the_exchange() {
+    let (url, seen) = serve(Arc::new(|r: &Seen| {
+        assert_eq!((r.query["api_token"].as_str(), r.query["fmt"].as_str()), (SECRET, "json"));
+        match r.path.as_str() {
+            // A 4 for 1 split between the two days.
+            "/eod/AAPL.US" => (200, json!([
+                {"date": "2026-12-08", "open": 396.0, "high": 404.0, "low": 392.0, "close": 400.0, "adjusted_close": 100.0, "volume": 1000},
+                {"date": "2026-12-09", "open": 99.0, "high": 103.0, "low": 98.0, "close": 102.0, "adjusted_close": 102.0, "volume": 1000}
+            ])),
+            "/intraday/VOD.LSE" => {
+                let (a, b): (i64, i64) = (r.query["from"].parse().unwrap(), r.query["to"].parse().unwrap());
+                assert!(b - a <= 120 * DAY, "the API refuses more than 120 days of 1-minute bars");
+                (200, json!([{"timestamp": b - b.rem_euclid(60), "gmtoffset": 0, "open": 1.0, "high": 2.0, "low": 0.5, "close": 1.5, "volume": 7}, {"timestamp": b - 3600, "open": null, "high": null, "low": null, "close": null, "volume": null}]))
+            }
+            "/real-time/AAPL.US" => (200, json!({"code": "AAPL.US", "timestamp": T0, "open": 1, "high": 2, "low": 1, "close": 187.5, "volume": 5})),
+            _ => (200, json!({"code": "NOPE.US", "timestamp": "NA", "close": "NA"})),
+        }
+    }));
+    let src = at_stand_in(shipped("eodhd"), &url);
+    let d = src.history("AAPL", &size("1day"), DEC9 - DAY, DEC9).unwrap().bars;
+    assert_eq!((d[0].open, d[0].high, d[0].low, d[0].close), (99.0, 101.0, 98.0, 100.0));
+    assert_eq!((d[1].open, d[1].close), (99.0, 102.0));
+    assert_eq!(src.quote("AAPL").unwrap().price(), Some(187.5));
+    assert!(src.quote("NOPE").unwrap_err().message.contains("no valid price"));
+    assert_eq!(src.history("VOD.LSE", &size("1min"), T0 - 200 * DAY, T0).unwrap().bars.len(), 2);
+    assert_eq!(seen.lock().unwrap().iter().filter(|s| s.path == "/intraday/VOD.LSE").count(), 2);
+}
+
+/// Coinbase and Binance.US need no key: 1-minute candles for every minute up to `T0`.
+#[test]
+fn coinbase_long_ranges_go_in_pieces_and_the_latest_bars_take_one_request() {
+    let (url, seen) = serve(Arc::new(|r: &Seen| match r.path.as_str() {
+        "/products/BTC-USD/ticker" => (200, json!({"price": "43000.50", "bid": "43000", "ask": "43001", "volume": "12.5", "time": "2026-12-09T14:30:00.123456Z"})),
+        "/products/BTC-USD/candles" => {
+            let (a, b, g) = (instant(&r.query["start"]), instant(&r.query["end"]), r.query["granularity"].parse::<i64>().unwrap());
+            if (b - a) / g >= 300 {
+                return (400, json!({"message": "granularity too small for the requested time range. Count of aggregations requested exceeds 300"}));
+            }
+            let first = (a + g - 1).div_euclid(g) * g;
+            // Newest first: time, low, high, open, close, volume.
+            let rows: Vec<Value> = (0..).map(|i| first + i * g).take_while(|t| *t <= b.min(T0)).map(|t| json!([t, 1.0, 4.0, 2.0, 3.0, 0.5])).collect();
+            (200, rows.into_iter().rev().collect())
+        }
+        _ => (404, json!({"message": "NotFound"})),
+    }));
+    let src = at_stand_in(shipped("coinbase"), &url);
+    let q = src.quote("BTC/USD").unwrap();
+    assert_eq!((q.price(), q.time), (Some(43000.5), Some(T0)));
+    let h = src.history("BTC/USD", &size("1min"), T0 - 1000 * 60, T0).unwrap();
+    assert_eq!(h.bars.len(), 1001);
+    assert!(h.bars.windows(2).all(|w| w[1].time - w[0].time == 60), "no gap and no repeat where the pieces meet");
+    assert_eq!((h.bars[0].open, h.bars[0].high, h.bars[0].low, h.bars[0].close), (2.0, 4.0, 1.0, 3.0));
+
+    let asked = || seen.lock().unwrap().iter().filter(|s| s.path.ends_with("/candles")).count();
+    let before = asked();
+    assert_eq!(before, 4);
+    let l = src.latest("BTC-USD", &size("1min"), 3, T0 + 5).unwrap();
+    assert_eq!((l.bars.len(), l.bars[2].time, asked() - before), (3, T0, 1));
+    // Built from 1-hour bars, whole ones only.
+    let l = src.latest("BTC/USD", &size("4h"), 2, T0 + 5).unwrap();
+    assert_eq!((l.bars.len(), l.bars[0].volume), (2, 2.0));
+
+    let e = src.history("BTC/USD", &size("1min"), T0 - 365 * DAY, T0).unwrap_err();
+    assert!(e.message.contains("shorter range or larger bars"), "{e}");
+    assert_eq!(asked() - before, 2, "refused before asking");
+}
+
+#[test]
+fn binanceus_candles_and_price() {
+    let (url, seen) = serve(Arc::new(|r: &Seen| {
+        if r.query.get("symbol").map(String::as_str) != Some("BTCUSD") {
+            return (400, json!({"code": -1121, "msg": "Invalid symbol."}));
+        }
+        match r.path.as_str() {
+            "/api/v3/ticker/price" => (200, json!({"symbol": "BTCUSD", "price": "43000.50"})),
+            "/api/v3/klines" => {
+                let n = |k: &str| r.query[k].parse::<i64>().unwrap();
+                let (a, b) = (n("startTime") / 1000, n("endTime") / 1000);
+                let first = (a + 59).div_euclid(60) * 60;
+                let rows: Vec<Value> = (0..).map(|i| first + i * 60).take_while(|t| *t <= b.min(T0)).take(n("limit") as usize).map(|t| json!([t * 1000, "2.0", "4.0", "1.0", "3.0", "0.5", (t + 60) * 1000 - 1, "1", 1, "1", "1", "0"])).collect();
+                (200, json!(rows))
+            }
+            _ => (404, json!({"code": 0, "msg": "no"})),
+        }
+    }));
+    let src = at_stand_in(shipped("binanceus"), &url);
+    assert_eq!(src.quote("btc/usd").unwrap().price(), Some(43000.5));
+    assert!(src.quote("XYZ").unwrap_err().message.contains("Invalid symbol."));
+    let h = src.history("BTC/USD", &size("1min"), T0 - 2500 * 60, T0).unwrap();
+    assert_eq!(h.bars.len(), 2501);
+    assert!(h.bars.windows(2).all(|w| w[1].time - w[0].time == 60));
+    assert_eq!((h.bars[0].open, h.bars[0].high, h.bars[0].low, h.bars[0].close), (2.0, 4.0, 1.0, 3.0));
+    let klines = seen.lock().unwrap().iter().filter(|s| s.path == "/api/v3/klines").count();
+    assert!(klines <= 5, "{klines}");
+}
+
+/// Runs `name`'s stream against a stand-in that sends `messages` after checking the subscription.
+fn stream_of(name: &str, symbols: &[&str], want: Value, messages: Vec<Value>, ticks_wanted: usize) -> (Vec<ezt_data::Tick>, Result<(), ezt_data::Error>, BTreeMap<String, String>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let headers = Arc::new(Mutex::new(BTreeMap::new()));
+    let got = headers.clone();
+    std::thread::spawn(move || {
+        let (s, _) = l.accept().unwrap();
+        let mut ws = tungstenite::accept_hdr(s, |req: &tungstenite::handshake::server::Request, resp| {
+            *got.lock().unwrap() = req.headers().iter().map(|(k, v)| (k.to_string(), v.to_str().unwrap_or_default().to_owned())).collect();
+            Ok(resp)
+        })
+        .unwrap();
+        let sub: Value = serde_json::from_str(&ws.read_message().unwrap().into_text().unwrap()).unwrap();
+        let first = if sub == want { messages } else { vec![json!({"type": "error", "T": "error", "message": format!("got {sub}"), "msg": format!("got {sub}")})] };
+        for m in first {
+            let _ = ws.write_message(tungstenite::Message::Text(m.to_string()));
+        }
+        let _ = ws.read_message();
+    });
+    let spec = shipped(name);
+    let ws = format!("ws://{addr}");
+    let mut vars: Vec<(&str, &str)> = spec.base_url_env.iter().map(|n| (n.as_str(), "http://127.0.0.1:9")).collect();
+    vars.extend(spec.stream.as_ref().unwrap().url_env.iter().map(|n| (n.as_str(), ws.as_str())));
+    vars.extend(spec.keys.iter().map(|k| (k.name.as_str(), SECRET)));
+    let src = Source::connect(&spec, &Keys::new(env(&vars))).unwrap();
+    let stop = AtomicBool::new(false);
+    let mut ticks = vec![];
+    let symbols: Vec<String> = symbols.iter().map(|s| s.to_string()).collect();
+    let end = src.stream(&symbols, &stop, &mut |t| {
+        ticks.push(t);
+        if ticks.len() == ticks_wanted {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    let headers = headers.lock().unwrap().clone();
+    (ticks, end, headers)
+}
+
+#[test]
+fn alpaca_stream_signs_in_with_headers_and_reports_a_refusal() {
+    let sub = json!({"action": "subscribe", "trades": ["AAPL", "MSFT"]});
+    let hello = json!([{"T": "success", "msg": "connected"}]);
+    let trades = json!([{"T": "t", "S": "AAPL", "p": 187.5, "s": 100, "t": "2026-12-09T14:30:00.123456789Z"}, {"T": "t", "S": "MSFT", "p": 400.25, "s": 5, "t": "2026-12-09T14:30:01Z"}]);
+    let (ticks, end, headers) = stream_of("alpaca", &["AAPL", "MSFT"], sub.clone(), vec![hello.clone(), trades], 2);
+    end.unwrap();
+    assert_eq!((ticks[0].symbol.as_str(), ticks[0].price, ticks[0].time, ticks[0].volume, ticks[0].cumulative), ("AAPL", 187.5, T0, Some(100.0), false));
+    assert_eq!(ticks[1].symbol, "MSFT");
+    assert_eq!((headers["apca-api-key-id"].as_str(), headers["apca-api-secret-key"].as_str()), (SECRET, SECRET));
+
+    let refused = json!([{"T": "error", "code": 406, "msg": "connection limit exceeded"}]);
+    let (_, end, _) = stream_of("alpaca", &["AAPL", "MSFT"], sub, vec![hello, refused], 1);
+    assert!(end.unwrap_err().message.contains("connection limit exceeded"));
+}
+
+#[test]
+fn coinbase_stream_names_every_product() {
+    let sub = json!({"type": "subscribe", "product_ids": ["BTC-USD", "ETH-USD"], "channels": ["ticker"]});
+    let msgs = vec![
+        json!({"type": "subscriptions", "channels": [{"name": "ticker", "product_ids": ["BTC-USD", "ETH-USD"]}]}),
+        json!({"type": "ticker", "product_id": "ETH-USD", "price": "2500.10", "time": "2026-12-09T14:30:00.5Z", "last_size": "0.25", "volume_24h": "9"}),
+    ];
+    let (ticks, end, _) = stream_of("coinbase", &["BTC/USD", "ETH/USD"], sub, msgs, 1);
+    end.unwrap();
+    assert_eq!((ticks[0].symbol.as_str(), ticks[0].price, ticks[0].time, ticks[0].volume), ("ETH/USD", 2500.10, T0, Some(0.25)));
+}

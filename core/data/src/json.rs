@@ -150,6 +150,32 @@ pub fn render_value(v: &Value, vars: &BTreeMap<&str, String>) -> Result<Value, S
     })
 }
 
+/// Repeats every list item that mentions `{each_symbol}` once per symbol, with the symbol in it.
+pub fn each_symbol(v: &Value, symbols: &[String]) -> Value {
+    const MARK: &str = "{each_symbol}";
+    fn mentions(v: &Value) -> bool {
+        match v {
+            Value::String(s) => s.contains(MARK),
+            Value::Array(a) => a.iter().any(mentions),
+            Value::Object(o) => o.values().any(mentions),
+            _ => false,
+        }
+    }
+    fn fill(v: &Value, symbol: &str) -> Value {
+        match v {
+            Value::String(s) => Value::String(s.replace(MARK, symbol)),
+            Value::Array(a) => a.iter().map(|x| fill(x, symbol)).collect(),
+            Value::Object(o) => Value::Object(o.iter().map(|(k, x)| (k.clone(), fill(x, symbol))).collect()),
+            other => other.clone(),
+        }
+    }
+    match v {
+        Value::Array(a) => a.iter().flat_map(|x| if mentions(x) { symbols.iter().map(|s| fill(x, s)).collect() } else { vec![x.clone()] }).collect(),
+        Value::Object(o) => Value::Object(o.iter().map(|(k, x)| (k.clone(), each_symbol(x, symbols))).collect()),
+        other => other.clone(),
+    }
+}
+
 /// Percent-encoding for a URL component.
 pub fn encode(s: &str) -> String {
     let mut out = String::new();
@@ -188,5 +214,7 @@ mod tests {
         assert_eq!(render("/q/{symbol}", &vars).unwrap(), "/q/AAPL");
         assert!(render("{nope}", &vars).is_err());
         assert_eq!(encode("BTC/USD"), "BTC%2FUSD");
+        let two = ["A".to_owned(), "B".to_owned()];
+        assert_eq!(each_symbol(&json!({"op": "sub", "args": [{"ch": "t:{each_symbol}"}, "x"]}), &two), json!({"op": "sub", "args": [{"ch": "t:A"}, {"ch": "t:B"}, "x"]}));
     }
 }

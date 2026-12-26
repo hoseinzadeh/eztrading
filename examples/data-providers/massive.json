@@ -1,0 +1,129 @@
+{
+  "format": "eztrading-config",
+  "version": 1,
+  "configs": [
+    {
+      "kind": "data_provider",
+      "name": "massive",
+      "body": {
+        "name": "massive",
+        "description": "Massive (formerly Polygon.io): US stocks. The free plan has two years of end-of-day history; live prices need a paid plan.",
+        "docs_url": "https://massive.com/docs/rest/stocks/aggregates/custom-bars",
+        "base_url": "https://api.massive.com",
+        "base_url_env": [
+          "MASSIVE_API_URL"
+        ],
+        "keys": [
+          {
+            "name": "MASSIVE_API_KEY",
+            "label": "API key",
+            "help": "From the Keys page of Massive's dashboard."
+          }
+        ],
+        "headers": {
+          "Authorization": "Bearer ${MASSIVE_API_KEY}"
+        },
+        "rate_limit_wait_ms": 15000,
+        "time_zone": "UTC",
+        "bar_sizes": {
+          "1min": "1",
+          "5min": "5",
+          "15min": "15",
+          "30min": "30",
+          "1h": "1",
+          "1day": "1"
+        },
+        "errors": {
+          "when": "status=ERROR",
+          "message": "error|message"
+        },
+        "history": [
+          {
+            "bar_sizes": [
+              "1day"
+            ],
+            "path": "/v2/aggs/ticker/{symbol}/range/{bar_size}/day/{start}/{end}",
+            "query": {
+              "adjusted": "true",
+              "sort": "asc",
+              "limit": "{limit}"
+            },
+            "at": "results",
+            "time_format": "%Y-%m-%d",
+            "limit": 50000,
+            "page": "forward",
+            "more": "next_url",
+            "map": {
+              "time": "t",
+              "time_format": "utc_date",
+              "open": "o",
+              "high": "h",
+              "low": "l",
+              "close": "c",
+              "volume": "v"
+            }
+          },
+          {
+            "bar_sizes": [
+              "1h"
+            ],
+            "path": "/v2/aggs/ticker/{symbol}/range/{bar_size}/hour/{start}/{end}",
+            "query": {
+              "adjusted": "true",
+              "sort": "asc",
+              "limit": "{limit}"
+            },
+            "at": "results",
+            "time_format": "unix_ms",
+            "limit": 50000,
+            "page": "forward",
+            "more": "next_url",
+            "map": {
+              "time": "t",
+              "open": "o",
+              "high": "h",
+              "low": "l",
+              "close": "c",
+              "volume": "v"
+            }
+          },
+          {
+            "bar_sizes": [
+              "1min",
+              "5min",
+              "15min",
+              "30min"
+            ],
+            "path": "/v2/aggs/ticker/{symbol}/range/{bar_size}/minute/{start}/{end}",
+            "query": {
+              "adjusted": "true",
+              "sort": "asc",
+              "limit": "{limit}"
+            },
+            "at": "results",
+            "time_format": "unix_ms",
+            "limit": 50000,
+            "page": "forward",
+            "more": "next_url",
+            "map": {
+              "time": "t",
+              "open": "o",
+              "high": "h",
+              "low": "l",
+              "close": "c",
+              "volume": "v"
+            }
+          }
+        ],
+        "quote": {
+          "path": "/v2/snapshot/locale/us/markets/stocks/tickers/{symbol}",
+          "at": "ticker",
+          "map": {
+            "last": "lastTrade.p|min.c|day.c"
+          },
+          "poll_secs": 15
+        }
+      }
+    }
+  ]
+}

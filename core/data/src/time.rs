@@ -21,8 +21,12 @@ fn day(d: NaiveDate) -> Option<i64> {
 
 /// Unix seconds from a number (seconds or milliseconds) or text. `fmt` may be `unix`,
 /// `unix_ms` or a strftime pattern; without it the format is detected. Text without an
-/// offset is read in `tz`; a plain date is that day at midnight UTC.
+/// offset is read in `tz`; a plain date is that day at midnight UTC. `utc_date` detects the
+/// format too, and keeps only the UTC date.
 pub fn parse(v: &Value, fmt: Option<&str>, tz: Tz) -> Option<i64> {
+    if fmt == Some("utc_date") {
+        return parse(v, None, tz).map(|t| t.div_euclid(86_400) * 86_400);
+    }
     let from_number = |x: f64| -> Option<i64> {
         if !x.is_finite() {
             return None;
@@ -112,6 +116,9 @@ mod tests {
         assert_eq!(parse(&json!("2026-12-09T14:30:00Z"), None, ny), Some(1_796_826_600));
         assert_eq!(parse(&json!("09/12/2026"), Some("%d/%m/%Y"), utc), Some(1_796_774_400));
         assert_eq!(parse(&json!("2026-12-09"), None, ny), Some(1_796_774_400), "dates are days, not New York midnights");
+        for midnight_in_new_york in [json!("2026-12-09T05:00:00Z"), json!(1_796_792_400_000i64), json!("2026-12-09")] {
+            assert_eq!(parse(&midnight_in_new_york, Some("utc_date"), ny), Some(1_796_774_400));
+        }
         assert_eq!(format(1_796_826_600, Some("%Y-%m-%d %H:%M"), ny), "2026-12-09 09:30");
         assert_eq!(format(5, Some("unix_ms"), utc), "5000");
         assert_eq!(duration(&json!("01:02:03")), Some(3723));
