@@ -265,6 +265,7 @@ pub fn statement(p: Pair<Rule>) -> Vec<Stmt> {
     let line = line_of(&p);
     let one = |kind| vec![Stmt { line, kind }];
     match p.as_rule() {
+        Rule::on_enter => vec![], // kept apart from the state's actions (see `model::state`)
         Rule::statement | Rule::event_statement | Rule::proc_statement | Rule::statement_block | Rule::proc_statement_block => {
             p.into_inner().flat_map(statement).collect()
         }

@@ -105,8 +105,31 @@ process watch(sym: Symbol) every 5 min {
   that state**, not only once on entry. A state such as
   `state BUY: goto HOLD on pos > 0 { pos = account.buy(...); }` buys again on each
   wake-up until the guard becomes true. Prefer an unguarded `goto` after a
-  one-shot action (as `BUY` does in the first example), or guard on something the
-  action changes.
+  one-shot action (as `BUY` does in the first example), guard on something the
+  action changes, or put the action in `on enter`.
+* **`on enter { ... }`** runs once each time the state is entered: at the first
+  wake-up in the state, before the rest of its block and before its `goto`s. It is
+  written once, as the first thing in the state's block:
+
+  ```sml
+  state LONG: goto EXIT on Tickers[sym] >= entry * 1.02 {
+      on enter {
+          entry = Tickers[sym].close;
+          pos = account.buy(sym, floor(invest / entry));
+      }
+      // what stands here still runs on every wake-up
+  }
+  ```
+
+  * A state is entered by the `launch` that starts the process in it and by every
+    `goto` to it. **A `goto` to the state the process is already in enters it again**,
+    so the block runs again at the next wake-up. Staying because no `goto` fired does not.
+  * A bot that restarts does not run the block again for the state it is in.
+  * If an indicator in the block has too few bars yet, the wake-up ends there, as it
+    does anywhere, and the block is tried again from its start at the next one. Once it
+    has placed an order it is not tried again, so an order is never repeated: read
+    indicators before you order.
+  * Variables declared in the block with `let` end with it.
 * Guards are plain boolean expressions, evaluated each wake-up (they are *not*
   edge-triggered). `state NAME;` is a state with no actions and no transitions.
 * The first state passed to `launch` is where the process starts. The name

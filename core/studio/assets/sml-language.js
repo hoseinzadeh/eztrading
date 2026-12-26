@@ -21,7 +21,7 @@ function registerSml(monaco) {
 
     monaco.languages.setMonarchTokensProvider('sml', {
         keywords: [
-            'machine', 'process', 'state', 'goto', 'on', 'init', 'launch', 'param', 'let', 'static', 'const', 'transient',
+            'machine', 'process', 'state', 'goto', 'on', 'enter', 'init', 'launch', 'param', 'let', 'static', 'const', 'transient',
             'event', 'fn', 'class', 'use', 'if', 'else', 'for', 'while', 'loop', 'in', 'return', 'emit', 'break', 'continue',
             'listen', 'record', 'every', 'from', 'at', 'as', 'options', 'signal', 'ref', 'pub', 'mut',
             'builtin', 'continuously', 'enum', 'index', 'top', 'attach',
@@ -79,6 +79,7 @@ function registerSml(monaco) {
                 item('process', 'a state machine', 'process ${1:watch}(sym: Symbol) every ${2:5 min} {\n\tlisten Tickers[sym];\n\n\tstate ${3:WAIT}: goto ${4:BUY} on ${5:Tickers[sym] < floor};\n\t$0\n}'),
                 item('state', 'a state with a guarded transition', 'state ${1:NAME}: goto ${2:NEXT} on ${3:condition};'),
                 item('state-action', 'a state with an action', 'state ${1:NAME}: goto ${2:NEXT} {\n\t$0\n}'),
+                item('state-enter', 'a state that acts once when it is entered', 'state ${1:NAME}: goto ${2:NEXT} on ${3:condition} {\n\ton enter {\n\t\t$0\n\t}\n}'),
                 item('param', 'a tunable parameter', 'param ${1:name}: ${2:float} = ${3:1.0} as "${4:Label}";'),
                 item('event', 'a reusable condition', 'event ${1:name}(const signal ticker: Ticker, ${2:percent}: float) {\n\t$0\n\treturn true;\n}'),
                 item('buy', 'buy shares worth an amount', 'pos = account.buy(sym, ${1:invest} / Tickers[sym].close);'),

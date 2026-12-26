@@ -1123,6 +1123,8 @@ bool last_price(const std::string &sym, double &price, int64_t &ts) {
     return std::isfinite(price);
 }
 
+bool wake_has_ordered() { return wake_ordered; }
+
 bool begin_order() {
     machine *m = machine::current();
     return !m || m->begin_order();

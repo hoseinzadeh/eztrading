@@ -97,7 +97,7 @@ fn exprs(s: &Strategy, m: &Machine, f: &mut dyn FnMut(&Expr, usize)) {
         lists.push(&p.prologue);
         for st in &p.states {
             st.gotos.iter().for_each(|g| g.guard.iter().for_each(|e| f(e, g.line)));
-            lists.push(&st.actions);
+            lists.extend(st.bodies());
         }
     }
     for l in &m.launches {
@@ -116,7 +116,7 @@ fn taken(s: &Strategy, m: &Machine) -> bool {
         || m.processes.iter().any(|p| p.args.iter().any(|(n, _)| n == NAME))
         || m.launches.iter().any(|l| l.for_each.as_ref().is_some_and(|(n, _)| n == NAME))
         || functions().any(|f| f.name == NAME || f.params.iter().any(|n| n == NAME));
-    let bodies = [s.globals.as_slice(), &m.vars].into_iter().chain(m.processes.iter().flat_map(|p| std::iter::once(p.prologue.as_slice()).chain(p.states.iter().map(|st| st.actions.as_slice())))).chain(functions().map(|f| f.body.as_slice()));
+    let bodies = [s.globals.as_slice(), &m.vars].into_iter().chain(m.processes.iter().flat_map(|p| std::iter::once(p.prologue.as_slice()).chain(p.states.iter().flat_map(|st| st.bodies())))).chain(functions().map(|f| f.body.as_slice()));
     for b in bodies {
         walk_stmts(b, &mut |st| {
             if let StmtKind::Decl { name, .. } | StmtKind::For(name, ..) = &st.kind {

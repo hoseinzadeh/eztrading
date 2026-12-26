@@ -72,7 +72,7 @@ squiggles in the editor:
 | Source | When | Examples |
 | --- | --- | --- |
 | Parser | as you type | `syntax error: unexpected `of`, expected …` with line and column |
-| Analysis | as you type | `goto` to a state that does not exist; `launch` of an unknown process; unreachable states; a process that is never launched; unused parameters; orders in a state whose transitions are all guarded (they repeat on every wake-up); a field or method that a ticker, the account, a position or an order does not have, with the likely name (`clsoe`: did you mean `close`?) |
+| Analysis | as you type | `goto` to a state that does not exist; `launch` of an unknown process; unreachable states; a process that is never launched; unused parameters; orders in a state whose transitions are all guarded (they repeat on every wake-up; not reported for orders in `on enter { }`, nor when a guard asks for what the order answered); a field or method that a ticker, the account, a position or an order does not have, with the likely name (`clsoe`: did you mean `close`?) |
 | Compiler | **⋯ → Compile** | whatever the real `compile` binary rejects |
 | Simulator | after a failed backtest | the line of a construct it cannot run |
 

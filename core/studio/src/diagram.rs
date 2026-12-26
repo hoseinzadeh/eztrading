@@ -72,7 +72,7 @@ fn process_graph(m: &Machine, p: &Process) -> ProcessGraph {
     let states = p
         .states
         .iter()
-        .map(|st| StateNode { name: st.name.clone(), actions: action_lines(&st.actions), line: st.line })
+        .map(|st| StateNode { name: st.name.clone(), actions: action_lines(&st.on_enter).into_iter().map(|l| format!("on enter: {l}")).chain(action_lines(&st.actions)).collect(), line: st.line })
         .collect();
     let edges = p
         .states

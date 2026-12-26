@@ -369,6 +369,8 @@ struct Instance {
     name: String,
     proc_idx: usize,
     state: usize,
+    /// Whether the state's `on enter` block has run since the state was entered.
+    entered: bool,
     env: Env,
     started: bool,
     every: usize,
@@ -413,6 +415,8 @@ struct State {
     holdings: BTreeMap<String, Holding>,
     broker: Option<Box<dyn Broker>>,
     tracker: bk::FillTracker,
+    /// Whether an order was placed since this was last cleared.
+    ordered: bool,
     /// Orders that are still working at the broker.
     working: Vec<String>,
     /// Where each of them was placed.
@@ -1169,6 +1173,7 @@ impl<'a> Interp<'a> {
         }
         let qty = qty.floor();
         let (first, second) = if buy { (bk::Side::Buy, bk::Side::Sell) } else { (bk::Side::Sell, bk::Side::Buy) };
+        self.st.ordered = true;
         self.st.seq += 1;
         let req = bk::MultiLegRequest {
             underlying: oa.root.clone(),
@@ -1384,6 +1389,7 @@ impl<'a> Interp<'a> {
     }
 
     fn send(&mut self, sym: &str, side: bk::Side, qty: f64, kind: bk::Kind, short: bool) -> R<bk::Order> {
+        self.st.ordered = true;
         self.st.seq += 1;
         let req = bk::OrderRequest {
             symbol: sym.to_owned(),
@@ -1523,6 +1529,7 @@ impl<'a> Interp<'a> {
         if !shares.is_finite() || shares < 0.0 {
             return self.err(format!("invalid order size {shares}"));
         }
+        self.st.ordered = true;
         if options::is_option(sym) {
             return self.price_of(sym);
         }
@@ -1864,7 +1871,7 @@ impl<'a> Interp<'a> {
                 let every_secs = self.every_secs(process, &mut inst_env)?;
                 let every = every_secs.map_or(1, |s| ((s / self.market.bar_secs).round() as usize).max(1));
                 let every_ms = every_secs.map(|s| s * 1000.0);
-                out.push(Instance { name, proc_idx, state, env: inst_env, started: false, every, wakes_every_bar: process.listens, every_ms, due_ms: None });
+                out.push(Instance { name, proc_idx, state, entered: false, env: inst_env, started: false, every, wakes_every_bar: process.listens, every_ms, due_ms: None });
             }
         }
         Ok(out)
@@ -1896,6 +1903,14 @@ impl<'a> Interp<'a> {
         let state = &process.states[inst.state];
         self.st.cur_state = state.name.clone();
         self.st.line = state.line;
+        if !inst.entered {
+            // Without enough price history the block is tried again at the next wake, unless it
+            // has ordered something already: an order is never repeated.
+            self.st.ordered = false;
+            let done = self.exec_block(&state.on_enter, &mut inst.env);
+            inst.entered = done.is_ok() || self.st.ordered;
+            done?;
+        }
         if !state.actions.is_empty() {
             self.exec_block(&state.actions, &mut inst.env)?;
         }
@@ -1910,7 +1925,7 @@ impl<'a> Interp<'a> {
             };
             if fire {
                 match process.states.iter().position(|s| s.name == g.target) {
-                    Some(i) => inst.state = i,
+                    Some(i) => (inst.state, inst.entered) = (i, false),
                     None => {
                         self.st.line = g.line;
                         return self.err(format!("`goto {}`: process `{}` has no state with that name", g.target, process.name));
@@ -2902,6 +2917,18 @@ machine M {
 
         let e = run("machine M { init { launch (p, A); } process p { state A: goto A { record x in y; } } }", &[1.0], Config::default()).unwrap_err();
         assert!(e.message.contains("not simulated"), "{e}");
+    }
+
+    #[test]
+    fn on_enter_acts_once_per_entry_before_the_rest_of_the_state() {
+        let src = "machine M { param sym: Symbol; param account: Account = SandBox; init { launch (p, A); }
+            process p { listen Tickers[sym]; let entry = 0.0; let n = 0;
+              state A: goto B on Tickers[sym] >= entry * 1.02 { on enter { entry = Tickers[sym].close; account.buy(sym, 2); } n = n + 1; }
+              state B: goto B on Tickers[sym] > 20, goto A { on enter { account.sell(sym, 1); } } } }";
+        let b = run(src, &[10.0, 10.1, 10.0, 10.2, 21.0, 22.0, 12.0, 12.0, 12.1], Config::default()).unwrap();
+        let seen: Vec<_> = b.trades.iter().map(|t| (t.bar, t.side, t.state.as_str())).collect();
+        // Entered by the launch, once more by each `goto B` out of B, and again on coming back.
+        assert_eq!(seen, [(0, "buy", "A"), (4, "sell", "B"), (5, "sell", "B"), (7, "buy", "A")]);
     }
 
     #[test]

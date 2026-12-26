@@ -45,7 +45,7 @@ fn in_machine(s: &Strategy, m: &Machine, out: &mut Vec<Diagnostic>) {
             names.give(a, if ty.trim() == "int" { Given::Whole } else { Given::Fraction });
         }
         bodies.push(&p.prologue);
-        bodies.extend(p.states.iter().map(|st| st.actions.as_slice()));
+        bodies.extend(p.states.iter().flat_map(|st| st.bodies()));
     }
     for body in &bodies {
         names.collect(body);

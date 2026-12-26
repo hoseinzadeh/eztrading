@@ -221,7 +221,10 @@ modifier = { "static" | "const" }
 // Process
 process = { "process" ~ ident ~ args? ~ interval? ~ process_body }
 process_body = { "{" ~ (proc_statement | proc_statement_block)* ~ "}" }
-state_block = { "{" ~ (proc_statement | proc_statement_block)* ~ "}" }
+state_block = { "{" ~ on_enter? ~ (proc_statement | proc_statement_block)* ~ "}" }
+
+// Runs once each time the state is entered, before the rest of the block.
+on_enter = { "on" ~ "enter" ~ block }
 
 // Interval
 interval = { continual | "every" ~ ( period | expr ) ~ ("from" ~ expr)? }

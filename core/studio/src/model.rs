@@ -59,9 +59,18 @@ pub struct Goto {
 pub struct State {
     pub name: String,
     pub gotos: Vec<Goto>,
+    /// `on enter { ... }`: run once each time the state is entered, before `actions`.
+    pub on_enter: Vec<Stmt>,
     pub actions: Vec<Stmt>,
     pub line: usize,
     pub col: usize,
+}
+
+impl State {
+    /// Everything the state does, in the order it is done.
+    pub fn bodies(&self) -> [&[Stmt]; 2] {
+        [&self.on_enter, &self.actions]
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -171,6 +180,7 @@ fn friendly(rule: Rule) -> &'static str {
         double_quoted_string | quoted_string => "a string",
         typ | typ_path | primary_types => "a type",
         goto => "`goto`",
+        on_enter => "`on enter`",
         state => "`state`",
         interval => "`every`",
         display => "`as \"label\"`",
@@ -207,6 +217,12 @@ fn syntax_message(e: &pest::error::Error<Rule>, source: &str, line: usize, col: 
             1 => msg.push_str(&format!(", expected {}", names[0])),
             n => msg.push_str(&format!(", expected {} or {}", names[..n - 1].join(", "), names[n - 1])),
         }
+    }
+    let (before, after): (String, String) = source.lines().nth(line.saturating_sub(1)).map(|l| (l.chars().take(col.saturating_sub(1)).collect(), l.chars().skip(col.saturating_sub(1)).collect())).unwrap_or_default();
+    let words = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+    let (last, next) = (words(&before).pop(), words(&after));
+    if next.starts_with(&["on".into(), "enter".into()]) || (last.as_deref() == Some("on") && next.first().is_some_and(|w| w == "enter")) {
+        return "`on enter { ... }` is written once, as the first thing inside a state's `{ }`".into();
     }
     if matches!(found.as_deref(), None | Some("}") | Some(")")) {
         msg.push_str(" (a `;` may be missing before this point)");
@@ -441,7 +457,7 @@ fn interval(p: Pair<Rule>) -> Interval {
 
 fn state(p: Pair<Rule>) -> State {
     let (line, col) = (line_of(&p), col_of(&p));
-    let mut st = State { name: String::new(), gotos: vec![], actions: vec![], line, col };
+    let mut st = State { name: String::new(), gotos: vec![], on_enter: vec![], actions: vec![], line, col };
     for part in p.into_inner() {
         match part.as_rule() {
             Rule::ident => st.name = part.as_str().trim().to_owned(),
@@ -452,7 +468,12 @@ fn state(p: Pair<Rule>) -> State {
                 let guard = it.next().map(ast::expr);
                 st.gotos.push(Goto { target, guard, line, col });
             }
-            Rule::state_block => st.actions = ast::block(part),
+            Rule::state_block => {
+                if let Some(enter) = part.clone().into_inner().next().filter(|p| p.as_rule() == Rule::on_enter) {
+                    st.on_enter = enter.into_inner().next().map(ast::block).unwrap_or_default();
+                }
+                st.actions = ast::block(part)
+            }
             _ => {}
         }
     }

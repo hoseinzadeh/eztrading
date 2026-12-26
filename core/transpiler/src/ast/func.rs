@@ -322,6 +322,9 @@ impl Compile for ProcFn {
         let states: Vec<Token> = self.func.block.states().iter().map(|s| s.ident.clone()).collect();
         let args: String = self.func.args[1..].iter().map(|(a, _)| format!(", {}", a.as_str())).collect();
         let load: String = vars.iter().map(|v| format!("__in.var(\"{0}\", {0});\n", v.as_str())).collect();
+        // A bot saved before its strategy had an `on enter` block does not run it for the state it is in.
+        let on_enter = self.func.block.states().iter().any(|s| s.on_enter.is_some());
+        let load = if on_enter { format!("{load}__current_process__->__entered = true;\n__in.var(\"on enter\", __current_process__->__entered);\n") } else { load };
         let go: String = states.iter().map(|s| format!("if (__in.state() == \"{0}\") __current_process__->state = __{1}_process_t::{0};\n", s.as_str(), self.func.ident.as_str())).collect();
         lines = lines << format!("const std::string __key = sml::snapshot::key(\"{}\"{args});\nbool __restored = false;\n", self.func.ident.as_str()).as_str()
             << "while (__current_process__->is_running()) {" << NewLine
@@ -349,6 +352,7 @@ impl Compile for ProcFn {
         }
         let named: String = states.iter().map(|s| format!("case __{1}_process_t::{0}: __out.state(\"{0}\"); break;\n", s.as_str(), self.func.ident.as_str())).collect();
         let keep: String = vars.iter().map(|v| format!("__out.var(\"{0}\", {0});\n", v.as_str())).collect();
+        let keep = if on_enter { format!("{keep}__out.var(\"on enter\", __current_process__->__entered);\n") } else { keep };
         let commit = format!("{{\nsml::snapshot::Writer __out;\nswitch (__current_process__->state) {{\n{named}}}\n{keep}__locals.save(__out);\nthis->commit(__key, __out);\n}}\n");
         let catch = format!(
             "}} catch (const sml::NoHistory &) {{\n}} catch (const std::exception &__e) {{\nsml::report(\"process {}\", __e.what());\n__current_process__->stop();\nthis->fail(__e.what());\n}}\n",

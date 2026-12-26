@@ -63,7 +63,12 @@ impl Block {
                     Statement::Loop(l) => res.append(&mut l.block.stack()),
                     Statement::For(f) | Statement::InlineFor(f) => res.append(&mut f.block.stack()),
                     Statement::While(w) => res.append(&mut w.block.stack()),
-                    Statement::State(s) => res.append(&mut s.block.stack()),
+                    Statement::State(s) => {
+                        if let Some(enter) = &s.on_enter {
+                            res.append(&mut enter.stack());
+                        }
+                        res.append(&mut s.block.stack())
+                    }
                     Statement::Match(m) => for a in &m.arms {res.append(&mut a.block.stack())},
                     _ => {}
                 }
@@ -81,6 +86,7 @@ impl Compile for Block {
         let mut statements = vec![];
         while let Some(token) = tokens.next() {
             match token.as_rule() {
+                Rule::on_enter => {} // the state's own (see `State::compile`)
                 Rule::cpp_block => return Ok(Self::Cpp(token!(token.into_inner().next().unwrap()))),
                 Rule::statement | Rule::statement_block | Rule::proc_statement |
                 Rule::proc_statement_block | Rule::event_statement => statements.append(
@@ -624,6 +630,9 @@ impl Compile for Transition {
 pub struct State {
     pub(crate) ident: Token,
     transitions: Vec<Transition>,
+    /// `on enter { ... }`: runs at the first wake in the state.
+    #[serde(default)]
+    pub(crate) on_enter: Option<Block>,
     block: Block,
 }
 
@@ -637,7 +646,13 @@ impl Compile for State {
         while let Some(next) = tokens.next() {
             match next.as_rule() {
                 Rule::goto => s.transitions.push(Transition::compile(next, ns)?),
-                Rule::state_block => s.block = Block::compile(next, ns)?,
+                Rule::state_block => {
+                    let enter = next.clone().into_inner().next().filter(|p| p.as_rule() == Rule::on_enter);
+                    if let Some(enter) = enter {
+                        s.on_enter = Some(ns.scoped(None, |_| Block::compile(enter.into_inner().next().unwrap(), ns))?);
+                    }
+                    s.block = Block::compile(next, ns)?
+                }
                 _ => unreachable!("{:?}", next)
             }
         }
@@ -646,8 +661,21 @@ impl Compile for State {
 
     fn source(&self, process: &str) -> Lines {
         let mut lines = Lines::new()
-            << "case __" << process << "_process_t::" << &self.ident << ": {" << NewLine
-            << self.block.source("");
+            << "case __" << process << "_process_t::" << &self.ident << ": {" << NewLine;
+        if let Some(enter) = &self.on_enter {
+            // Without enough price history it is tried again at the next wake, unless it has
+            // ordered something already: an order is never repeated.
+            lines = lines << "if (!__current_process__->__entered) {" << NewLine
+                << "try {" << NewLine
+                << enter.source("") << NewLine
+                << "} catch (const sml::NoHistory &) {" << NewLine
+                << "__current_process__->__entered = sml::wake_has_ordered();" << NewLine
+                << "throw;" << NewLine
+                << "}" << NewLine
+                << "__current_process__->__entered = true;" << NewLine
+                << "}" << NewLine;
+        }
+        lines = lines << self.block.source("");
             for t in &self.transitions {
                 lines += t.source(process) << NewLine;
             }
