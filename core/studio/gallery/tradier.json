@@ -1,0 +1,22 @@
+{
+  "id": "tradier",
+  "group": "broker",
+  "name": "Tradier",
+  "about": "US stocks and options",
+  "logo": "tradier.png",
+  "page": {
+    "label": "Open Tradier's API Access page",
+    "url": "https://web.tradier.com/user/api"
+  },
+  "steps": [
+    "Open Tradier and sign in. The sandbox needs a Tradier brokerage account.",
+    "On the API Access page, copy the sandbox access token and the sandbox account number.",
+    "Paste both below, press Test, then Save. Test only reads: it never places an order."
+  ],
+  "note": "Starts on the sandbox, with paper money. Sandbox and live tokens differ.",
+  "fields": [
+    "credentials.token",
+    "credentials.account",
+    "environment"
+  ]
+}

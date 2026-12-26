@@ -1,0 +1,171 @@
+//! The one-click services in Settings: a button for each well-known AI service, broker and
+//! database. Nothing here is a connection by itself. Each entry is a short guide
+//! (`gallery/<id>.json`) and an ordinary setup file from `examples/`, the same file a person can
+//! import by hand. Pressing a button fills in the form from the setup file, and saving it goes
+//! through the same import and settings calls as anything else, into the person's own records.
+
+use serde_json::{json, Value};
+
+/// A guide, and the setup file it goes with.
+struct Entry {
+    guide: &'static str,
+    setup: &'static str,
+}
+
+macro_rules! entry {
+    ($id:literal, $setup:literal) => {
+        Entry { guide: include_str!(concat!("../gallery/", $id, ".json")), setup: include_str!(concat!("../../../examples/", $setup)) }
+    };
+}
+
+/// In the order the buttons are shown, by group.
+const ENTRIES: &[Entry] = &[
+    entry!("claude", "connections/claude.json"),
+    entry!("openai", "connections/openai.json"),
+    entry!("gemini", "connections/gemini.json"),
+    entry!("deepseek", "deepseek-connection.json"),
+    entry!("mistral", "connections/mistral.json"),
+    entry!("grok", "connections/grok.json"),
+    entry!("groq", "connections/groq.json"),
+    entry!("openrouter", "connections/openrouter.json"),
+    entry!("together", "connections/together.json"),
+    entry!("ollama", "connections/ollama.json"),
+    entry!("tradier", "brokers/tradier.json"),
+    entry!("alpaca", "brokers/alpaca.json"),
+    entry!("postgresql", "connections/postgresql.json"),
+    entry!("mysql", "connections/mysql.json"),
+    entry!("mariadb", "connections/mariadb.json"),
+    entry!("sqlite", "connections/sqlite.json"),
+    entry!("supabase", "connections/supabase.json"),
+    entry!("neon", "connections/neon.json"),
+    entry!("amazon-rds", "connections/amazon-rds.json"),
+    entry!("google-cloud-sql", "connections/google-cloud-sql.json"),
+    entry!("digitalocean", "connections/digitalocean.json"),
+    entry!("planetscale", "connections/planetscale.json"),
+];
+
+/// The services' own logo files, where their brand rules allow this use (see
+/// `gallery/logos/README.md`). A service without one is shown by its name.
+const LOGOS: &[(&str, &[u8])] = &[
+    ("neon.png", include_bytes!("../gallery/logos/neon.png")),
+    ("openrouter.png", include_bytes!("../gallery/logos/openrouter.png")),
+    ("supabase.png", include_bytes!("../gallery/logos/supabase.png")),
+    ("tradier.png", include_bytes!("../gallery/logos/tradier.png")),
+];
+
+/// Every entry: its guide, with its setup file under `setup`.
+pub fn catalog() -> Value {
+    let read = |text: &str| serde_json::from_str::<Value>(text).expect("the gallery's files are checked by a test");
+    let entries: Vec<Value> = ENTRIES
+        .iter()
+        .map(|e| {
+            let mut v = read(e.guide);
+            v["setup"] = read(e.setup);
+            v
+        })
+        .collect();
+    json!({ "entries": entries })
+}
+
+pub fn logo(name: &str) -> Option<&'static [u8]> {
+    LOGOS.iter().find(|(n, _)| *n == name).map(|(_, bytes)| *bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn entries() -> Vec<Value> {
+        catalog()["entries"].as_array().unwrap().clone()
+    }
+
+    fn records<'a>(e: &'a Value, kind: &str) -> Vec<&'a Value> {
+        e["setup"]["configs"].as_array().unwrap().iter().filter(|c| c["kind"] == kind).collect()
+    }
+
+    #[test]
+    fn every_guide_is_complete() {
+        let mut ids = BTreeSet::new();
+        for e in entries() {
+            let id = e["id"].as_str().unwrap();
+            assert!(ids.insert(id.to_owned()), "{id} is there twice");
+            assert!(["ai", "broker", "database"].contains(&e["group"].as_str().unwrap()), "{id}");
+            assert!(!e["name"].as_str().unwrap().is_empty() && !e["about"].as_str().unwrap().is_empty(), "{id}");
+            assert!(e["steps"].as_array().unwrap().iter().all(|s| s.as_str().is_some_and(|s| !s.is_empty())), "{id}");
+            if let Some(page) = e.get("page") {
+                assert!(page["url"].as_str().unwrap().starts_with("https://") && !page["label"].as_str().unwrap().is_empty(), "{id}");
+            }
+            if let Some(l) = e.get("logo") {
+                assert!(logo(l.as_str().unwrap()).unwrap().starts_with(b"\x89PNG"), "{id}");
+            }
+        }
+        for (name, _) in LOGOS {
+            assert!(entries().iter().any(|e| e["logo"] == *name), "{name} is not used");
+        }
+        assert!(logo("../claude.json").is_none());
+    }
+
+    #[test]
+    fn no_setup_file_holds_a_secret() {
+        for e in entries() {
+            assert!(e["setup"].get("secrets").is_none(), "{}", e["id"]);
+            for c in e["setup"]["sections"]["database"]["connections"].as_array().into_iter().flatten() {
+                assert!(c["values"].get("password").is_none(), "{}", e["id"]);
+            }
+        }
+    }
+
+    #[test]
+    fn every_ai_setup_imports_and_waits_for_its_key() {
+        // All in one place, so two services can't claim the same name or environment variable.
+        let reg = ezt_inference::Registry::in_memory(std::sync::Arc::new(|_: &str| None));
+        let mut n = 0;
+        for e in entries().iter().filter(|e| e["group"] == "ai") {
+            let got = reg.import(&e["setup"]).unwrap_or_else(|err| panic!("{}: {err}", e["id"]));
+            assert_eq!((got.providers.len(), got.connections.len()), (1, 1), "{}", e["id"]);
+            let c = reg.get(&got.connections[0]).unwrap();
+            assert!(reg.view(&c)["host"].is_string(), "{}", e["id"]);
+            let mapping = reg.provider(&got.providers[0]).unwrap();
+            assert!(mapping.chat.is_some(), "{}: the strategy assistant can't use it", e["id"]);
+            assert_eq!(mapping.key.required, e["id"] != "ollama", "{}", e["id"]);
+            n += 1;
+        }
+        assert_eq!((n, reg.connections().len()), (10, 10));
+    }
+
+    #[test]
+    fn every_broker_setup_starts_on_paper_money() {
+        for e in entries().iter().filter(|e| e["group"] == "broker") {
+            let (mapping, account) = (records(e, "broker_mapping"), records(e, "brokers"));
+            assert_eq!((mapping.len(), account.len()), (1, 1), "{}", e["id"]);
+            let m = ezt_broker::mapping::Mapping::parse(&mapping[0]["body"]).unwrap();
+            assert_eq!(account[0]["body"]["type"], m.api.as_str());
+            assert_eq!(account[0]["body"]["values"]["environment"], "paper");
+            let schema = ezt_broker::mapping::settings_schema(std::slice::from_ref(&m)).to_string();
+            for f in e["fields"].as_array().unwrap() {
+                assert!(schema.contains(&format!("\"{}\"", f.as_str().unwrap())), "{}: no field {f}", e["id"]);
+            }
+        }
+    }
+
+    #[test]
+    fn every_database_setup_fits_the_settings_form() {
+        let s = crate::settings::Settings::in_memory(std::sync::Arc::new(|_: &str| None));
+        crate::db_settings::register(&s).unwrap();
+        let view = s.view();
+        let types = view["schema"].as_array().unwrap().iter().find(|x| x["id"] == crate::db_settings::DATABASE).unwrap()["types"].as_array().unwrap().clone();
+        for e in entries().iter().filter(|e| e["group"] == "database") {
+            let c = &e["setup"]["sections"]["database"]["connections"][0];
+            let t = types.iter().find(|t| t["id"] == c["type"]).unwrap_or_else(|| panic!("{}: no type {}", e["id"], c["type"]));
+            let has = |k: &str| t["fields"].as_array().unwrap().iter().any(|f| f["key"] == k);
+            for k in c["values"].as_object().unwrap().keys().map(String::as_str).chain(e["fields"].as_array().unwrap().iter().filter_map(Value::as_str)) {
+                assert!(has(k), "{}: no field {k}", e["id"]);
+            }
+            // A database over the internet must be reached encrypted.
+            if c["values"]["host"] == "" {
+                assert_eq!(c["values"]["tls"], "require", "{}", e["id"]);
+            }
+        }
+    }
+}

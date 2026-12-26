@@ -1,0 +1,15 @@
+{
+  "id": "gemini",
+  "group": "ai",
+  "name": "Gemini",
+  "about": "By Google",
+  "page": {
+    "label": "Open Google AI Studio's keys page",
+    "url": "https://aistudio.google.com/apikey"
+  },
+  "steps": [
+    "Open Google AI Studio and sign in with a Google account.",
+    "Press Create API key and copy it.",
+    "Paste the key below, press Test, then Save."
+  ]
+}

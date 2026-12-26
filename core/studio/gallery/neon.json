@@ -1,0 +1,25 @@
+{
+  "id": "neon",
+  "group": "database",
+  "name": "Neon",
+  "about": "Hosted PostgreSQL",
+  "logo": "neon.png",
+  "page": {
+    "label": "Open Neon's console",
+    "url": "https://console.neon.tech"
+  },
+  "steps": [
+    "In your Neon project, press Connect and turn Connection pooling off.",
+    "Copy the host, database, user and password below.",
+    "Press Test, then Save."
+  ],
+  "fields": [
+    "host",
+    "port",
+    "database",
+    "user",
+    "password",
+    "tls",
+    "init_schema"
+  ]
+}

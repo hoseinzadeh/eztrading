@@ -14,8 +14,8 @@ EZTrading: you import the example file, or write your own mapping.
 
 ## 1. Credentials (local only)
 
-Create a sandbox account at <https://developer.tradier.com> and copy its access
-token and account number. Either type them into Settings later (they are saved
+With a Tradier brokerage account, open <https://web.tradier.com/user/api> and copy the sandbox
+access token and account number. Either type them into Settings later (they are saved
 encrypted and never shown again), or keep them in your shell or a `.env` file,
 which is git-ignored (start from [`.env.example`](../.env.example)):
 

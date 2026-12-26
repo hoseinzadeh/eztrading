@@ -1,0 +1,24 @@
+{
+  "id": "google-cloud-sql",
+  "group": "database",
+  "name": "Google Cloud SQL",
+  "about": "PostgreSQL on Google Cloud",
+  "page": {
+    "label": "Open Cloud SQL",
+    "url": "https://console.cloud.google.com/sql"
+  },
+  "steps": [
+    "Make a PostgreSQL instance, a database and a user in Cloud SQL.",
+    "Run Google's Cloud SQL Auth Proxy next to Studio. It encrypts the connection, so it stays off below.",
+    "Enter the user and password, press Test, then Save."
+  ],
+  "fields": [
+    "host",
+    "port",
+    "database",
+    "user",
+    "password",
+    "tls",
+    "init_schema"
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "id": "mistral",
+  "group": "ai",
+  "name": "Mistral",
+  "about": "By Mistral AI",
+  "page": {
+    "label": "Open Mistral's keys page",
+    "url": "https://admin.mistral.ai/organization/api-keys"
+  },
+  "steps": [
+    "Open the keys page and sign in, or make an account.",
+    "Create a new key and copy it now: it is shown only once.",
+    "Paste the key below, press Test, then Save."
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "id": "deepseek",
+  "group": "ai",
+  "name": "DeepSeek",
+  "about": "Low-cost models",
+  "page": {
+    "label": "Open DeepSeek's keys page",
+    "url": "https://platform.deepseek.com/api_keys"
+  },
+  "steps": [
+    "Open the keys page and sign in, or make an account. Top up a small amount if it has no balance.",
+    "Create an API key and copy it.",
+    "Paste the key below, press Test, then Save."
+  ]
+}

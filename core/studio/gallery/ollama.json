@@ -1,0 +1,16 @@
+{
+  "id": "ollama",
+  "group": "ai",
+  "name": "Ollama",
+  "about": "Free, on your computer",
+  "page": {
+    "label": "Open Ollama's download page",
+    "url": "https://ollama.com/download"
+  },
+  "steps": [
+    "Install Ollama on the computer that runs Studio.",
+    "In a terminal there, run: ollama run qwen3",
+    "No key is needed. Press Test, then Save."
+  ],
+  "note": "Works only when Studio runs on your own computer."
+}

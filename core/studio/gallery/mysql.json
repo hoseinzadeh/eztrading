@@ -1,0 +1,23 @@
+{
+  "id": "mysql",
+  "group": "database",
+  "name": "MySQL",
+  "about": "Your own server",
+  "page": {
+    "label": "Open MySQL's download page",
+    "url": "https://dev.mysql.com/downloads/mysql/"
+  },
+  "steps": [
+    "On the database server, make a database and a user with all rights on it.",
+    "Enter the address, user and password below, press Test, then Save."
+  ],
+  "fields": [
+    "host",
+    "port",
+    "database",
+    "user",
+    "password",
+    "tls",
+    "init_schema"
+  ]
+}

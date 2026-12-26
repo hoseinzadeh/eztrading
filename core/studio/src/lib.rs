@@ -15,6 +15,7 @@ pub mod ast;
 pub mod auth;
 pub mod diagram;
 pub mod feed;
+pub mod gallery;
 pub mod live;
 pub mod market;
 pub mod model;

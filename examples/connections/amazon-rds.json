@@ -1,0 +1,21 @@
+{
+  "format": "eztrading-settings/1",
+  "sections": {
+    "database": {
+      "connections": [
+        {
+          "name": "amazon-rds",
+          "type": "postgres",
+          "values": {
+            "host": "",
+            "port": 5432,
+            "database": "eztrading",
+            "user": "",
+            "tls": "require",
+            "init_schema": true
+          }
+        }
+      ]
+    }
+  }
+}

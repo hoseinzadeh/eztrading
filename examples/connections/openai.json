@@ -1,0 +1,70 @@
+{
+  "format": "eztrading-config",
+  "version": 1,
+  "configs": [
+    {
+      "kind": "inference_provider",
+      "name": "openai",
+      "body": {
+        "name": "openai",
+        "description": "OpenAI's API (Chat Completions)",
+        "base_url": "https://api.openai.com",
+        "path": "/v1/chat/completions",
+        "key": {
+          "env": "OPENAI_API_KEY",
+          "required": true
+        },
+        "headers": {
+          "authorization": "Bearer {{key}}"
+        },
+        "body": {
+          "model": "{{model}}",
+          "messages": [
+            {
+              "role": "system",
+              "content": "{{system}}"
+            },
+            {
+              "role": "user",
+              "content": "{{prompt}}"
+            }
+          ],
+          "max_completion_tokens": "{{max_tokens}}",
+          "reasoning_effort": "none"
+        },
+        "response": {
+          "text": "choices.0.message.content",
+          "input_tokens": "usage.prompt_tokens",
+          "output_tokens": "usage.completion_tokens",
+          "error": "error.message"
+        },
+        "chat": {
+          "format": "openai",
+          "effort": "reasoning_effort",
+          "max_tokens": "max_completion_tokens",
+          "body": {
+            "reasoning_effort": "none"
+          }
+        }
+      }
+    },
+    {
+      "kind": "inference_connection",
+      "name": "OpenAI",
+      "body": {
+        "name": "OpenAI",
+        "provider": "openai",
+        "description": "GPT-6 Luna, by OpenAI",
+        "model": "gpt-6-luna",
+        "max_tokens": 1024,
+        "timeout_secs": 60,
+        "calls_per_minute": 10,
+        "calls_per_day": 500,
+        "max_prompt_chars": 8000,
+        "input_cost_per_mtok": 0.1,
+        "output_cost_per_mtok": 0.5,
+        "max_cost_per_day": 2.0
+      }
+    }
+  ]
+}

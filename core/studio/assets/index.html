@@ -502,12 +502,15 @@
 <div id="conn-modal" class="modal" hidden>
   <form id="conn-form" class="modal-box wide" autocomplete="off">
     <h2 id="cn-title">Add a connection</h2>
+    <div id="cn-guide" class="guide" hidden></div>
     <div class="grid">
       <label>Name <input id="cn-name" maxlength="40" required pattern="[A-Za-z0-9_\-]+" title="Letters, digits, - and _"></label>
-      <label>Type <select id="cn-type"></select></label>
+      <label id="cn-type-wrap">Type <select id="cn-type"></select></label>
     </div>
     <p id="cn-desc" class="hint"></p>
     <div id="cn-fields" class="set-fields"></div>
+    <details class="more" id="cn-more" hidden><summary>More options</summary><div id="cn-more-fields" class="set-fields"></div></details>
+    <div id="cn-use" class="setup-note" hidden><span>Studio picks its database when it starts, and a new one starts empty. To use this one, start Studio with:</span><code id="cn-command"></code></div>
     <ul id="cn-steps" class="bt-steps"></ul>
     <div id="cn-error" class="error-box" hidden></div>
     <div class="row"><button type="submit" id="cn-save" class="btn primary">Save</button><button type="button" id="cn-test" class="btn">Test</button><button type="button" id="cn-cancel" class="btn">Cancel</button></div>
@@ -517,13 +520,14 @@
 <div id="ai-conn-modal" class="modal" hidden>
   <form id="ai-conn-form" class="modal-box wide" autocomplete="off">
     <h2 id="aic-title">Add an AI connection</h2>
-    <div class="grid">
+    <div id="aic-guide" class="guide" hidden></div>
+    <div class="grid" id="aic-who">
       <label>Name <input id="aic-name" maxlength="64" required pattern="[A-Za-z0-9_\-]+" title="Letters, digits, - and _"></label>
       <label>Service <select id="aic-provider"></select></label>
     </div>
     <p id="aic-provider-desc" class="hint"></p>
     <div class="set-fields">
-      <div class="set-field">
+      <div class="set-field" id="aic-key-row">
         <label class="fl" for="aic-key">API key</label>
         <div class="fi"><input id="aic-key" type="password" autocomplete="new-password" spellcheck="false"><label id="aic-clear-wrap" class="inline" hidden><input id="aic-clear" type="checkbox"> Remove the saved key</label></div>
         <div class="fh" id="aic-key-help"></div>
@@ -719,6 +723,7 @@
 <script src="/sml-language.js"></script>
 <script src="/charts.js"></script>
 <script src="/app.js"></script>
+<script src="/gallery.js"></script>
 <script src="/compare.js"></script>
 <script src="/notify.js"></script>
 <script src="/account.js" onerror="this.remove()"></script>

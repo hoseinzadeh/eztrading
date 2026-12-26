@@ -1,0 +1,21 @@
+{
+  "format": "eztrading-settings/1",
+  "sections": {
+    "database": {
+      "connections": [
+        {
+          "name": "supabase",
+          "type": "postgres",
+          "values": {
+            "host": "",
+            "port": 5432,
+            "database": "postgres",
+            "user": "",
+            "tls": "require",
+            "init_schema": true
+          }
+        }
+      ]
+    }
+  }
+}

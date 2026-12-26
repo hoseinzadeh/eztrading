@@ -40,6 +40,7 @@ pub const CHARTS_JS: &str = include_str!("../assets/charts.js");
 pub const NOTIFY_JS: &str = include_str!("../assets/notify.js");
 pub const OPTIONS_JS: &str = include_str!("../assets/options.js");
 pub const PAPER_JS: &str = include_str!("../assets/paper.js");
+pub const GALLERY_JS: &str = include_str!("../assets/gallery.js");
 /// The strategy a new paper run starts with unless another is picked.
 pub const TREND_RIDER: &str = include_str!("../../../examples/trend_rider.sm");
 
@@ -150,9 +151,12 @@ pub fn configure(cfg: &mut web::ServiceConfig, state: web::Data<AppState>) {
                 .route("/compare.js", web::get().to(|| async { page("text/javascript; charset=utf-8", COMPARE_JS) }))
                 .route("/options.js", web::get().to(|| async { page("text/javascript; charset=utf-8", OPTIONS_JS) }))
                 .route("/paper.js", web::get().to(|| async { page("text/javascript; charset=utf-8", PAPER_JS) }))
+                .route("/gallery.js", web::get().to(|| async { page("text/javascript; charset=utf-8", GALLERY_JS) }))
+                .route("/gallery/{logo}", web::get().to(gallery_logo))
                 .route("/sml-language.js", web::get().to(|| async { page("text/javascript; charset=utf-8", SML_JS) }))
                 .route("/favicon.ico", web::get().to(|| async { HttpResponse::NoContent().finish() }))
                 .route("/api/health", web::get().to(health))
+                .route("/api/gallery", web::get().to(|| async { HttpResponse::Ok().json(crate::gallery::catalog()) }))
                 .route("/api/files", web::get().to(list_files))
                 .route("/api/files/{name}", web::get().to(read_file))
                 .route("/api/files/{name}", web::put().to(write_file))
@@ -248,6 +252,12 @@ fn page(content_type: &'static str, body: &'static str) -> HttpResponse {
         .insert_header((header::CACHE_CONTROL, "no-cache"))
         .insert_header(("X-Content-Type-Options", "nosniff"))
         .body(body)
+}
+
+/// A service's logo, shown on its button in Settings.
+async fn gallery_logo(name: web::Path<String>) -> ApiResult {
+    let bytes = crate::gallery::logo(&name).ok_or_else(|| ApiError::not_found("no such logo"))?;
+    Ok(HttpResponse::Ok().insert_header((header::CONTENT_TYPE, "image/png")).insert_header((header::CACHE_CONTROL, "no-cache")).insert_header(("X-Content-Type-Options", "nosniff")).body(bytes))
 }
 
 async fn health(state: web::Data<AppState>) -> HttpResponse {

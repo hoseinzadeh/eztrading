@@ -1,0 +1,15 @@
+{
+  "id": "together",
+  "group": "ai",
+  "name": "Together AI",
+  "about": "Open models",
+  "page": {
+    "label": "Open Together AI's keys page",
+    "url": "https://api.together.ai/settings/projects/~current/api-keys"
+  },
+  "steps": [
+    "Open the keys page and sign in, or make an account. Add credit if it has none.",
+    "Create an API key and copy it.",
+    "Paste the key below, press Test, then Save."
+  ]
+}

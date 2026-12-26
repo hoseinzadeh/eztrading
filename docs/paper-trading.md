@@ -77,8 +77,8 @@ You do these steps yourself; nothing here needs a password or token in a file.
 
    The first start saves the Tradier mapping and the `tradier-sandbox` connection.
 
-3. **The Tradier sandbox token** (once). Make a sandbox account at
-   <https://developer.tradier.com> and copy its sandbox access token and account number. In
+3. **The Tradier sandbox token** (once). With a Tradier brokerage account, open
+   <https://web.tradier.com/user/api> and copy the sandbox access token and account number. In
    Studio open **Settings**:
    * **Brokerage accounts → tradier-sandbox**: type the token and the account number, save,
      then **Test**. The test only reads the account; it never places an order.

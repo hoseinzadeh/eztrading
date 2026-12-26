@@ -1,0 +1,17 @@
+{
+  "id": "openrouter",
+  "group": "ai",
+  "name": "OpenRouter",
+  "about": "One key, many models",
+  "logo": "openrouter.png",
+  "page": {
+    "label": "Open OpenRouter's keys page",
+    "url": "https://openrouter.ai/keys"
+  },
+  "steps": [
+    "Open the keys page and sign in, or make an account. Add credit if it has none.",
+    "Create a key. Give it a credit limit: prices differ by model, so Studio can't cap the cost for you.",
+    "Copy the key now: it is shown only once.",
+    "Paste the key below, press Test, then Save."
+  ]
+}

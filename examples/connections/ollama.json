@@ -1,0 +1,68 @@
+{
+  "format": "eztrading-config",
+  "version": 1,
+  "configs": [
+    {
+      "kind": "inference_provider",
+      "name": "ollama",
+      "body": {
+        "name": "ollama",
+        "description": "Models on your own computer, through Ollama",
+        "base_url": "http://127.0.0.1:11434",
+        "path": "/api/chat",
+        "key": {
+          "required": false
+        },
+        "headers": {},
+        "body": {
+          "model": "{{model}}",
+          "stream": false,
+          "think": false,
+          "options": {
+            "temperature": "{{temperature}}",
+            "num_predict": "{{max_tokens}}"
+          },
+          "messages": [
+            {
+              "role": "system",
+              "content": "{{system}}"
+            },
+            {
+              "role": "user",
+              "content": "{{prompt}}"
+            }
+          ]
+        },
+        "response": {
+          "text": "message.content",
+          "input_tokens": "prompt_eval_count",
+          "output_tokens": "eval_count",
+          "error": "error"
+        },
+        "chat": {
+          "format": "openai",
+          "path": "/v1/chat/completions",
+          "body": {
+            "reasoning_effort": "none"
+          }
+        }
+      }
+    },
+    {
+      "kind": "inference_connection",
+      "name": "Ollama",
+      "body": {
+        "name": "Ollama",
+        "provider": "ollama",
+        "description": "Qwen 3 on this computer",
+        "model": "qwen3",
+        "max_tokens": 1024,
+        "timeout_secs": 120,
+        "calls_per_minute": 10,
+        "calls_per_day": 500,
+        "max_prompt_chars": 8000,
+        "temperature": 0
+      }
+    }
+  ]
+}

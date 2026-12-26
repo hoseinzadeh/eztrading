@@ -56,7 +56,7 @@ async function api(method, path, body) {
   try { data = await res.json(); } catch { /* not JSON */ }
   // The session ended: show the sign-in page.
   if (res.status === 401 && !path.startsWith('/api/auth/')) window.location.reload();
-  if (!res.ok) throw new Error((data && data.error) || `${res.status} ${res.statusText}`);
+  if (!res.ok) throw Object.assign(new Error((data && data.error) || `${res.status} ${res.statusText}`), { status: res.status });
   return data;
 }
 
@@ -1463,9 +1463,11 @@ function settingsInput(f, view, opts = {}) {
   const label = el('label', { className: 'fl', htmlFor: id, textContent: f.label });
   if (f.required) label.append(el('span', { className: 'req', textContent: ' *' }));
   row.append(label, wrap);
-  const help = [f.help, f.env ? `Environment variable: ${f.env}` : '', f.kind === 'secret' ? 'You can also type ${NAME} to read it from an environment variable.' : ''].filter(Boolean).join(' ');
+  const told = (f.help || '').includes('${');
+  const help = [f.help, f.env ? `Environment variable: ${f.env}` : '', f.kind === 'secret' && !told ? 'You can also type ${NAME} to read it from an environment variable.' : '']
+    .filter(Boolean).map((t, i, all) => (i < all.length - 1 && !/[.!?]$/.test(t) ? t + '.' : t)).join(' ');
   if (help) row.append(el('div', { className: 'fh', textContent: help }));
-  return { row, read, key: f.key };
+  return { row, read, now: () => (f.kind === 'bool' ? input.checked : input.value.trim()), key: f.key };
 }
 
 function collect(inputs) {
@@ -1505,6 +1507,7 @@ async function loadSettings() {
 async function openSettings(sectionId) {
   try { await loadSettings(); } catch (e) { say('Cannot load the settings: ' + e.message, 'err'); return; }
   try { await loadAi(); } catch (e) { aiUi.loadError = e.message; }
+  try { await loadGallery(); } catch { /* the buttons are left out; everything can still be added by hand */ }
   const sections = settingsUi.data.schema;
   if (!sections.length) return;
   // AI comes first: it is what most people open Settings for.
@@ -1708,16 +1711,11 @@ function typeOf(s, id) { return s.types.find((t) => t.id === id); }
 function renderConnectionSection(s, body) {
   const list = settingsUi.data.sections[s.id].connections || [];
   if (!s.types.length) {
-    body.append(el('p', { className: 'muted', textContent: 'No connection types are available yet. Studio has none built in: import a file that describes one, such as examples/brokers/alpaca.json or tradier.json from the project folder. The file can also bring its paper-trading account.' }));
-    if (settingsUi.data.editable) {
-      const pick = el('button', { type: 'button', className: 'btn primary', textContent: 'Import a file…' });
-      pick.addEventListener('click', () => $('set-import-file').click());
-      body.append(el('div', { className: 'row' }, pick));
-    }
+    if (settingsUi.data.editable) serviceButtons(s, body);
+    else body.append(el('p', { className: 'muted', textContent: 'No connections yet.' }));
     return;
   }
   const ul = el('ul', { className: 'conn-list' });
-  if (!list.length) ul.append(el('li', { className: 'muted', textContent: 'No connections yet.' }));
   for (const c of list) {
     const t = typeOf(s, c.type);
     const li = el('li');
@@ -1753,38 +1751,76 @@ function renderConnectionSection(s, body) {
   }
   body.append(ul);
   const full = s.max_connections != null && list.length >= s.max_connections;
-  if (settingsUi.data.editable && !full) {
-    const add = el('button', { type: 'button', className: 'btn primary', textContent: s.max_connections === 1 ? 'Set up' : 'Add connection' });
-    add.addEventListener('click', () => openConnection(s, null));
-    body.append(el('div', { className: 'row' }, add));
+  if (settingsUi.data.editable && !full) serviceButtons(s, body);
+}
+
+// The one-click services of a section, and the two other ways to add a connection.
+function serviceButtons(s, body) {
+  const group = { brokers: 'broker', database: 'database' }[s.id];
+  const list = settingsUi.data.sections[s.id].connections || [];
+  const known = !!group && gallery.entries.length > 0;
+  if (known) {
+    body.append(el('h3', { textContent: list.length ? 'Add another' : group === 'broker' ? 'Pick your broker' : 'Pick your database' }), galleryButtons(group));
+    if (group === 'broker') body.append(el('p', { className: 'hint', textContent: 'These two work today. Interactive Brokers, Schwab, Robinhood, Coinbase and others sign in or sign orders in ways Studio does not support yet.' }));
   }
+  const row = el('div', { className: 'row other-ways' });
+  if (known) row.append(el('span', { className: 'muted', textContent: 'Something else?' }));
+  if (s.types.length) {
+    const add = el('button', { type: 'button', className: known ? 'btn' : 'btn primary', textContent: known ? 'Fill in a form' : 'Add connection' });
+    add.addEventListener('click', () => openConnection(s, null));
+    row.append(add);
+  }
+  const pick = el('button', { type: 'button', className: 'btn', textContent: 'Import a file…' });
+  pick.addEventListener('click', () => $('set-import-file').click());
+  row.append(pick);
+  body.append(row);
 }
 
 function renderConnectionFields() {
-  const { section: s, existing } = settingsUi.conn;
+  const { section: s, existing, start } = settingsUi.conn;
   const t = typeOf(s, $('cn-type').value);
   $('cn-desc').textContent = t.description || '';
   const box = $('cn-fields');
-  box.textContent = '';
+  const more = $('cn-more-fields');
+  box.textContent = more.textContent = '';
   const same = existing && existing.type === t.id;
-  settingsUi.conn.inputs = t.fields.map((f) => settingsInput(f, same ? existing.values[f.key] : undefined, { always: !same }));
-  settingsUi.conn.inputs.forEach((i) => box.append(i.row));
+  // What a one-click service fills in.
+  const filled = (f) => (start && !existing && start.type === t.id && f.key in start.values ? { value: start.values[f.key] } : undefined);
+  settingsUi.conn.inputs = t.fields.map((f) => settingsInput(f, same ? existing.values[f.key] : filled(f), { always: !same }));
+  // Its form shows the few fields it needs; the rest have working defaults.
+  const main = (start && start.entry.fields) || t.fields.map((f) => f.key);
+  const row = (key) => settingsUi.conn.inputs.find((i) => i.key === key);
+  main.map(row).filter(Boolean).forEach((i) => box.append(i.row));
+  settingsUi.conn.inputs.filter((i) => !main.includes(i.key)).forEach((i) => more.append(i.row));
+  $('cn-more').hidden = !more.childElementCount;
+  $('cn-more').open = false;
+  databaseNote();
   $('cn-test').hidden = !t.testable;
   $('cn-steps').textContent = '';
 }
 
-function openConnection(s, existing) {
-  settingsUi.conn = { section: s, existing, inputs: [] };
-  $('cn-title').textContent = existing ? `Edit ${existing.name}` : `Add to ${s.title}`;
+// A database is used from the next start on, so its form says how to start Studio with it.
+function databaseNote() {
+  const { section: s, inputs } = settingsUi.conn;
+  $('cn-use').hidden = s.id !== 'database';
+  if (s.id === 'database') $('cn-command').textContent = databaseCommand($('cn-type').value, Object.fromEntries(inputs.map((i) => [i.key, i.key === 'password' ? null : i.now()])));
+}
+
+function openConnection(s, existing, start) {
+  settingsUi.conn = { section: s, existing, start, inputs: [] };
+  $('cn-title').textContent = start ? `Connect ${start.entry.name}` : existing ? `Edit ${existing.name}` : `Add to ${s.title}`;
+  renderGuide($('cn-guide'), start);
+  $('cn-type-wrap').hidden = $('cn-desc').hidden = !!start;
   const sel = $('cn-type');
   sel.textContent = '';
   for (const t of s.types) sel.append(el('option', { value: t.id, textContent: t.label }));
-  sel.value = existing ? existing.type : s.types[0].id;
-  $('cn-name').value = existing ? existing.name : '';
+  sel.value = existing ? existing.type : start ? start.type : s.types[0].id;
+  $('cn-name').value = existing ? existing.name : start ? start.name : '';
   $('cn-error').hidden = true;
   renderConnectionFields();
   $('conn-modal').hidden = false;
-  $('cn-name').focus();
+  $('conn-modal').scrollTop = $('conn-form').scrollTop = 0;
+  ((start && $('cn-fields').querySelector('input')) || $('cn-name')).focus({ preventScroll: true });
 }
 
 async function saveConnection(ev) {
@@ -1933,9 +1969,10 @@ function renderAi(body) {
   if (aiUi.loadError) { body.append(el('div', { className: 'error-box', textContent: 'Cannot load the AI connections: ' + aiUi.loadError })); return; }
 
   // Connections
-  body.append(el('h3', { textContent: 'Connections' }));
+  const known = editable && gallery.entries.length > 0;
   const ul = el('ul', { className: 'conn-list' });
-  if (!aiUi.connections.length) ul.append(el('li', { className: 'muted', textContent: 'No AI connection yet. Import a connection file to start, then paste your key.' }));
+  if (aiUi.connections.length) body.append(el('h3', { textContent: 'Connections' }));
+  else if (!known) ul.append(el('li', { className: 'muted', textContent: 'No AI connection yet.' }));
   for (const v of aiUi.connections) {
     const c = v.config;
     const li = el('li');
@@ -1969,15 +2006,17 @@ function renderAi(body) {
   }
   body.append(ul);
   if (editable) {
-    const none = !aiUi.providers.length;
-    const imp = el('button', { type: 'button', className: none ? 'btn primary' : 'btn', textContent: 'Import a connection file…' });
-    imp.addEventListener('click', () => $('set-import-file').click());
-    const row = el('div', { className: 'row' }, imp);
-    if (!none) {
-      const add = el('button', { type: 'button', className: 'btn primary', textContent: 'Add connection' });
+    if (known) body.append(el('h3', { textContent: aiUi.connections.length ? 'Add another' : 'Pick a service' }), galleryButtons('ai'));
+    const row = el('div', { className: 'row other-ways' });
+    if (known) row.append(el('span', { className: 'muted', textContent: 'Something else?' }));
+    if (aiUi.providers.length) {
+      const add = el('button', { type: 'button', className: known ? 'btn' : 'btn primary', textContent: known ? 'Fill in a form' : 'Add connection' });
       add.addEventListener('click', () => openAiConnection(null));
-      row.prepend(add);
+      row.append(add);
     }
+    const imp = el('button', { type: 'button', className: 'btn', textContent: 'Import a file…' });
+    imp.addEventListener('click', () => $('set-import-file').click());
+    row.append(imp);
     body.append(row);
   }
   // The strategy assistant: which connection it uses and how it works.
@@ -2084,8 +2123,8 @@ function aiKeyHelp() {
 }
 
 function renderAiConnectionFields() {
-  const { existing } = aiUi.edit;
-  const c = existing ? existing.config : {};
+  const { existing, start } = aiUi.edit;
+  const c = existing ? existing.config : start ? start.values : {};
   const p = aiProvider($('aic-provider').value);
   $('aic-provider-desc').textContent = p ? `${p.description ? p.description + '. ' : ''}Server: ${p.base_url}` : '';
   // Fields the provider's mapping declares (its "fields"); they change with the provider.
@@ -2093,14 +2132,14 @@ function renderAiConnectionFields() {
   if (aiUi.edit.paramsFor !== pname) {
     const pbox = $('aic-params');
     pbox.textContent = '';
-    const given = existing && existing.config.provider === pname ? (existing.config.params || {}) : {};
+    const given = (existing ? existing.config.provider === pname : start && start.type === pname) ? (c.params || {}) : {};
     aiUi.edit.params = ((p && p.fields) || []).map((f) => settingsInput(f, f.key in given ? { value: given[f.key] } : undefined, { always: true }));
     aiUi.edit.params.forEach((i) => pbox.append(i.row));
     aiUi.edit.paramsFor = pname;
   }
   if (aiUi.edit.inputs.length) return; // the fields don't depend on the provider; keep what was typed
   $('aic-main').textContent = $('aic-fields').textContent = '';
-  aiUi.edit.inputs = (aiUi.schema.common || []).map((f) => settingsInput(f, existing ? { value: c[f.key] } : undefined, { always: true }));
+  aiUi.edit.inputs = (aiUi.schema.common || []).map((f) => settingsInput(f, existing || start ? { value: c[f.key] } : undefined, { always: true }));
   // The model is what everyone sets; the rest has working defaults.
   aiUi.edit.inputs.forEach((i) => $(i.key === 'model' ? 'aic-main' : 'aic-fields').append(i.row));
   $('aic-more').open = false;
@@ -2108,15 +2147,18 @@ function renderAiConnectionFields() {
   if (base) base.row.addEventListener('input', aiKeyHelp);
 }
 
-function openAiConnection(existing, provider) {
-  aiUi.edit = { existing, inputs: [], params: [], paramsFor: null };
-  $('aic-title').textContent = existing ? `Edit ${existing.config.name}` : 'Add an AI connection';
+function openAiConnection(existing, provider, start) {
+  aiUi.edit = { existing, start, inputs: [], params: [], paramsFor: null };
+  $('aic-title').textContent = start ? `Connect ${start.entry.name}` : existing ? `Edit ${existing.config.name}` : 'Add an AI connection';
+  renderGuide($('aic-guide'), start);
+  // A one-click service needs only the key; its name and provider are filled in.
+  $('aic-who').hidden = $('aic-provider-desc').hidden = !!start;
   const sel = $('aic-provider');
   sel.textContent = '';
   for (const p of aiUi.providers) sel.append(el('option', { value: p.name, textContent: p.name }));
   if (existing && !aiProvider(existing.config.provider)) sel.append(el('option', { value: existing.config.provider, textContent: existing.config.provider + ' (missing)' }));
   sel.value = existing ? existing.config.provider : (provider || (aiUi.providers[0] && aiUi.providers[0].name) || '');
-  $('aic-name').value = existing ? existing.config.name : '';
+  $('aic-name').value = existing ? existing.config.name : start ? start.name : '';
   $('aic-name').readOnly = !!existing;
   $('aic-key').value = '';
   $('aic-key').placeholder = existing && existing.key_source === 'saved' ? 'saved: leave empty to keep' : 'not set';
@@ -2126,8 +2168,11 @@ function openAiConnection(existing, provider) {
   $('aic-error').hidden = true;
   renderAiConnectionFields();
   aiKeyHelp();
+  const p = aiProvider(sel.value);
+  $('aic-key-row').hidden = !!start && !!p && !p.key_required;
   $('ai-conn-modal').hidden = false;
-  (existing ? $('aic-key') : $('aic-name')).focus();
+  $('ai-conn-form').scrollTop = 0;
+  (existing || start ? $('aic-key') : $('aic-name')).focus({ preventScroll: true });
 }
 
 async function saveAiConnection(ev) {
@@ -3607,6 +3652,7 @@ function wire() {
   $('set-import-file').addEventListener('change', (e) => { importSettings(e.target.files[0]); e.target.value = ''; });
   $('conn-form').addEventListener('submit', saveConnection);
   $('cn-type').addEventListener('change', renderConnectionFields);
+  $('conn-form').addEventListener('input', databaseNote);
   $('cn-test').addEventListener('click', testConnection);
   $('cn-cancel').addEventListener('click', () => { $('conn-modal').hidden = true; });
   $('ai-conn-form').addEventListener('submit', saveAiConnection);

@@ -1,0 +1,15 @@
+{
+  "id": "sqlite",
+  "group": "database",
+  "name": "SQLite",
+  "about": "One file, no server",
+  "steps": [
+    "Give the file a full path on the computer that runs EZTrading. It is made if it doesn't exist.",
+    "Press Test, then Save."
+  ],
+  "note": "Studio already keeps its records in a SQLite file of its own when it is given no database.",
+  "fields": [
+    "path",
+    "init_schema"
+  ]
+}

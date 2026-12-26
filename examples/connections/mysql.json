@@ -1,0 +1,21 @@
+{
+  "format": "eztrading-settings/1",
+  "sections": {
+    "database": {
+      "connections": [
+        {
+          "name": "mysql",
+          "type": "mysql",
+          "values": {
+            "host": "127.0.0.1",
+            "port": 3306,
+            "database": "eztrading",
+            "user": "ez",
+            "tls": "disable",
+            "init_schema": true
+          }
+        }
+      ]
+    }
+  }
+}

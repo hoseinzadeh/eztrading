@@ -1,0 +1,26 @@
+{
+  "id": "digitalocean",
+  "group": "database",
+  "name": "DigitalOcean",
+  "about": "Managed PostgreSQL",
+  "page": {
+    "label": "Open DigitalOcean databases",
+    "url": "https://cloud.digitalocean.com/databases"
+  },
+  "steps": [
+    "Make a PostgreSQL database cluster. Add this server under Trusted sources.",
+    "Copy the host and password from Connection details.",
+    "Download the CA certificate there. Start Studio with SSL_CERT_FILE set to that file.",
+    "Press Test, then Save."
+  ],
+  "note": "DigitalOcean and all related logos are trademarks of DigitalOcean, LLC or its affiliates.",
+  "fields": [
+    "host",
+    "port",
+    "database",
+    "user",
+    "password",
+    "tls",
+    "init_schema"
+  ]
+}
