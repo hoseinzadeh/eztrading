@@ -283,12 +283,31 @@ fn lose(f: &mut Fake) -> bool {
     std::mem::take(&mut f.lose_reply)
 }
 
+/// The days from `from` to `to` (`YYYY-MM-DD`) with the open and close (`09:30`) of the ones with
+/// a session, by the example calendar of US stocks (2026 to 2028).
+fn trading_days(from: &str, to: &str) -> Vec<(String, Option<(String, String)>)> {
+    let file: Value = serde_json::from_str(include_str!("../../../examples/calendars/us-stocks.json")).expect("the example calendar");
+    let mut c = file["sections"]["calendars"]["connections"][0]["values"].clone();
+    c.as_object_mut().expect("its values").remove("default");
+    let hours = serde_json::from_value::<ezt_data::Calendar>(c).expect("a calendar").schedule().expect("a valid calendar");
+    let (Some(first), Some(last)) = (crate::options::day_of(from.max("2026-01-01")), crate::options::day_of(to.min("2028-12-31"))) else { return vec![] };
+    let n = usize::try_from(last - first + 1).unwrap_or(0);
+    let time = |s: String| s.split(' ').next_back().unwrap_or_default().to_owned(); // without its weekday
+    hours.days(first * 86_400 + 43_200, n).into_iter().map(|(d, s)| (d, s.map(|(open, close)| (time(open), time(close))))).collect()
+}
+
 fn alpaca(f: &mut Fake, r: &Req) -> (u16, Value) {
     let p = r.path.as_str();
     match (r.method.as_str(), p) {
         ("GET", "/v2/account") => {
             let a = f.paper.account().unwrap();
             (200, json!({"cash": a.cash.to_string(), "equity": a.equity.to_string(), "buying_power": a.buying_power.to_string(), "currency": "USD"}))
+        }
+        ("GET", "/v2/calendar") => {
+            let get = |k: &str| r.query.get(k).cloned().unwrap_or_default();
+            let days = trading_days(&get("start"), &get("end")).into_iter();
+            let days = days.filter_map(|(date, s)| s.map(|(open, close)| json!({"date": date, "open": open, "close": close, "session_open": "0400", "session_close": "2000"})));
+            (200, Value::Array(days.collect()))
         }
         ("GET", "/v2/positions") => (
             200,
@@ -403,6 +422,23 @@ fn tradier(f: &mut Fake, r: &Req) -> (u16, Value) {
                 1 => (200, json!({"orders": {"order": items[0]}})),
                 _ => (200, json!({"orders": {"order": items}})),
             }
+        }
+        ("GET", "/v1/markets/calendar") => {
+            let get = |k: &str| r.query.get(k).and_then(|x| x.parse::<u32>().ok()).unwrap_or(0);
+            let (year, month) = (get("year"), get("month"));
+            let days = trading_days(&format!("{year:04}-{month:02}-01"), &format!("{year:04}-{month:02}-31"));
+            let days: Vec<Value> = days
+                .into_iter()
+                .filter(|(date, _)| date.starts_with(&format!("{year:04}-{month:02}-")))
+                .map(|(date, s)| match s {
+                    Some((open, close)) => json!({"date": date, "status": "open", "description": "Market is open", "premarket": {"start": "07:00", "end": "09:24"}, "open": {"start": open, "end": close}}),
+                    None => json!({"date": date, "status": "closed", "description": "Market is closed"}),
+                })
+                .collect();
+            if days.is_empty() {
+                return (200, json!({"calendar": "null"}));
+            }
+            (200, json!({"calendar": {"month": month, "year": year, "days": {"day": days}}}))
         }
         ("GET", "/v1/markets/quotes") => {
             let sym = r.query.get("symbols").cloned().unwrap_or_default();

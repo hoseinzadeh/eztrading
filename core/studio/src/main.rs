@@ -345,6 +345,7 @@ async fn main() -> std::io::Result<()> {
         cluster,
         settings: settings.clone(),
         ai_db,
+        calendars: Default::default(),
     });
     state.runs().tidy(None);
 
@@ -391,6 +392,16 @@ async fn main() -> std::io::Result<()> {
         Some(_) => println!("Sign in with your account."),
         None => println!("Sign-in is off (--no-login)."),
     }
+    // Trading calendars that follow a provider: looked at now, and then every hour.
+    let (owner, accounts) = (state.clone(), auth.clone());
+    actix_web::rt::spawn(async move {
+        loop {
+            let all = accounts.as_ref().map_or_else(|| vec![owner.clone()], |a| a.workspaces());
+            let _ = web::block(move || all.iter().for_each(|s| studio::calendar_fill::refresh_due(s, studio::calendar_fill::now()))).await;
+            actix_web::rt::time::sleep(std::time::Duration::from_secs(3_600)).await;
+        }
+    });
+
     let result = match auth.clone() {
         Some(auth) => {
             let auth = web::Data::new(auth);

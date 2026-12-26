@@ -44,7 +44,7 @@ function el(tag, props, ...children) {
 async function api(method, path, body) {
   const headers = body === undefined ? {} : { 'Content-Type': 'application/json' };
   // A Studio that listens beyond loopback can require a token to change settings.
-  const guarded = (path.startsWith('/api/settings') && (method !== 'GET' || path === '/api/settings/export')) || (/^\/api\/(inference|brokers)\//.test(path) && method !== 'GET');
+  const guarded = (path.startsWith('/api/settings') && (method !== 'GET' || path === '/api/settings/export')) || (/^\/api\/(inference|brokers|calendars)\//.test(path) && method !== 'GET');
   const token = guarded ? sessionStorage.getItem('ezt-settings-token') : null;
   if (token) headers['X-Settings-Token'] = token;
   const res = await fetch(path, {
@@ -1767,6 +1767,7 @@ function renderConnectionSection(s, body) {
     return;
   }
   const ul = el('ul', { className: 'conn-list' });
+  const calendars = s.id === 'calendars' ? api('GET', '/api/calendars') : null;
   for (const c of list) {
     const t = typeOf(s, c.type);
     const li = el('li');
@@ -1798,17 +1799,20 @@ function renderConnectionSection(s, body) {
     const summary = [];
     for (const f of (t ? t.fields : [])) {
       const v = c.values[f.key];
-      if (!v) continue;
+      if (!v || f.hidden) continue;
       if (isSignIn(f)) summary.push(v.set ? 'Signed in' : 'Not signed in yet');
       else if (f.kind === 'secret') summary.push(`${f.label}: ${v.set ? (v.env ? 'from ${' + v.env + '}' : 'set') : 'not set'}`);
       else if (['url', 'address', 'text', 'select', 'path'].includes(f.kind) && v.value != null && v.value !== '') summary.push(`${f.label}: ${v.value}`);
     }
     li.append(head);
     if (summary.length) li.append(el('div', { className: 'cd', textContent: summary.slice(0, 4).join(' · ') }));
+    if (calendars) li.append(...calendarFollows(c, calendars));
     li.append(steps);
     ul.append(li);
   }
   body.append(ul);
+  if (calendars && settingsUi.data.editable) body.append(calendarFiller(calendars));
+  else if (calendars) calendars.catch(() => {});
   const full = s.max_connections != null && list.length >= s.max_connections;
   if (settingsUi.data.editable && !full) serviceButtons(s, body);
 }
@@ -1879,7 +1883,7 @@ function renderConnectionFields() {
   const same = existing && existing.type === t.id;
   // What a one-click service fills in.
   const filled = (f) => (start && !existing && start.type === t.id && f.key in start.values ? { value: start.values[f.key] } : undefined);
-  settingsUi.conn.inputs = t.fields.map((f) => settingsInput(f, same ? existing.values[f.key] : filled(f), { always: !same }));
+  settingsUi.conn.inputs = t.fields.filter((f) => !f.hidden).map((f) => settingsInput(f, same ? existing.values[f.key] : filled(f), { always: !same }));
   // Its form shows the few fields it needs; the rest have working defaults.
   const main = (start && start.entry.fields) || t.fields.map((f) => f.key);
   const row = (key) => settingsUi.conn.inputs.find((i) => i.key === key);

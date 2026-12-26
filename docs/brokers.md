@@ -332,7 +332,8 @@ field at fault; an unknown field or placeholder is an error, not ignored.
 * `timeout_secs`: optional, per request.
 
 **Reading** (`account`, `positions`, `quote`, `order`, `open_orders`, and the
-optional `order_by_client_id`, `option_expirations`, `option_strikes`, `option_chain`)
+optional `order_by_client_id`, `option_expirations`, `option_strikes`, `option_chain`,
+`trading_hours`)
 
 ```json
 "quote": {
@@ -366,6 +367,11 @@ optional `order_by_client_id`, `option_expirations`, `option_strikes`, `option_c
 | `option_expirations` | none: `at` points at the list of dates (`YYYY-MM-DD`); `{underlying}` is filled in |
 | `option_strikes` | none: `at` points at the list of strikes; `{underlying}` and `{expiry}` are filled in |
 | `option_chain` | `symbol` (OCC), or `right` (call/put, C/P) and `strike` to build it; `bid`, `ask`, `last`, `volume`, `open_interest`, `contract_size`, `iv` (a fraction: 0.25 = 25%), `delta`, `gamma`, `theta` (per day), `vega` (per volatility point). `{underlying}` (also `{symbol}`) and `{expiry}` are filled in. Optional: without it a chain is built from `option_strikes` and one `quote` per contract |
+
+`trading_hours` says how the brokerage is asked when its market is open, to fill a
+[trading calendar](settings.md#filled-from-a-provider). Its fields are the same as in a
+[market-data mapping](data-providers.md#trading_hours-optional). The Alpaca and Tradier
+examples have it.
 
 **Contract terms come from the brokerage.** For an option, `contract_size` (shares
 per contract) and `expires_at` (a date, or a date and time) are read from the
@@ -633,7 +639,7 @@ deployment is restored (state from the log) but stays paused, saying why.
 Only for what a mapping cannot express (see above). Implement `ezt_broker::Broker`
 (`account`, `positions`, `quote`, `place_order`, `cancel_order`, `order`,
 `open_orders`; optionally `place_multileg`, `option_expirations`, `option_strikes`,
-`option_chain`;
+`option_chain`, `trading_hours`;
 `on_bar` for simulated brokers). Wrap it
 in `Guarded`, `Recording` and `Replay` exactly as `Brokers::trading` does in
 `core/studio/src/brokers.rs` to get limits and restart recovery.

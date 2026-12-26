@@ -81,6 +81,9 @@ pub struct Field {
     pub env: Option<String>,
     /// A change takes effect only after Studio restarts.
     pub restart: bool,
+    /// Kept by Studio itself: checked, saved and exported like the others, but not in the form.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
 }
 
 impl Field {
@@ -99,6 +102,7 @@ impl Field {
             placeholder: String::new(),
             env: None,
             restart: false,
+            hidden: false,
         }
     }
     pub fn text(key: &str, label: &str) -> Self { Self::new(key, label, FieldKind::Text) }
@@ -147,6 +151,10 @@ impl Field {
     }
     pub fn restart(mut self) -> Self {
         self.restart = true;
+        self
+    }
+    pub fn hidden(mut self) -> Self {
+        self.hidden = true;
         self
     }
 

@@ -20,6 +20,7 @@ mod record;
 mod rest;
 mod types;
 
+pub use ezt_data::Filled;
 pub use connection::{env_only, read_secret_file, ConnectionSpec, CredentialRef, TokenSource};
 pub use mapping::Mapping;
 pub use fills::{Fill, FillTracker};
@@ -90,6 +91,13 @@ pub trait Broker: Send {
     /// of sending it again.
     fn find_by_client_id(&mut self, client_id: &str) -> Result<Option<Order>> {
         Err(BrokerError::unsupported(format!("{} cannot look up orders by client id ({client_id})", self.name())))
+    }
+
+    /// The market's calendar around `now` (Unix seconds): which days it trades and from when to
+    /// when. `days_back` replaces how far back the mapping asks for.
+    fn trading_hours(&mut self, now: i64, days_back: Option<u32>) -> Result<Filled> {
+        let _ = (now, days_back);
+        Err(BrokerError::unsupported(format!("{} does not say when its market is open", self.name())))
     }
 
     /// The option expiries listed for an underlying, as `YYYY-MM-DD`.
@@ -176,6 +184,9 @@ impl Broker for Box<dyn Broker> {
     }
     fn find_by_client_id(&mut self, client_id: &str) -> Result<Option<Order>> {
         (**self).find_by_client_id(client_id)
+    }
+    fn trading_hours(&mut self, now: i64, days_back: Option<u32>) -> Result<Filled> {
+        (**self).trading_hours(now, days_back)
     }
     fn option_expirations(&mut self, underlying: &str) -> Result<Vec<String>> {
         (**self).option_expirations(underlying)

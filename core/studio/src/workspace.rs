@@ -66,6 +66,7 @@ pub fn open(account: &str, dir: &Path, shared: &Shared) -> Result<AppState, Stri
         cluster: shared.cluster.clone(),
         settings,
         ai_db: None,
+        calendars: Default::default(),
     };
     state.runs().tidy(None);
     Ok(state)

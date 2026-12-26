@@ -14,6 +14,7 @@ use crate::cluster_access::{Refused, Viewer};
 use actix_web::{HttpMessage as _, HttpRequest};
 use crate::analyze::{analyze, simulation_blockers};
 use crate::ast::show;
+use crate::calendar_fill;
 use crate::diagram::diagram;
 use crate::live::{self, Cursor, DeployRequest, LiveError};
 use crate::market::{self, Generator, Market};
@@ -48,6 +49,7 @@ pub const NOTIFY_JS: &str = include_str!("../assets/notify.js");
 pub const OPTIONS_JS: &str = include_str!("../assets/options.js");
 pub const PAPER_JS: &str = include_str!("../assets/paper.js");
 pub const GALLERY_JS: &str = include_str!("../assets/gallery.js");
+pub const CALENDARS_JS: &str = include_str!("../assets/calendars.js");
 pub const BROKER_SIGN_IN_HTML: &str = include_str!("../assets/broker-sign-in.html");
 pub const BROKER_SIGN_IN_JS: &str = include_str!("../assets/broker-sign-in.js");
 /// The strategy a new paper run starts with unless another is picked.
@@ -67,6 +69,8 @@ pub struct AppState {
     pub settings: Arc<Settings>,
     /// The database AI connections and saved answers are kept in (`None`: workspace files).
     pub ai_db: Option<Arc<ezt_inference::db::DbInference>>,
+    /// Trading calendars that are filled from a provider (see `crate::calendar_fill`).
+    pub calendars: crate::calendar_fill::Fills,
 }
 
 impl AppState {
@@ -167,6 +171,7 @@ pub fn configure(cfg: &mut web::ServiceConfig, state: web::Data<AppState>) {
                 .route("/options.js", web::get().to(|| async { page("text/javascript; charset=utf-8", OPTIONS_JS) }))
                 .route("/paper.js", web::get().to(|| async { page("text/javascript; charset=utf-8", PAPER_JS) }))
                 .route("/gallery.js", web::get().to(|| async { page("text/javascript; charset=utf-8", GALLERY_JS) }))
+                .route("/calendars.js", web::get().to(|| async { page("text/javascript; charset=utf-8", CALENDARS_JS) }))
                 .route("/gallery/{logo}", web::get().to(gallery_logo))
                 .route(BROKER_SIGN_IN, web::get().to(broker_signed_in))
                 .route("/broker-sign-in.js", web::get().to(|| async { page("text/javascript; charset=utf-8", BROKER_SIGN_IN_JS) }))
@@ -222,6 +227,9 @@ pub fn configure(cfg: &mut web::ServiceConfig, state: web::Data<AppState>) {
                 .route("/api/data-providers/{name}/test", web::post().to(data_test))
                 .route("/api/data-providers/{name}/keys/{key}", web::put().to(data_set_key))
                 .route("/api/data-providers/{name}/keys/{key}", web::delete().to(data_clear_key))
+                .route("/api/calendars", web::get().to(calendars_get))
+                .route("/api/calendars/fill", web::post().to(calendars_fill))
+                .route("/api/calendars/{name}/refresh", web::post().to(calendars_refresh))
                 .route("/api/options/sources", web::get().to(options_sources))
                 .route("/api/options/chain", web::post().to(options_chain))
                 .route("/api/options/positions", web::get().to(options_positions))
@@ -2065,6 +2073,26 @@ async fn data_import(state: web::Data<AppState>, body: web::Json<Value>) -> ApiR
     Ok(HttpResponse::Ok().json(json!({ "imported": names, "providers": state.live.data().list() })))
 }
 
+// ---- trading calendars filled from a provider ------------------------------------
+
+/// What a calendar can be filled from, and the refreshes that did not work.
+async fn calendars_get(state: web::Data<AppState>) -> ApiResult {
+    let v = web::block(move || calendar_fill::overview(&state)).await.map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(HttpResponse::Ok().json(v))
+}
+
+async fn calendars_fill(state: web::Data<AppState>, req: HttpRequest, body: web::Json<calendar_fill::Fill>) -> ApiResult {
+    may_write(&state, &req)?;
+    let done = web::block(move || calendar_fill::fill(&state, &body, calendar_fill::now())).await.map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(HttpResponse::Ok().json(done.map_err(settings_err)?))
+}
+
+async fn calendars_refresh(state: web::Data<AppState>, req: HttpRequest, name: web::Path<String>) -> ApiResult {
+    may_write(&state, &req)?;
+    let done = web::block(move || calendar_fill::refresh(&state, &name, calendar_fill::now())).await.map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(HttpResponse::Ok().json(done.map_err(settings_err)?))
+}
+
 async fn data_remove(state: web::Data<AppState>, name: web::Path<String>) -> ApiResult {
     data_name(&name)?;
     state.live.data().remove(&name).map_err(ApiError::not_found)?;
@@ -2415,7 +2443,7 @@ pub fn prepare_workspace(dir: &std::path::Path) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use actix_web::{http::StatusCode, test as atest, App};
     use ezt_agent::llm::{ChatReply, ChatRequest, Stop};
@@ -2470,7 +2498,7 @@ mod tests {
         s
     }
 
-    pub(super) fn state(dir: &std::path::Path) -> web::Data<AppState> {
+    pub(crate) fn state(dir: &std::path::Path) -> web::Data<AppState> {
         prepare_workspace(dir).unwrap();
         // The compiler binary is not needed by these tests (compile is exercised in the CLI tests).
         let checker = Arc::new(Checker::new(PathBuf::from("/nonexistent/compile"), PathBuf::from("/nonexistent/libs")));
@@ -2487,6 +2515,7 @@ mod tests {
             cluster: crate::cluster::Cluster::new(None),
             settings,
             ai_db: None,
+            calendars: Default::default(),
         });
         config::wire(&st.settings, st.live.clone(), st.cluster.clone());
         st
@@ -3396,6 +3425,40 @@ mod tests {
     }
 
     #[actix_web::test]
+    async fn a_calendar_is_filled_over_http() {
+        use ezt_broker::fake::{FakeServer, Flavor};
+        let fake = FakeServer::start(Flavor::Tradier, "tok-abcdef", "ACC1", 1_000.0);
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path());
+        let app = app!(st);
+        let l: Value = atest::call_and_read_body_json(&app, get("/api/calendars").to_request()).await;
+        assert_eq!(l, json!({ "sources": [], "problems": {} }));
+        let mut demo = json!({"name": "demo", "base_url": fake.url(), "keys": [{"name": "DEMO_TOKEN"}], "headers": {"Authorization": "Bearer ${DEMO_TOKEN}"}});
+        demo["quote"] = json!({"path": "/q", "query": {"s": "{symbol}"}, "map": {"last": "p"}});
+        demo["trading_hours"] = json!({"path": "/v1/markets/calendar", "query": {"year": "{year}", "month": "{month}"}, "at": "calendar.days.day", "time_zone": "America/New_York", "closed_when": "status=closed", "map": {"date": "date", "open": "open.start", "close": "open.end"}, "days_back": 30, "days_ahead": 40});
+        st.live.data().save(&demo).unwrap();
+        st.live.data().set_key("demo", "DEMO_TOKEN", "tok-abcdef").unwrap();
+        let r: Value = atest::call_and_read_body_json(&app, post("/api/calendars/fill", json!({"source": "data:demo", "name": "floor"})).to_request()).await;
+        assert_eq!((r["name"].clone(), r["default"].clone()), (json!("floor"), json!(true)), "{r}");
+        let r: Value = atest::call_and_read_body_json(&app, post("/api/calendars/floor/refresh", json!({})).to_request()).await;
+        assert_eq!(r["name"], "floor", "{r}");
+        // The Settings page gets what it shows, and hides the fields that Studio keeps itself.
+        let v: Value = atest::call_and_read_body_json(&app, get("/api/settings").to_request()).await;
+        assert_eq!(v["sections"]["calendars"]["connections"][0]["values"]["source"]["value"], "data:demo", "{v}");
+        let section = v["schema"].as_array().unwrap().iter().find(|s| s["id"] == "calendars").unwrap();
+        let hidden: Vec<&str> = section["types"][0]["fields"].as_array().unwrap().iter().filter(|f| f["hidden"] == true).map(|f| f["key"].as_str().unwrap()).collect();
+        assert_eq!(hidden, ["source", "filled_at", "covers_from", "covers_to"]);
+        let status = |uri: &str, body: Value| post(uri, body).to_request();
+        assert_eq!(atest::call_service(&app, status("/api/calendars/none/refresh", json!({}))).await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(atest::call_service(&app, status("/api/calendars/fill", json!({"source": "data:none"}))).await.status(), StatusCode::BAD_REQUEST);
+        // Like every change in Settings, it can be locked.
+        st.settings.set_write_policy(false, None);
+        for (uri, body) in [("/api/calendars/fill", json!({"source": "data:demo", "name": "floor"})), ("/api/calendars/floor/refresh", json!({}))] {
+            assert_eq!(atest::call_service(&app, status(uri, body)).await.status(), StatusCode::FORBIDDEN, "{uri}");
+        }
+    }
+
+    #[actix_web::test]
     async fn brokerage_connections_over_http() {
         use ezt_broker::fake::{FakeServer, Flavor};
         let fake = FakeServer::start(Flavor::Alpaca, "key-123", "", 50_000.0);
@@ -3412,6 +3475,7 @@ mod tests {
             cluster: crate::cluster::Cluster::new(None),
             settings: test_settings(),
             ai_db: None,
+            calendars: Default::default(),
         });
         let app = app!(st);
         let l: Value = atest::call_and_read_body_json(&app, get("/api/brokers").to_request()).await;
@@ -3484,6 +3548,7 @@ mod tests {
             cluster: crate::cluster::Cluster::new(None),
             settings: test_settings(),
             ai_db: None,
+            calendars: Default::default(),
         });
         let app = app!(st);
         let l: Value = atest::call_and_read_body_json(&app, get("/api/brokers").to_request()).await;

@@ -244,6 +244,23 @@
             "vega": "greeks.vega"
           }
         },
+        "trading_hours": {
+          "name": "us-stocks",
+          "path": "/v1/markets/calendar",
+          "query": {
+            "year": "{year}",
+            "month": "{month}"
+          },
+          "at": "calendar.days.day",
+          "time_zone": "America/New_York",
+          "closed_when": "status=closed",
+          "map": {
+            "date": "date",
+            "open": "open.start",
+            "close": "open.end"
+          },
+          "days_back": 365
+        },
         "order_map": {
           "id": "id",
           "client_id": "tag",

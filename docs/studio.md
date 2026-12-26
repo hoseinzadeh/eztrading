@@ -493,8 +493,9 @@ Domain errors (a strategy that cannot be simulated) come back as HTTP 200 with
 generators), `sim.rs` (interpreter, the incremental `Engine`, backtest), `testing.rs`,
 `feed.rs` and `live.rs` (price feeds and the deployment manager), `options_view.rs`
 (option chains and positions for the Options tab), `gallery.rs` (the one-click
-services), `server.rs` (API) and `server/mcp.rs` (the same as tools for AI apps),
+services), `session.rs` and `calendar_fill.rs` (trading calendars, and filling them from a
+provider), `server.rs` (API) and `server/mcp.rs` (the same as tools for AI apps),
 `auth.rs` and `accounts.rs` (sign-in) and `auth/connect.rs` and `accounts/apps.rs`
 (sign-in for AI apps); the UI is
-`core/studio/assets/` (`index.html`, `app.js`, `gallery.js`, `options.js`, `app.css`,
+`core/studio/assets/` (`index.html`, `app.js`, `gallery.js`, `calendars.js`, `options.js`, `app.css`,
 `sml-language.js`), embedded in the binary.

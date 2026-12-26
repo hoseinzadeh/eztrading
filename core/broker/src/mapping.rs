@@ -14,6 +14,7 @@
 //! cannot send credentials anywhere else. See `docs/brokers.md`.
 
 use crate::*;
+use ezt_data::TradingHours;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -100,6 +101,10 @@ pub struct Mapping {
     /// and one `quote` per contract.
     #[serde(default)]
     pub option_chain: Option<Endpoint>,
+    /// Optional: the market's calendar (which days it trades and from when to when), written as in
+    /// a market-data mapping. A trading calendar in Studio can be filled from it.
+    #[serde(default)]
+    pub trading_hours: Option<TradingHours>,
     pub order_map: OrderMap,
     /// Brokerage status text (lower-cased) -> `open | partially_filled | filled | canceled | rejected | expired`.
     pub states: BTreeMap<String, OrderState>,
@@ -800,7 +805,7 @@ impl Mapping {
                     Some(("url", n)) => url_names.iter().any(|u| *u == n),
                     Some(("leg", n)) => ["symbol", "side", "qty"].contains(&n),
                     Some(_) => false,
-                    None => ["symbol", "underlying", "option_symbol", "class", "side", "qty", "tif", "client_id", "limit", "stop", "price", "id", "i", "expiry"].contains(&p.as_str()),
+                    None => ["symbol", "underlying", "option_symbol", "class", "side", "qty", "tif", "client_id", "limit", "stop", "price", "id", "i", "expiry"].contains(&p.as_str()) || (self.trading_hours.is_some() && ["start", "end", "year", "month"].contains(&p.as_str())),
                 };
                 if !known && bad.is_none() {
                     bad = Some(p);
@@ -828,6 +833,16 @@ impl Mapping {
             if e.cursor.is_some() && e.paging.is_some() {
                 return Err(format!("`{what}` has both `paging` and `cursor`: pick the one the API uses"));
             }
+        }
+        if let Some(h) = &self.trading_hours {
+            if self.protocol == Protocol::Mcp {
+                return Err("`trading_hours` is a plain request, which an MCP server does not take".into());
+            }
+            if !h.request.method.eq_ignore_ascii_case("GET") {
+                return Err("`trading_hours.method` must be GET: it only reads".into());
+            }
+            h.check()?;
+            calls.push(("trading_hours", &h.request.path, &h.request.method, None));
         }
         if self.protocol == Protocol::Mcp {
             return self.check_mcp(&calls).and_then(|_| self.check_rest());
@@ -974,6 +989,7 @@ impl Mapping {
                 "lookup_by_client_id": self.order_by_client_id.is_some(),
                 "option_listings": self.option_expirations.is_some() && self.option_strikes.is_some(),
                 "option_chain": self.option_chain.is_some(),
+                "trading_hours": self.trading_hours.is_some(),
             },
         })
     }

@@ -720,3 +720,94 @@ fn coinbase_stream_names_every_product() {
     end.unwrap();
     assert_eq!((ticks[0].symbol.as_str(), ticks[0].price, ticks[0].time, ticks[0].volume), ("ETH/USD", 2500.10, T0, Some(0.25)));
 }
+
+/// 2026-12-26 16:00 UTC.
+const BOXING_DAY: i64 = 1_798_300_800;
+
+#[test]
+fn tradier_trading_hours_come_a_month_at_a_time() {
+    let (url, seen) = serve(Arc::new(|r: &Seen| {
+        if let Some(no) = refuse_without("authorization", format!("Bearer {SECRET}"), r) {
+            return no;
+        }
+        assert_eq!((r.path.as_str(), r.headers["accept"].as_str()), ("/v1/markets/calendar", "application/json"));
+        let (y, m): (i32, u32) = (r.query["year"].parse().unwrap(), r.query["month"].parse().unwrap());
+        if (y, m) > (2027, 2) {
+            return (400, json!({"fault": {"faultstring": "no calendar for that month"}}));
+        }
+        let first = chrono::NaiveDate::from_ymd_opt(y, m, 1).unwrap();
+        let days: Vec<Value> = first
+            .iter_days()
+            .take_while(|d| chrono::Datelike::month(d) == m)
+            .map(|d| {
+                let name = d.to_string();
+                let weekend = d.format("%u").to_string().parse::<u8>().unwrap() > 5;
+                if weekend || ["2026-11-26", "2026-12-25", "2027-01-01"].contains(&name.as_str()) {
+                    return json!({"date": name, "status": "closed", "description": "Market is closed"});
+                }
+                let end = if ["2026-11-27", "2026-12-24"].contains(&name.as_str()) { "13:00" } else { "16:00" };
+                json!({"date": name, "status": "open", "description": "Market is open", "premarket": {"start": "07:00", "end": "09:24"},
+                    "open": {"start": "09:30", "end": end}, "postmarket": {"start": "16:00", "end": "19:55"}})
+            })
+            .collect();
+        (200, json!({"calendar": {"month": m, "year": y, "days": {"day": days}}}))
+    }));
+    let src = at_stand_in(shipped("tradier"), &url);
+    let got = src.trading_hours(BOXING_DAY, Some(60)).unwrap();
+    assert_eq!(got.calendar.hours, ["Mon-Fri 09:30-16:00"]);
+    assert_eq!(got.calendar.closed, ["2026-11-26", "2026-12-25", "2027-01-01"]);
+    assert_eq!(got.calendar.special, ["2026-11-27 09:30-13:00", "2026-12-24 09:30-13:00"]);
+    assert_eq!((got.from.to_string(), got.to.to_string()), ("2026-10-01".into(), "2027-02-28".into()));
+    assert_eq!(seen.lock().unwrap().len(), 6, "October to March, which it does not know yet");
+}
+
+#[test]
+fn eodhd_trading_hours_are_the_regular_ones_and_the_holidays() {
+    let (url, _) = serve(Arc::new(|r: &Seen| {
+        assert_eq!(r.path, "/v2/exchange-details/US");
+        assert_eq!(r.query["api_token"], SECRET);
+        let day = |name: &str, kind: &str| json!({"Holiday": name, "Type": kind});
+        (200, json!({"data": {
+            "Name": "USA Stocks", "Code": "US", "Timezone": "America/New_York",
+            "ExchangeHolidays": {
+                "2026-01-01": day("New Year's Day", "Official"),
+                "2026-10-12": day("Columbus Day", "Bank"),
+                "2026-11-26": day("Thanksgiving Day", "Official"),
+                "2026-11-27": {"Holiday": "Day after Thanksgiving", "Type": "EarlyClose", "EarlyClose": "13:00:00"},
+                "2026-12-25": day("Christmas Day", "Official")
+            },
+            "TradingHours": {"Open": "09:30:00", "Close": "16:00:00", "WorkingDays": "Mon, Tue, Wed, Thu, Fri"}
+        }}))
+    }));
+    let got = at_stand_in(shipped("eodhd"), &url).trading_hours(BOXING_DAY, None).unwrap();
+    assert_eq!(got.calendar.hours, ["Mon-Fri 09:30-16:00"]);
+    assert_eq!(got.calendar.closed, ["2026-01-01", "2026-11-26", "2026-12-25"], "stocks trade on a bank holiday");
+    assert_eq!(got.calendar.special, ["2026-11-27 09:30-13:00"]);
+    assert_eq!((got.from.to_string(), got.to.to_string()), ("2026-01-01".into(), "2026-12-25".into()));
+}
+
+#[test]
+fn massive_trading_hours_are_the_coming_holidays() {
+    let (url, _) = serve(Arc::new(|r: &Seen| {
+        assert_eq!(r.path, "/v1/marketstatus/upcoming");
+        (200, json!([
+            {"date": "2027-01-01", "exchange": "NYSE", "name": "New Years Day", "status": "closed"},
+            {"date": "2027-01-01", "exchange": "NASDAQ", "name": "New Years Day", "status": "closed"},
+            {"date": "2027-11-26", "exchange": "NASDAQ", "name": "Thanksgiving", "status": "early-close", "open": "2027-11-26T14:30:00.000Z", "close": "2027-11-26T17:00:00.000Z"},
+            {"date": "2027-11-26", "exchange": "NYSE", "name": "Thanksgiving", "status": "early-close", "open": "2027-11-26T14:30:00.000Z", "close": "2027-11-26T18:00:00.000Z"}
+        ]))
+    }));
+    let got = at_stand_in(shipped("massive"), &url).trading_hours(BOXING_DAY, None).unwrap();
+    assert_eq!((&got.calendar.hours[..], &got.calendar.closed[..]), (&["Mon-Fri 09:30-16:00".to_owned()][..], &["2027-01-01".to_owned()][..]));
+    assert_eq!(got.calendar.special, ["2027-11-26 09:30-13:00"]);
+}
+
+#[test]
+fn trading_hours_a_plan_does_not_include_are_an_error_without_the_key() {
+    let (url, _) = serve(Arc::new(|r: &Seen| (403, json!({"error": format!("your plan has no exchange details; token {}", r.query["api_token"])}))));
+    let e = at_stand_in(shipped("eodhd"), &url).trading_hours(BOXING_DAY, None).unwrap_err();
+    assert!(e.kind == ezt_data::ErrorKind::Auth && e.message.contains("your plan has no exchange details"), "{e}");
+    assert!(!e.message.contains(SECRET) && e.message.matches("eodhd").count() == 1, "{e}");
+    let e = at_stand_in(shipped("coinbase"), &url).trading_hours(BOXING_DAY, None).unwrap_err();
+    assert!(e.message.contains("does not say when its market is open"), "{e}");
+}

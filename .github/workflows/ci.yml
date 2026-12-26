@@ -38,6 +38,7 @@ jobs:
         run: |
           node --check core/studio/assets/app.js
           node --check core/studio/assets/broker-sign-in.js
+          node --check core/studio/assets/calendars.js
           node --check core/studio/assets/charts.js
           node --check core/studio/assets/compare.js
           node --check core/studio/assets/connect.js

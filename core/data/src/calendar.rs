@@ -139,6 +139,11 @@ impl Calendar {
 }
 
 impl Schedule {
+    /// The regular hours of each weekday, Monday first.
+    pub(crate) fn week(&self) -> [Option<Span>; 7] {
+        self.week
+    }
+
     /// Unix seconds of a minute of the local day. When the clock jumps over that minute, the
     /// first moment after the jump counts.
     fn instant(&self, d: NaiveDate, minute: i64) -> Option<i64> {

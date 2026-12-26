@@ -80,6 +80,10 @@ impl<B: Broker> Broker for Recording<B> {
     fn find_by_client_id(&mut self, client_id: &str) -> Result<Option<Order>> {
         recorded!(self, "find_by_client_id", client_id, self.inner.find_by_client_id(client_id))
     }
+    // Only used to fill a calendar, never by a strategy, so it is not part of the record.
+    fn trading_hours(&mut self, now: i64, days_back: Option<u32>) -> Result<Filled> {
+        self.inner.trading_hours(now, days_back)
+    }
     fn option_expirations(&mut self, underlying: &str) -> Result<Vec<String>> {
         recorded!(self, "option_expirations", underlying, self.inner.option_expirations(underlying))
     }
@@ -273,6 +277,10 @@ impl<B: Broker> Broker for Replay<B> {
     }
     fn find_by_client_id(&mut self, client_id: &str) -> Result<Option<Order>> {
         replayed!(self, "find_by_client_id", client_id, self.inner.find_by_client_id(client_id))
+    }
+    // Only used to fill a calendar, never by a strategy, so it is not part of the record.
+    fn trading_hours(&mut self, now: i64, days_back: Option<u32>) -> Result<Filled> {
+        self.inner.trading_hours(now, days_back)
     }
     fn option_expirations(&mut self, underlying: &str) -> Result<Vec<String>> {
         replayed!(self, "option_expirations", underlying, self.inner.option_expirations(underlying))
