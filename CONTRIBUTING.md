@@ -23,7 +23,8 @@ to work on the compiler or the agent.
 * **Database backends** (`servers/com/src/db`): more backends behind the `Store`
   trait, and a `docker-compose` for local development. See docs/database.md.
 * **Compiler semantics** (`core/transpiler`): member access, call arguments and
-  `goto` targets are not verified. Real errors for these make both users and
+  `goto` targets are not verified (Studio's analysis covers members and targets,
+  `core/studio/src/members.rs` and `analyze.rs`). Real errors for these make both users and
   `ezt-agent` better.
 * **SML standard library** (`package/libs/std.sm`, `package/common`): indicators,
   order types, cash accounting in `SandBox`.

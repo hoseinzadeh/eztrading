@@ -395,6 +395,21 @@ async fn analyze_source(state: web::Data<AppState>, body: web::Json<SourceReq>) 
     Ok(HttpResponse::Ok().json(resp))
 }
 
+/// What the assistant's check runs: the compiler, then Studio's own analysis, which
+/// finds what the compiler lets through (such as a misspelt field).
+struct FullCheck(Arc<Checker>);
+
+impl Validator for FullCheck {
+    fn check(&self, source: &str) -> ezt_agent::compiler::Report {
+        let mut report = self.0.check(source);
+        if let (true, Ok(strategy)) = (report.ok, model::parse(source)) {
+            report.diagnostics.extend(analyze(&strategy).iter().filter(|d| d.severity == Severity::Error).map(|d| format!("line {}: {}", d.line, d.message)));
+            report.ok = report.diagnostics.is_empty();
+        }
+        report
+    }
+}
+
 /// Parses the compiler's `strategy.sm:(row,col): message` lines into positioned diagnostics.
 fn compiler_diagnostics(lines: &[String]) -> Vec<Diagnostic> {
     lines
@@ -975,10 +990,10 @@ fn run_ai(st: &AppState, task: &str, req: &AiReq, max_file_bytes: usize, on_text
         Ok(p) => p,
         Err(e) => return Ok(json!({ "ok": false, "error": e })),
     };
-    let checker = st.checker.clone();
+    let checker = FullCheck(st.checker.clone());
     let mut cfg = s.config(false, false);
     cfg.max_source_bytes = cfg.max_source_bytes.min(max_file_bytes);
-    let ctx = Context { llm: &*llm, validator: &*checker, stdlib: &st.stdlib, prompts: &prompts, on_text };
+    let ctx = Context { llm: &*llm, validator: &checker, stdlib: &st.stdlib, prompts: &prompts, on_text };
     let diagnostics;
     let t = match task {
         "generate" => {
@@ -1202,10 +1217,10 @@ fn run_chat(
         Ok(p) => p,
         Err(e) => return Ok(json!({ "ok": false, "error": e })),
     };
-    let checker = st.checker.clone();
+    let checker = FullCheck(st.checker.clone());
     let mut cfg = s.config(false, false);
     cfg.max_source_bytes = cfg.max_source_bytes.min(max_file_bytes);
-    let ctx = Context { llm: &*llm, validator: &*checker, stdlib: &st.stdlib, prompts: &prompts, on_text };
+    let ctx = Context { llm: &*llm, validator: &checker, stdlib: &st.stdlib, prompts: &prompts, on_text };
     Ok(match ezt_agent::chat::chat(&ctx, &StudioHost(st), history, &req.source, &cfg, on_tool) {
         Ok(o) => json!({
             "ok": true,
@@ -2328,6 +2343,18 @@ mod tests {
         let script = Arc::new(Script { replies: Mutex::new(replies), seen: Mutex::new(vec![]) });
         reg.fake_chat("ai", script.clone());
         script
+    }
+
+    /// The assistant is told about a misspelt field that the compiler lets through.
+    #[cfg(unix)]
+    #[test]
+    fn the_assistants_check_adds_the_analysis_to_the_compiler() {
+        let libs = tempfile::tempdir().unwrap();
+        let accepts_all = FullCheck(Arc::new(Checker::new(PathBuf::from("true"), libs.path().to_path_buf())));
+        let src = |field: &str| format!("machine M {{ param sym: Symbol; init {{ launch (p, A); }} process p {{\n state A: goto A on Tickers[sym].{field} > 1; }} }}");
+        assert!(accepts_all.check(&src("close")).ok);
+        let r = accepts_all.check(&src("clsoe"));
+        assert!(!r.ok && r.render().contains("line 2:") && r.render().contains("did you mean `close`?"), "{r:?}");
     }
 
     fn test_settings() -> Arc<Settings> {

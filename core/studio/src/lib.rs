@@ -18,6 +18,7 @@ pub mod feed;
 pub mod gallery;
 pub mod live;
 pub mod market;
+pub mod members;
 pub mod model;
 pub mod passkeys;
 pub mod options_view;

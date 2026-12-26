@@ -18,6 +18,11 @@ use studio::settings::Settings;
 #[derive(Parser)]
 #[command(name = "ezt-studio", version, about = "A browser editor for SML strategies: live diagnostics, state diagrams, backtests, tests and AI assist", long_about = None)]
 struct Args {
+    /// Check a strategy file and print its problems, one per line, then exit: status 1 if
+    /// there are errors. It finds what the page shows as you type, misspelt fields and
+    /// methods included. May be repeated.
+    #[arg(long, value_name = "FILE")]
+    check: Vec<PathBuf>,
     /// Replay every saved deployment and print what each one holds, then exit. Writes and sends
     /// nothing: run the old and the new version on a copy of the workspace and compare.
     #[arg(long)]
@@ -111,6 +116,27 @@ fn is_loopback(host: &str) -> bool {
     host == "localhost" || host.parse::<std::net::IpAddr>().map_or(false, |ip| ip.is_loopback())
 }
 
+/// Prints the problems of strategy files as `file:line:column: error: message`. True if none is an error.
+fn check_files(files: &[PathBuf]) -> std::io::Result<bool> {
+    let mut good = true;
+    for file in files {
+        let source = std::fs::read_to_string(file).map_err(|e| other(format!("{}: {e}", file.display())))?;
+        let problems = match studio::model::parse(&source) {
+            Ok(s) => studio::analyze::analyze(&s),
+            Err(d) => vec![d],
+        };
+        for d in &problems {
+            println!("{}:{}:{}: {}: {}", file.display(), d.line, d.col, format!("{:?}", d.severity).to_lowercase(), d.message);
+        }
+        let errors = problems.iter().any(|d| d.severity == studio::model::Severity::Error);
+        if !errors {
+            println!("{}: no errors", file.display());
+        }
+        good &= !errors;
+    }
+    Ok(good)
+}
+
 /// What this program makes of every account's saved deployments (see `live::replay_report`).
 fn replay_report(dir: &std::path::Path) -> serde_json::Value {
     let env: studio::settings::EnvFn = Arc::new(|name: &str| std::env::var(name).ok());
@@ -151,6 +177,9 @@ fn open_accounts(args: &Args) -> std::io::Result<studio::accounts::Accounts> {
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     let args = Args::parse();
+    if !args.check.is_empty() {
+        std::process::exit(if check_files(&args.check)? { 0 } else { 1 });
+    }
     if args.replay_report {
         println!("{}", serde_json::to_string_pretty(&replay_report(&args.dir)).map_err(other)?);
         return Ok(());

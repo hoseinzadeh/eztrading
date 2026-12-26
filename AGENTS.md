@@ -7,10 +7,12 @@ cheat sheet and the usual mistakes. For anything it doesn't list, use
 
 ```sh
 cargo build --workspace                          # once: builds the SML compiler too
-cargo run -q -p agent -- check my_strategy.sm    # syntax and states
+cargo run -q -p agent -- check my_strategy.sm    # syntax and states, with the compiler
+cargo run -q -p studio -- --check my_strategy.sm # misspelt fields and methods, unused states
 ```
 
-The check accepts misspelt functions, so run a test as well: the guide shows how.
+Run both: the compiler alone accepts a misspelt name. Neither finds a strategy that
+never trades, so run a test as well: the guide shows how.
 
 **Changing the platform itself?** Start with [docs/architecture.md](docs/architecture.md)
 and [CONTRIBUTING.md](CONTRIBUTING.md), and run `cargo test --workspace`. SML's grammar

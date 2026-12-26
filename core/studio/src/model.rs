@@ -90,6 +90,8 @@ pub struct Launch {
 pub struct EventDef {
     pub name: String,
     pub params: Vec<String>,
+    /// The declared type of each parameter.
+    pub types: Vec<String>,
     pub body: Vec<Stmt>,
     pub line: usize,
 }
@@ -230,27 +232,27 @@ fn event(p: Pair<Rule>) -> EventDef {
     let line = line_of(&p);
     let mut it = p.into_inner();
     let name = it.next().unwrap().as_str().trim().to_owned();
-    let mut params = vec![];
+    let (mut params, mut types) = (vec![], vec![]);
     let mut body = vec![];
     for part in it {
         match part.as_rule() {
-            Rule::args => params = args(part).into_iter().map(|(n, _)| n).collect(),
+            Rule::args => (params, types) = args(part).into_iter().unzip(),
             Rule::event_block => body = ast::block(part),
             _ => {}
         }
     }
-    EventDef { name, params, body, line }
+    EventDef { name, params, types, body, line }
 }
 
 /// A function (`fn name(a: T, ...) -> T { ... }`). Studio runs it like an
 /// event: arguments by value, `return` gives the result.
 fn function(p: Pair<Rule>) -> EventDef {
     let line = line_of(&p);
-    let mut f = EventDef { name: String::new(), params: vec![], body: vec![], line };
+    let mut f = EventDef { name: String::new(), params: vec![], types: vec![], body: vec![], line };
     for part in p.into_inner() {
         match part.as_rule() {
             Rule::ident if f.name.is_empty() => f.name = part.as_str().trim().to_owned(),
-            Rule::args => f.params = args(part).into_iter().map(|(n, _)| n).collect(),
+            Rule::args => (f.params, f.types) = args(part).into_iter().unzip(),
             Rule::block => f.body = ast::block(part),
             _ => {}
         }
