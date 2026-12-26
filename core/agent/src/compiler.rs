@@ -225,6 +225,13 @@ mod tests {
     }
 
     #[test]
+    fn lint_reads_the_target_of_a_goto_on_the_same_bar() {
+        assert_eq!(lint("machine M { init { launch (p, A); } process p { state A: goto B now on x > 1; state B: goto A now; } }"), Vec::<String>::new());
+        let p = lint("machine M { init { launch (p, A); } process p { state A: goto NOPE now; } }");
+        assert!(p.len() == 1 && p[0].contains("`goto NOPE`"), "{p:?}");
+    }
+
+    #[test]
     fn lint_finds_undeclared_launch_state() {
         let src = "machine M { init { launch (p(sym), START) for sym in s; } process p(sym: Symbol) { state A; } }";
         assert!(lint(src)[0].contains("launch START"));

@@ -77,6 +77,8 @@ thread_local std::vector<Change> changes;
 /// Whether the wake on this thread has ordered something, and whether the thread could be
 /// cancelled (by a stop, or the job deadline) before it did.
 thread_local bool wake_ordered = false;
+/// The same for the state that is running: a wake runs several when they `goto X now`.
+thread_local bool state_ordered = false;
 /// The process whose wake is running on this thread.
 thread_local Worker *current_wake = nullptr;
 
@@ -168,6 +170,7 @@ void machine::commit(const std::string &key, const snapshot::Writer &process) {
     struct OrderDone {
         machine &m;
         ~OrderDone() {
+            state_ordered = false;
             if (wake_ordered) {
                 wake_ordered = false;
                 {
@@ -338,6 +341,7 @@ bool machine::begin_order() {
     if (current_wake && current_wake->expired.load()) return false;
     std::lock_guard<std::mutex> lock(order_m_);
     if (halted_) return false;
+    state_ordered = true;
     if (!wake_ordered) {
         wake_ordered = true;
         ordering_++;
@@ -1123,7 +1127,8 @@ bool last_price(const std::string &sym, double &price, int64_t &ts) {
     return std::isfinite(price);
 }
 
-bool wake_has_ordered() { return wake_ordered; }
+bool wake_has_ordered() { return state_ordered; }
+void next_state() { state_ordered = false; }
 
 bool begin_order() {
     machine *m = machine::current();

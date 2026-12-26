@@ -80,6 +80,9 @@ fn machine(m: &Machine, out: &mut Vec<Diagnostic>) {
             if st.gotos.is_empty() && !st.actions.is_empty() {
                 out.push(Diagnostic::new(st.line, st.col, Severity::Info, format!("state `{}` has actions but no `goto`: they repeat on every wake-up and the process never leaves", st.name)));
             }
+            for g in st.gotos.iter().filter(|g| g.now && g.target == st.name) {
+                out.push(Diagnostic::new(g.line, g.col, Severity::Info, format!("`now` does nothing here: state `{}` has already run in this wake-up, so it runs again at the next one", st.name)));
+            }
             if !st.gotos.is_empty() && st.gotos.iter().all(|g| g.guard.is_some()) && orders_can_repeat(st) {
                 out.push(Diagnostic::new(st.line, st.col, Severity::Info, format!("state `{}` places orders and all its transitions are guarded: the orders repeat on every wake-up until a guard is true (orders in `on enter {{ ... }}` are placed once)", st.name)));
             }
@@ -538,6 +541,16 @@ mod tests {
         assert!(m.iter().any(|x| x.contains("`B` can never be reached")), "{m:?}");
         assert!(m.iter().any(|x| x.contains("`q` is never launched")), "{m:?}");
         assert!(m.iter().any(|x| x.contains("`k` is never used")), "{m:?}");
+    }
+
+    #[test]
+    fn a_now_that_does_nothing_is_pointed_out() {
+        let of = |gotos: &str| messages(&format!("machine M {{ init {{ launch (p, A); }} process p {{ let x = 1; state A: {gotos}; state B: goto A now; }} }}"));
+        let m = of("goto B now on x > 1, goto A now");
+        assert!(m.len() == 1 && m[0].contains("`now` does nothing here"), "{m:?}");
+        assert!(of("goto B now on x > 1, goto A").is_empty());
+        let m = of("goto B on x > 1, goto NOPE now");
+        assert!(m.iter().any(|x| x.contains("`goto NOPE`")), "{m:?}");
     }
 
     #[test]

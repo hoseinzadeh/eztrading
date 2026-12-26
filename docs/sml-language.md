@@ -94,12 +94,13 @@ process watch(sym: Symbol) every 5 min {
   Units: `ms s min hour day week month yr` (plural allowed).
   The time of day works in the C++ engine only: a simulation ignores it, and the checker warns.
   To act at a time of the trading day everywhere, use [`session`](#the-trading-session).
-* `state NAME: goto TARGET [on condition], ... { actions }`.
+* `state NAME: goto TARGET [now] [on condition], ... { actions }`.
 * **Execution model.** A process wakes up every `every <interval>` (and when a
   signal it `listen`s to changes). On each wake-up it runs the code of its
   *current* state: first the action block, then the `goto`s **in order**. The
   first `goto` that has no guard, or whose guard is true, changes the state; the
-  new state runs on the *next* wake-up. If no `goto` fires the process stays in
+  new state runs on the *next* wake-up, unless the `goto` says
+  [`now`](#acting-on-the-same-bar). If no `goto` fires the process stays in
   the state. A state with no `goto` therefore never changes state.
 * Consequence: **an action block runs on every wake-up while the process is in
   that state**, not only once on entry. A state such as
@@ -130,10 +131,42 @@ process watch(sym: Symbol) every 5 min {
     has placed an order it is not tried again, so an order is never repeated: read
     indicators before you order.
   * Variables declared in the block with `let` end with it.
+* **`goto TARGET now`** runs the new state in the same wake-up: see
+  [Acting on the same bar](#acting-on-the-same-bar).
 * Guards are plain boolean expressions, evaluated each wake-up (they are *not*
   edge-triggered). `state NAME;` is a state with no actions and no transitions.
 * The first state passed to `launch` is where the process starts. The name
   `INIT` is just a convention; any identifier works.
+
+### Acting on the same bar
+
+Without `now`, a signal seen on one bar is acted on at the next, because the new
+state waits for its own wake-up. `goto TARGET now` runs the new state at once, in
+the same wake-up and on the same prices:
+
+```sml
+state WAIT: goto BUY now on Tickers[sym] < floor;     // BUY orders on this bar
+
+state BUY: goto HOLD {                                // no `now`: HOLD runs on the next bar
+    pos = account.buy(sym, floor(invest / Tickers[sym].close));
+}
+```
+
+* It is chosen for each `goto`. A `goto` without it works as it always has.
+* **The new state sees nothing new.** It reads the same bar as the state that sent
+  it there, so it cannot know a later price. Its market orders fill as any order of
+  that bar does: at that bar's close (`same_close`) or at the next bar's open
+  (`next_open`), one bar earlier than without `now`.
+* The whole state runs: its `on enter` block, the rest of its block, then its
+  `goto`s. One of those may say `now` too, so a wake-up can pass through several states.
+* **Each state runs at most once per wake-up.** A `goto ... now` to a state that has
+  already run in this wake-up still changes the state, but that state runs at the
+  next wake-up, as after a plain `goto`. So a ring of them ends, no order is
+  repeated within a wake-up, and `now` on a `goto` to the same state does nothing (the
+  checker says so).
+* If an indicator in the new state has too few bars yet, the wake-up ends there. The
+  process stays in the new state, and tries it again at the next wake-up.
+* `now` is not a reserved word: a variable or a state may still be called `now`.
 
 ### What a restarted bot keeps
 

@@ -248,7 +248,9 @@ proc_statement = { (import | cnst | statc | var | static_signal | signal |
                     inline_loop | mutable | emit | listen | record | brk | cont | expr) ~ ";" }
 proc_statement_block = { if_clouse | loop_block | state }
 state = { "state" ~ ident ~ (":" ~ (goto ~ ",")* ~ goto)? ~ (state_block | ";") }
-goto = { "goto" ~ ident ~ ("on" ~ expr)? }
+goto = { "goto" ~ ident ~ now_kw? ~ ("on" ~ expr)? }
+// `goto X now`: X runs in the same wake-up. Only a word here, not a reserved one.
+now_kw = @{ "now" ~ !(char | ASCII_DIGIT) }
 
 // Include
 // Example:                    namespace

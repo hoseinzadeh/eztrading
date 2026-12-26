@@ -43,6 +43,9 @@ function registerSml(monaco) {
                 [/\d+_[a-z]+/, 'number.duration'],
                 [/\d+(\.\d+)?([eE][+-]?\d+)?/, 'number'],
                 [/\d{2}:\d{2}(:\d{2})?/, 'number'],
+                // `now` is a word only after a goto's target
+                [/(goto)(\s+)([A-Z][A-Z0-9_]*)(\s+)(now)\b/, ['keyword', '', 'state-name', '', 'keyword']],
+                [/(goto)(\s+)([A-Za-z_]\w*)(\s+)(now)\b/, ['keyword', '', 'identifier', '', 'keyword']],
                 [/[A-Za-z_][A-Za-z0-9_]*/, {
                     cases: {
                         '@keywords': 'keyword',
@@ -78,6 +81,7 @@ function registerSml(monaco) {
                 item('machine', 'a strategy', 'machine ${1:Name} {\n\tparam ${2:equities}: Vec<Symbol> as "${3:Equities}";\n\tparam account: Account = SandBox as "Brokerage Account";\n\n\tinit { launch (${4:watch}(sym), ${5:WAIT}) for sym in ${2:equities}; }\n\n\t$0\n}'),
                 item('process', 'a state machine', 'process ${1:watch}(sym: Symbol) every ${2:5 min} {\n\tlisten Tickers[sym];\n\n\tstate ${3:WAIT}: goto ${4:BUY} on ${5:Tickers[sym] < floor};\n\t$0\n}'),
                 item('state', 'a state with a guarded transition', 'state ${1:NAME}: goto ${2:NEXT} on ${3:condition};'),
+                item('state-now', 'a transition that acts on the same bar', 'state ${1:NAME}: goto ${2:NEXT} now on ${3:condition};'),
                 item('state-action', 'a state with an action', 'state ${1:NAME}: goto ${2:NEXT} {\n\t$0\n}'),
                 item('state-enter', 'a state that acts once when it is entered', 'state ${1:NAME}: goto ${2:NEXT} on ${3:condition} {\n\ton enter {\n\t\t$0\n\t}\n}'),
                 item('param', 'a tunable parameter', 'param ${1:name}: ${2:float} = ${3:1.0} as "${4:Label}";'),
