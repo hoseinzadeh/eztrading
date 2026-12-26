@@ -134,6 +134,9 @@ table { width: 100%; border-collapse: collapse; font-size: 12px; }
 th, td { text-align: right; padding: 4px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
 th { position: sticky; top: 0; background: var(--panel-2); color: var(--muted); font-weight: 600; }
 td:nth-child(2), th:nth-child(2), td:nth-child(3), th:nth-child(3), td:nth-child(6), th:nth-child(6), td:nth-child(7), th:nth-child(7) { text-align: left; }
+/* results per day and per reason: words to the left, numbers to the right */
+#bt-days :is(td, th), #bt-reasons :is(td, th) { text-align: right; }
+#bt-days :is(td, th):is(:first-child, :last-child), #bt-reasons :is(td, th):first-child, #trades :is(td, th):last-child, #dep-trades :is(td, th):last-child { text-align: left; }
 .buy { color: var(--good); font-weight: 700; } .sell { color: var(--bad); font-weight: 700; }
 pre { background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius); padding: 10px; overflow: auto; max-height: 220px; font-size: 12px; margin: 0; }
 pre.wrap { white-space: pre-wrap; max-height: 420px; font-family: inherit; font-size: 13px; }
