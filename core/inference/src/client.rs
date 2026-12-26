@@ -122,7 +122,7 @@ impl Model for HttpModel {
                 });
             }
         };
-        let count = |p: &Option<String>| p.as_deref().and_then(|p| pick(&json, p)).and_then(Value::as_u64).unwrap_or(0);
+        let count = |p: &Option<String>| p.as_deref().map_or(0, |p| crate::spec::count(&json, p));
         Ok(Answer { text, input_tokens: count(&self.spec.response.input_tokens), output_tokens: count(&self.spec.response.output_tokens) })
     }
 }

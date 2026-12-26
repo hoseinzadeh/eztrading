@@ -41,9 +41,9 @@
           }
         },
         "response": {
-          "text": "candidates.0.content.parts.0.text",
+          "text": "candidates.0.content.parts.*.text",
           "input_tokens": "usageMetadata.promptTokenCount",
-          "output_tokens": "usageMetadata.candidatesTokenCount",
+          "output_tokens": "usageMetadata.candidatesTokenCount+usageMetadata.thoughtsTokenCount",
           "error": "error.message"
         },
         "chat": { "format": "gemini", "effort": "generationConfig.thinkingConfig.thinkingLevel" }

@@ -560,17 +560,28 @@ pub fn render(v: &Value, vars: &Vars) -> Value {
     }
 }
 
-/// Follows a dot path (`a.0.b`) into a JSON value.
+/// Follows a dot path (`a.0.b`) into a JSON value. A `*` stands for the first
+/// item of a list that has the rest of the path, so `content.*.text` finds the
+/// answer also when a model puts its thinking before it.
 pub fn pick<'a>(v: &'a Value, path: &str) -> Option<&'a Value> {
-    let mut cur = v;
-    for part in path.split('.').filter(|p| !p.is_empty()) {
-        cur = match cur {
-            Value::Array(items) => items.get(part.parse::<usize>().ok()?)?,
-            Value::Object(m) => m.get(part)?,
-            _ => return None,
-        };
+    let parts: Vec<&str> = path.split('.').filter(|p| !p.is_empty()).collect();
+    follow(v, &parts)
+}
+
+fn follow<'a>(v: &'a Value, path: &[&str]) -> Option<&'a Value> {
+    let Some((part, rest)) = path.split_first() else { return Some(v) };
+    match v {
+        Value::Array(items) if *part == "*" => items.iter().find_map(|x| follow(x, rest).filter(|v| !v.is_null())),
+        Value::Array(items) => follow(items.get(part.parse::<usize>().ok()?)?, rest),
+        Value::Object(m) => follow(m.get(*part)?, rest),
+        _ => None,
     }
-    Some(cur)
+}
+
+/// A token count from a reply. Paths joined with `+` are added up, for
+/// providers that count a model's thinking apart from its answer.
+pub fn count(v: &Value, paths: &str) -> u64 {
+    paths.split('+').filter_map(|p| pick(v, p.trim())?.as_u64()).sum()
 }
 
 #[cfg(test)]
@@ -705,5 +716,24 @@ mod tests {
         let v = json!({"choices":[{"message":{"content":"yes"}}]});
         assert_eq!(pick(&v, "choices.0.message.content"), Some(&json!("yes")));
         assert_eq!(pick(&v, "choices.1.message"), None);
+    }
+
+    #[test]
+    fn a_star_finds_the_answer_after_the_thinking() {
+        let v = json!({"content": [{"type": "thinking", "thinking": "hm", "signature": "s"}, {"type": "text", "text": "yes"}, {"type": "text", "text": "more"}]});
+        assert_eq!(pick(&v, "content.*.text"), Some(&json!("yes")));
+        assert_eq!(pick(&json!({"content": [{"type": "text", "text": "yes"}]}), "content.*.text"), Some(&json!("yes")));
+        assert_eq!(pick(&json!({"content": [{"thinking": "hm"}]}), "content.*.text"), None);
+        assert_eq!(pick(&json!({"content": []}), "content.*.text"), None);
+        assert_eq!(pick(&json!({"content": {"*": 1}}), "content.*"), Some(&json!(1)));
+    }
+
+    #[test]
+    fn token_counts_add_up() {
+        let v = json!({"usage": {"answer": 20, "thinking": 300}});
+        assert_eq!(count(&v, "usage.answer"), 20);
+        assert_eq!(count(&v, "usage.answer+usage.thinking"), 320);
+        assert_eq!(count(&v, "usage.answer + usage.missing"), 20);
+        assert_eq!(count(&v, "usage.missing"), 0);
     }
 }
