@@ -21,6 +21,14 @@ use crate::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// Gives the access token of a browser sign-in (OAuth), renewing it when needed.
+pub trait TokenSource: Send + Sync {
+    /// A token to use now. `stale` is one the server has just refused: a different one is
+    /// wanted, or an [`ErrorKind::Auth`] error when only a new sign-in would help.
+    fn token(&self, stale: Option<&str>) -> Result<String>;
+}
 
 /// Where the value of one credential comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -294,7 +302,12 @@ impl ConnectionSpec {
 
     /// Open the connection; `resolve` reads each credential from its source.
     pub fn connect(&self, resolve: &dyn Fn(&CredentialRef) -> Option<String>) -> Result<Box<dyn Broker>> {
-        Ok(Box::new(RestBroker::connect(self, resolve)?))
+        self.connect_with(resolve, None)
+    }
+
+    /// [`Self::connect`] for a mapping with `sign_in`: `tokens` keeps what the sign-in gave.
+    pub fn connect_with(&self, resolve: &dyn Fn(&CredentialRef) -> Option<String>, tokens: Option<Arc<dyn TokenSource>>) -> Result<Box<dyn Broker>> {
+        Ok(Box::new(RestBroker::connect_with(self, resolve, tokens)?))
     }
 
     /// The connection as a settings form shows it: no credential values, only where they come from.
