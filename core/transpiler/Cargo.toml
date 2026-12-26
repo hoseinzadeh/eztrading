@@ -26,5 +26,6 @@ features = [
 # parity tests: run the same strategies in Studio and in the compiled engine
 studio = { path = "../studio" }
 ezt_inference = { package = "inference", path = "../inference" }
+ezt_data = { package = "data", path = "../data" }
 dlopen = { workspace = true }
 serde_json = { workspace = true }

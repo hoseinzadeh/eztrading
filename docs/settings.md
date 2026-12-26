@@ -36,9 +36,36 @@ needs a change.
 | Service cluster | srvman address (`EZT_SRVMAN`), request timeout (20 s), build timeout (300 s), deploy tasks kept (50), subscription length (365 days). Has a **Test** button. |
 | Strategy assistant (in the AI section, with the AI connections) | on/off, AI connection (empty = the default one), model (empty = the connection's), longest answer per turn (16000 tokens), temperature, reasoning effort, timeout (600 s), retries, wait for the connection's rate limit, turns per task, largest strategy, longest description (8000 characters), prompts folder. Applied to the next request. Keys belong to the [AI connections](inference.md), not to this section. |
 | AI connections | The AI providers (provider mappings) and the connections that use them: add, edit, copy, remove and test them, and see each connection's key source, today's usage and cost limit. Keys are entered here and never shown again. See [AI connections](inference.md#the-settings-page). |
+| Trading calendars | The trading hours of each market, for strategies that read `session`. See [below](#trading-calendars). |
 | Compiler | compiler path (`EZT_COMPILER`), standard library folder (`EZT_STDLIB`, `package/libs`), compile timeout (30 s). Restart. |
 
 The defaults are the values that used to be in the code, so an existing setup behaves the same.
+
+## Trading calendars
+
+A strategy can ask where it is in the trading day with
+[`session`](sml-language.md#the-trading-session). The hours are yours to set: Studio comes with
+none. Add a calendar for each market under **Settings → Trading calendars**:
+
+| Field | Example |
+| --- | --- |
+| Time zone | `America/New_York` (summer time is taken care of), `UTC` |
+| Regular hours, one line per day or range of days | `Mon-Fri 09:30-16:00`, or `24 hours` for a market that never closes. Hours that end at or before they start open the evening before: `Mon-Fri 18:00-17:00`. |
+| Closed days | `2026-12-25` |
+| Days with other hours | `2026-12-24 09:30-13:00` |
+| Symbols | The symbols it is for; `*` stands for any text: `*/USD` |
+| Use for symbols that no calendar lists | For the market you trade most |
+
+**Test** shows the next seven days as the strategy will see them. Mistakes are refused when you
+save.
+
+Two files to start from are in [`examples/calendars/`](../examples/calendars/): `us-stocks.json`
+(New York Stock Exchange, closed and half days of 2026 to 2028, as the exchange published them) and
+`around-the-clock.json`. Use **Import JSON**; nothing loads them by itself. For prices from other
+years, add those years' dates, and add new ones as the exchange publishes them.
+
+A bot keeps the calendar it started with, also when it restarts. Changes apply to runs you start
+afterwards.
 
 ## Where settings are kept, and JSON files
 

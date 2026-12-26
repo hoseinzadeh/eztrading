@@ -1,0 +1,48 @@
+{
+  "tests": [
+    {
+      "name": "sells before the close",
+      "bar_size": "15min",
+      "calendar": {"time_zone": "America/New_York", "hours": ["Mon-Fri 09:30-16:00"], "closed": ["2026-11-26"], "special": ["2026-11-27 09:30-13:00"]},
+      "bars": [
+        { "time": "2026-11-25T14:30:00Z", "open": 100, "high": 100, "low": 100, "close": 100 },
+        { "time": "2026-11-25T14:45:00Z", "open": 100, "high": 101, "low": 100, "close": 101 },
+        { "time": "2026-11-25T15:00:00Z", "open": 101, "high": 102, "low": 101, "close": 102 },
+        { "time": "2026-11-25T15:15:00Z", "open": 102, "high": 103, "low": 102, "close": 103 },
+        { "time": "2026-11-25T15:30:00Z", "open": 103, "high": 104, "low": 103, "close": 104 },
+        { "time": "2026-11-25T20:00:00Z", "open": 104, "high": 106, "low": 104, "close": 106 },
+        { "time": "2026-11-25T20:15:00Z", "open": 106, "high": 107, "low": 106, "close": 107 },
+        { "time": "2026-11-25T20:30:00Z", "open": 107, "high": 108, "low": 107, "close": 108 },
+        { "time": "2026-11-25T20:45:00Z", "open": 108, "high": 109, "low": 108, "close": 109 }
+      ],
+      "expect": {"trades": [{"bar": 2, "side": "buy", "price": 102}, {"bar": 7, "side": "sell", "price": 108}], "final_shares": 0}
+    },
+    {
+      "name": "sells earlier on a half day",
+      "bar_size": "15min",
+      "calendar": {"time_zone": "America/New_York", "hours": ["Mon-Fri 09:30-16:00"], "closed": ["2026-11-26"], "special": ["2026-11-27 09:30-13:00"]},
+      "bars": [
+        { "time": "2026-11-27T14:30:00Z", "open": 100, "high": 100, "low": 100, "close": 100 },
+        { "time": "2026-11-27T14:45:00Z", "open": 100, "high": 101, "low": 100, "close": 101 },
+        { "time": "2026-11-27T15:00:00Z", "open": 101, "high": 102, "low": 101, "close": 102 },
+        { "time": "2026-11-27T17:15:00Z", "open": 102, "high": 103, "low": 102, "close": 103 },
+        { "time": "2026-11-27T17:30:00Z", "open": 103, "high": 104, "low": 103, "close": 104 },
+        { "time": "2026-11-27T17:45:00Z", "open": 104, "high": 105, "low": 104, "close": 105 }
+      ],
+      "expect": {"trades": [{"bar": 2, "side": "buy"}, {"bar": 4, "side": "sell", "price": 104}], "final_shares": 0}
+    },
+    {
+      "name": "sells the next morning when the end of the day is missing",
+      "bar_size": "15min",
+      "calendar": {"time_zone": "America/New_York", "hours": ["Mon-Fri 09:30-16:00"], "closed": ["2026-11-26"], "special": ["2026-11-27 09:30-13:00"]},
+      "bars": [
+        { "time": "2026-11-25T15:00:00Z", "open": 100, "high": 100, "low": 100, "close": 100 },
+        { "time": "2026-11-25T15:15:00Z", "open": 100, "high": 101, "low": 100, "close": 101 },
+        { "time": "2026-11-25T15:30:00Z", "open": 101, "high": 102, "low": 101, "close": 102 },
+        { "time": "2026-11-27T14:30:00Z", "open": 102, "high": 103, "low": 102, "close": 103 },
+        { "time": "2026-11-27T14:45:00Z", "open": 103, "high": 104, "low": 103, "close": 104 }
+      ],
+      "expect": {"trades": [{"bar": 2, "side": "buy"}, {"bar": 4, "side": "sell"}], "final_shares": 0}
+    }
+  ]
+}

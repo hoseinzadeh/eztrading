@@ -293,7 +293,8 @@ impl CommandInterface for SrvManCI {
                 .add(Arg::new_str("--set", None))
                 .add(Arg::new_int("--bar", None))
                 .add(Arg::new("--no-ai"))
-                .add(Arg::new_str("--broker", None)),
+                .add(Arg::new_str("--broker", None))
+                .add(Arg::new_str("--calendar", None)),
             |args, term, _| {
                 if let Some((Value::Str(Some(m)), _)) = args.get("") {
                     if let Some((Value::Int(Some(u)), _)) = args.get("--user") {
@@ -327,6 +328,11 @@ impl CommandInterface for SrvManCI {
                                 // --broker name: place real orders on that account of the order server
                                 broker: match args.get("--broker") {
                                     Some((Value::Str(Some(b)), _)) => Some(b.clone()),
+                                    _ => None,
+                                },
+                                // --calendar file.json: the trading hours behind `session`
+                                calendar: match args.get("--calendar") {
+                                    Some((Value::Str(Some(file)), _)) => Some(std::fs::read_to_string(file).map_err(|e| failed!(format!("cannot read {file}: {e}")))?),
                                     _ => None,
                                 },
                                 ..Default::default()

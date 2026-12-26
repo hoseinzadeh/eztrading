@@ -1831,7 +1831,7 @@ function serviceButtons(s, body) {
   const row = el('div', { className: 'row other-ways' });
   if (known) row.append(el('span', { className: 'muted', textContent: 'Something else?' }));
   if (s.types.length) {
-    const add = el('button', { type: 'button', className: known ? 'btn' : 'btn primary', textContent: known ? 'Fill in a form' : 'Add connection' });
+    const add = el('button', { type: 'button', className: known ? 'btn' : 'btn primary', textContent: known ? 'Fill in a form' : s.id === 'calendars' ? 'Add calendar' : 'Add connection' });
     add.addEventListener('click', () => openConnection(s, null));
     row.append(add);
   }

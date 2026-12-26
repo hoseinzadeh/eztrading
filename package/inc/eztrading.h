@@ -40,6 +40,21 @@ namespace sml {
         void end();
     };
 
+    /// A market's trading days, as the host wrote them (`ezt_next_calendar`).
+    struct Calendar {
+        struct Day {
+            std::string date;
+            int64_t midnight = 0, open = 0, close = 0;
+            bool trades() const { return close > open; }
+        };
+        std::vector<Day> days;
+
+        static std::shared_ptr<const Calendar> read(const char *text);
+        /// The session values for a bar of `secs` seconds that starts at `start`, read at its end,
+        /// or at `now` while it is still forming.
+        Session at(int64_t start, double secs, int64_t now) const;
+    };
+
     class machine {
         std::mutex failure_m;
         std::string failure_;
@@ -52,6 +67,7 @@ namespace sml {
         std::atomic_bool ai_stopped_{false};
         std::atomic<double> bar_secs_{0.0};
         std::atomic<unsigned> run_id_{0};
+        std::shared_ptr<const Calendar> calendar_;
         Book book_;
         // What the bot's state was after each process's latest wake (see snapshot.h).
         mutable std::mutex snap_m_;
@@ -111,6 +127,8 @@ namespace sml {
         /// This run's bar size in seconds (0: not set).
         void set_bar_seconds(double seconds) { bar_secs_.store(seconds > 0 ? seconds : 0.0); }
         double bar_seconds() const { return bar_secs_.load(); }
+        /// This run's trading calendar (null: the library-wide one).
+        const std::shared_ptr<const Calendar> &calendar() const { return calendar_; }
         /// The host's number for this run (0: none); its log lines start with `[bot N] `.
         unsigned run_id() const { return run_id_.load(); }
         /// This run's holdings and cash (what `account.buy`/`sell` change).

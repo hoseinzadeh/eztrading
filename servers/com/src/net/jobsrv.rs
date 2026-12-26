@@ -103,6 +103,10 @@ pub struct BotOptions {
     /// account).
     #[serde(default)]
     pub broker: Option<String>,
+    /// The trading calendar behind `session`: a [`ezt_data::Calendar`] as JSON (`None`: a strategy that
+    /// reads `session` stops with an error).
+    #[serde(default)]
+    pub calendar: Option<String>,
 }
 
 impl BotOptions {
@@ -117,7 +121,15 @@ impl BotOptions {
     /// The longest bar a bot may use (one week).
     pub const MAX_BAR_SECONDS: f64 = 7.0 * 86_400.0;
 
+    /// The trading hours of the calendar.
+    pub fn schedule(&self) -> Result<Option<ezt_data::calendar::Schedule>, String> {
+        let Some(text) = &self.calendar else { return Ok(None) };
+        let calendar: ezt_data::Calendar = serde_json::from_str(text).map_err(|e| format!("the trading calendar is not valid: {e}"))?;
+        calendar.schedule().map(Some).map_err(|e| format!("the trading calendar: {e}"))
+    }
+
     pub fn check(&self) -> Result<(), String> {
+        self.schedule()?;
         if let Some(c) = self.capital {
             if !c.is_finite() || c <= 0.0 || c > 1e12 {
                 return Err("the starting capital must be more than 0 and at most 1,000,000,000,000".into());
@@ -245,13 +257,14 @@ mod tests {
     fn bot_options_are_kept_with_the_bot() {
         let mut db = crate::db::open(&crate::db::DbConfig::from_url("sqlite::memory:").unwrap()).unwrap();
         assert_eq!(BotOptions::load(&mut *db, 4).unwrap(), BotOptions::default());
-        let o = BotOptions { bar_seconds: Some(60.0), ai_stopped: true, capital: Some(5000.0), broker: Some("paper".into()) };
+        let o = BotOptions { bar_seconds: Some(60.0), ai_stopped: true, capital: Some(5000.0), broker: Some("paper".into()), calendar: Some(r#"{"time_zone":"UTC","hours":["24 hours"]}"#.into()) };
         o.save(&mut *db, 4).unwrap();
         assert_eq!(BotOptions::load(&mut *db, 4).unwrap(), o);
         assert_eq!(BotOptions::load(&mut *db, 5).unwrap(), BotOptions::default());
         BotOptions::default().save(&mut *db, 4).unwrap();
         assert!(db.config_get(BotOptions::KIND, "4").unwrap().is_none(), "default settings are not stored");
         assert!(BotOptions { bar_seconds: Some(0.5), ..o.clone() }.check().is_err());
+        assert!(BotOptions { calendar: Some(r#"{"time_zone":"UTC","hours":["9 to 5"]}"#.into()), ..o.clone() }.check().unwrap_err().contains("trading hours"));
         assert!(BotOptions { bar_seconds: Some(f64::NAN), ..o.clone() }.check().is_err());
         assert!(o.check().is_ok());
     }

@@ -111,6 +111,7 @@ machine TrendWithStops {
 | Remember a value | `let entry: float;` next to `listen`, outside the states |
 | A setting | `param stop: float = 0.05 as "Stop loss";` |
 | How often to wake | `every 5 min`, `every 1 day`, `every day at 09:30` |
+| Minutes since the market opened, and until it closes | `session.minute`, `session.minutes_left` |
 | A helper | `fn half(x: float) -> float { return x / 2; }` |
 | Print to the log | `printf("%s at %.2f\n", sym, T.close);` |
 
@@ -239,6 +240,24 @@ short bars), give `bars` in place of `prices`:
   close, a time that is not later than the one before) are an error.
 * `fee_bps` and `slippage_bps` charge trading costs, in hundredths of a percent
   of each order's value. Both are 0 if left out. Slippage moves the fill price.
+
+### Tests of a strategy that reads `session`
+
+`session` tells a strategy where it is in the trading day
+([all its values](sml-language.md#the-trading-session)). A test gives the hours itself, in
+`calendar`, and needs `bars`, because closes alone have no dates:
+
+```json
+"calendar": {
+  "time_zone": "America/New_York",
+  "hours": ["Mon-Fri 09:30-16:00"],
+  "closed": ["2026-11-26"],
+  "special": ["2026-11-27 09:30-13:00"]
+}
+```
+
+[`examples/end_of_day.sm`](../examples/end_of_day.sm) sells before the close, and
+[its tests](../examples/end_of_day.test.json) include a half day.
 
 * **In [Strategy Studio](studio.md):** errors show as you type. **Run tests**
   runs the tests, and **Backtest** tries the strategy on real or made-up prices.

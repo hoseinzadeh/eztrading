@@ -78,6 +78,13 @@ impl BarSize {
     }
 
     /// Length in seconds (months count as 30 days).
+    /// The size that lasts this long, in the largest unit that fits.
+    pub fn from_secs(secs: f64) -> Option<Self> {
+        let unit = [Unit::Week, Unit::Day, Unit::Hour, Unit::Minute, Unit::Second].into_iter().find(|u| secs % u.secs() as f64 == 0.0)?;
+        let count = secs / unit.secs() as f64;
+        (count >= 1.0 && count <= u32::MAX as f64).then_some(Self { count: count as u32, unit })
+    }
+
     pub fn secs(&self) -> i64 {
         self.count as i64 * self.unit.secs()
     }
@@ -193,6 +200,14 @@ mod tests {
         assert!(BarSize::parse("1fortnight").is_none());
         assert_eq!(serde_json::to_string(&b("4h")).unwrap(), "\"4h\"");
         assert_eq!(serde_json::from_str::<BarSize>("\"1week\"").unwrap(), b("weekly"));
+    }
+
+    #[test]
+    fn from_a_number_of_seconds() {
+        for size in ["30s", "1min", "15min", "4h", "1day", "1week"] {
+            assert_eq!(BarSize::from_secs(b(size).secs() as f64), Some(b(size)));
+        }
+        assert_eq!((BarSize::from_secs(0.0), BarSize::from_secs(f64::NAN)), (None, None));
     }
 
     #[test]

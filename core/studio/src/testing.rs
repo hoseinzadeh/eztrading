@@ -18,8 +18,9 @@
 
 use crate::market::{self, Bar, Market};
 use crate::model::Strategy;
+use crate::session::Sessions;
 use crate::sim::{self, Backtest, Config};
-use ezt_data::BarSize;
+use ezt_data::{BarSize, Calendar};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -44,6 +45,9 @@ pub struct TestCase {
     /// Length of a bar; a day when left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bar_size: Option<BarSize>,
+    /// The trading hours behind `session`. A test holds its own, so it gives the same result everywhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calendar: Option<Calendar>,
     /// Trading costs in basis points of an order's value, as in a backtest.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub fee_bps: f64,
@@ -106,6 +110,26 @@ impl TestCase {
             (Some(p), None) => Ok(sim::market_from_closes(&self.symbol, p, bar_secs)),
             (None, Some(b)) => Ok(Market::single(&self.symbol, test_bars(b, bar_secs)?, bar_secs)),
         }
+    }
+
+    fn sessions(&self) -> Result<Sessions, String> {
+        let s = Sessions::of(self.calendar.as_ref(), self.bars.is_some(), false)?;
+        match s {
+            // a test cannot use the calendars in Settings
+            Sessions::Unset => Ok(Sessions::Missing("this strategy reads `session`, so the test needs a `calendar`, such as { \"time_zone\": \"Europe/London\", \"hours\": [\"Mon-Fri 08:00-16:30\"] }".into())),
+            s => Ok(s),
+        }
+    }
+
+    /// Gives a captured test the real bars and the calendar in place of closes alone, for a
+    /// strategy that reads `session`. False when the bar size has no name in a test.
+    pub fn keep_dates(&mut self, bars: &[Bar], bar_secs: f64, calendar: Calendar) -> bool {
+        let Some(size) = BarSize::from_secs(bar_secs) else { return false };
+        self.prices = None;
+        self.bars = Some(bars.iter().map(|b| TestBar { time: b.label.clone(), open: b.open, high: b.high, low: b.low, close: b.close, volume: b.volume }).collect());
+        self.bar_size = Some(size);
+        self.calendar = Some(calendar);
+        true
     }
 }
 
@@ -218,7 +242,7 @@ pub fn parse_tests_limited(text: &str, max_tests: usize) -> Result<TestFile, Str
         return Err(format!("at most {max_tests} tests are supported"));
     }
     for t in &file.tests {
-        t.market().map_err(|e| format!("test `{}`: {e}", t.name))?;
+        t.market().and(t.sessions().map(|_| ())).map_err(|e| format!("test `{}`: {e}", t.name))?;
     }
     Ok(file)
 }
@@ -233,7 +257,11 @@ fn run_one(strategy: &Strategy, t: &TestCase) -> TestResult {
         Ok(m) => m,
         Err(e) => return failed(e),
     };
-    let cfg = Config { machine: t.machine.clone(), params: t.params.clone(), fee_bps: t.fee_bps, slippage_bps: t.slippage_bps, options: t.options.clone().unwrap_or_default(), ..Default::default() };
+    let session = match t.sessions() {
+        Ok(s) => s,
+        Err(e) => return failed(e),
+    };
+    let cfg = Config { session, machine: t.machine.clone(), params: t.params.clone(), fee_bps: t.fee_bps, slippage_bps: t.slippage_bps, options: t.options.clone().unwrap_or_default(), ..Default::default() };
     let ai: Option<Box<dyn ezt_inference::Inference>> = if t.ai_answers.is_empty() {
         None
     } else {
@@ -333,6 +361,7 @@ pub fn golden(name: &str, symbol: &str, prices: Vec<f64>, params: BTreeMap<Strin
         prices: Some(prices),
         bars: None,
         bar_size: None,
+        calendar: None,
         fee_bps: 0.0,
         slippage_bps: 0.0,
         params,
@@ -395,6 +424,34 @@ mod tests {
         let r = run(GOOD);
         assert!(r[0].passed, "{:?}", r[0]);
         assert_eq!(r[0].trades, 2);
+    }
+
+    const DAY_END: &str = include_str!("../../../examples/end_of_day.sm");
+
+    #[test]
+    fn the_end_of_day_example_passes_its_tests() {
+        let s = parse(DAY_END).unwrap();
+        assert_eq!(crate::analyze::analyze(&s).into_iter().map(|d| d.message).collect::<Vec<_>>(), Vec::<String>::new());
+        let results = run_tests(&s, &parse_tests(include_str!("../../../examples/end_of_day.test.json")).unwrap());
+        assert_eq!(results.len(), 3);
+        for r in results {
+            assert!(r.passed, "{}: {:?} {:?}", r.name, r.error, r.failures);
+        }
+    }
+
+    #[test]
+    fn a_session_needs_real_dates_and_a_calendar() {
+        let run = |rest: &str| {
+            let r = run_tests(&parse(DAY_END).unwrap(), &parse_tests(&format!(r#"{{"tests":[{{"name":"x",{rest},"expect":{{"max_trades":0}}}}]}}"#)).unwrap());
+            r[0].error.clone().unwrap_or_default()
+        };
+        let calendar = r#""calendar":{"time_zone":"UTC","hours":["24 hours"]}"#;
+        let bars = r#""bars":[{"time":"2026-12-14","open":1,"high":1,"low":1,"close":1},{"time":"2026-12-15","open":1,"high":1,"low":1,"close":1}]"#;
+        assert!(run(&format!(r#""prices":[1,2,3],{calendar}"#)).contains("real dates and times"), "{}", run(&format!(r#""prices":[1,2,3],{calendar}"#)));
+        assert!(run(bars).contains("the test needs a `calendar`"), "{}", run(bars));
+        assert_eq!(run(&format!("{bars},{calendar}")), "");
+        let wrong = parse_tests(r#"{"tests":[{"name":"x","prices":[1],"calendar":{"time_zone":"Mars","hours":["24 hours"]},"expect":{}}]}"#);
+        assert!(wrong.unwrap_err().contains("not a time zone"));
     }
 
     #[test]

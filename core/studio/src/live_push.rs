@@ -341,6 +341,7 @@ mod tests {
             execution: Execution::Simulated,
             paper: false,
             warmup_bars: None,
+            calendar: None,
         }
     }
 

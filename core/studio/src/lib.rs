@@ -24,6 +24,7 @@ pub mod passkeys;
 pub mod options_view;
 pub mod paper;
 pub mod server;
+pub mod session;
 pub mod settings;
 pub mod sign_in;
 pub mod sim;

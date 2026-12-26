@@ -20,6 +20,7 @@ use crate::market::{self, Generator, Market};
 use crate::model::{self, Diagnostic, Severity};
 use crate::sim::{self, Config};
 use crate::config;
+use crate::session;
 use crate::settings::{Settings, SettingsError};
 use crate::testing;
 use actix_web::http::header;
@@ -636,6 +637,9 @@ struct BacktestReq {
     /// Where the strategy's `news()` comes from (none: there is no news).
     #[serde(default)]
     news: Option<BacktestNews>,
+    /// The trading calendar behind `session`, by its name in Settings (left out: the one for the symbol).
+    #[serde(default)]
+    calendar: Option<String>,
     /// How the simulated account lists and prices options.
     #[serde(default)]
     options: ezt_broker::options::SimulatedOptions,
@@ -884,7 +888,23 @@ fn backtest_value(st: &AppState, req: BacktestReq) -> Value {
         financials = Some(Arc::new(all));
     }
     let costs = st.live.simulated_costs();
-    let cfg = Config { machine: req.machine.clone(), params: req.params.clone(), initial_cash: req.initial_cash, fee_bps: req.fee_bps.unwrap_or(costs.fee_bps), slippage_bps: req.slippage_bps.unwrap_or(costs.slippage_bps), detail: Arc::new(detail), news, financials, options: req.options.clone(), ..Default::default() };
+    let mut calendar = None;
+    if session::used_by(&strategy, req.machine.as_deref()) || req.calendar.is_some() {
+        match session::Calendars::read(&st.settings).choose(req.calendar.as_deref(), &symbol) {
+            Ok(c) => calendar = c,
+            Err(e) => return fail(e),
+        }
+    }
+    let real_dates = match &req.data {
+        DataSpec::Generate { .. } => false,
+        DataSpec::Csv { csv, .. } => market::csv_has_dates(csv),
+        DataSpec::Provider(_) => true,
+    };
+    let session = match session::Sessions::of(calendar.as_ref(), real_dates, false) {
+        Ok(s) => s,
+        Err(e) => return fail(e),
+    };
+    let cfg = Config { session, machine: req.machine.clone(), params: req.params.clone(), initial_cash: req.initial_cash, fee_bps: req.fee_bps.unwrap_or(costs.fee_bps), slippage_bps: req.slippage_bps.unwrap_or(costs.slippage_bps), detail: Arc::new(detail), news, financials, options: req.options.clone(), ..Default::default() };
     match sim::backtest_with_ai(&strategy, &market, &cfg, ai) {
         Err(e) => json!({ "ok": false, "error": { "line": e.line, "bar": e.bar, "message": e.message } }),
         Ok(mut b) => {
@@ -896,9 +916,15 @@ fn backtest_value(st: &AppState, req: BacktestReq) -> Value {
             let golden = single.then(|| {
                 let mut t = testing::golden("captured from backtest", &symbol, prices, req.params.clone(), req.machine.clone(), &b);
                 (t.fee_bps, t.slippage_bps) = (cfg.fee_bps, cfg.slippage_bps);
-                t
-            });
+                match &calendar {
+                    Some(c) => t.keep_dates(market.series[&symbol].as_slice(), bar_seconds, c.clone()).then_some(t),
+                    None => Some(t),
+                }
+            }).flatten();
             let mut out = json!({ "ok": true, "backtest": b, "golden": golden });
+            if let Some(c) = &calendar {
+                out["calendar"] = json!(c.name);
+            }
             if !data_info.is_null() {
                 out["data"] = data_info;
             }
@@ -1606,7 +1632,8 @@ async fn cluster_status(state: web::Data<AppState>, req: HttpRequest) -> ApiResu
 }
 
 async fn cluster_deploy(state: web::Data<AppState>, req: HttpRequest, body: web::Json<crate::cluster::DeployRequest>) -> ApiResult {
-    let request = cluster_viewer(&state, &req).await?.restrict(body.into_inner());
+    let mut request = cluster_viewer(&state, &req).await?.restrict(body.into_inner());
+    request.choose_calendar(&session::Calendars::read(&state.settings)).map_err(ApiError::bad)?;
     let c = state.cluster.clone();
     let id = web::block(move || c.deploy(request)).await.map_err(|e| ApiError::internal(e.to_string()))?.map_err(ApiError::bad)?;
     Ok(HttpResponse::Ok().json(json!({ "task": id })))
@@ -2801,6 +2828,39 @@ mod tests {
         assert_eq!(r["ok"], true, "{r}");
         assert_eq!(r["backtest"]["bars"][1]["label"], "2024-01-02");
         assert_eq!(r["backtest"]["trades"][0]["side"], "buy");
+    }
+
+    #[actix_web::test]
+    async fn a_backtest_uses_the_calendar_of_its_symbol() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path());
+        let app = app!(st);
+        let src = include_str!("../../../examples/end_of_day.sm");
+        let csv = "date,close\n2026-11-27T14:30:00Z,100\n2026-11-27T14:45:00Z,101\n2026-11-27T15:00:00Z,102\n2026-11-27T17:15:00Z,103\n2026-11-27T17:30:00Z,104\n2026-11-27T17:45:00Z,105\n";
+        let ask = |csv: &str, calendar: Value| json!({"source": src, "bar_seconds": 900, "calendar": calendar, "data": {"kind": "csv", "symbol": "XYZ", "csv": csv}});
+        let error = |r: &Value| r["error"]["message"].as_str().unwrap_or_default().to_owned();
+        let r: Value = atest::call_and_read_body_json(&app, post("/api/backtest", ask(csv, Value::Null)).to_request()).await;
+        assert!(r["ok"] == false && error(&r).contains("Trading calendars"), "{r}");
+
+        for file in [include_str!("../../../examples/calendars/us-stocks.json"), include_str!("../../../examples/calendars/around-the-clock.json")] {
+            st.settings.import(&serde_json::from_str(file).unwrap()).unwrap();
+        }
+        let r: Value = atest::call_and_read_body_json(&app, post("/api/backtest", ask(csv, Value::Null)).to_request()).await;
+        assert_eq!((&r["ok"], &r["calendar"]), (&json!(true), &json!("us-stocks")), "{r}");
+        let bars: Vec<_> = r["backtest"]["trades"].as_array().unwrap().iter().map(|t| t["bar"].clone()).collect();
+        assert_eq!(bars, [2, 4], "sold before the early close");
+        // the test made from it keeps the dates and the calendar, so it passes by itself
+        let golden = json!({"tests": [r["golden"].clone()]}).to_string();
+        let t: Value = atest::call_and_read_body_json(&app, post("/api/test", json!({"source": src, "tests": golden})).to_request()).await;
+        assert_eq!((&t["passed"], &t["failed"]), (&json!(1), &json!(0)), "{t}");
+
+        // another calendar by name, a name that is not there, and prices with no dates
+        let r: Value = atest::call_and_read_body_json(&app, post("/api/backtest", ask(csv, json!("around-the-clock"))).to_request()).await;
+        assert_eq!(r["calendar"], "around-the-clock", "{r}");
+        let r: Value = atest::call_and_read_body_json(&app, post("/api/backtest", ask(csv, json!("nowhere"))).to_request()).await;
+        assert!(error(&r).contains("nowhere") && error(&r).contains("us-stocks"), "{r}");
+        let r: Value = atest::call_and_read_body_json(&app, post("/api/backtest", ask("close\n1\n2\n3\n", Value::Null)).to_request()).await;
+        assert!(r["ok"] == false && error(&r).contains("real dates and times"), "{r}");
     }
 
     #[actix_web::test]

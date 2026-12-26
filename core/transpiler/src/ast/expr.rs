@@ -254,6 +254,9 @@ impl Compile for Expr {
             Infix(lhs, op, rhs) => {
                 if let Expr::Opr(op) = op.as_ref() {
                     if op.as_str() == "." || op.as_str() == "->" {
+                        if op.as_str() == "." && matches!(lhs.as_ref(), Expr::Ident(name, None) if name.as_str() == SESSION) {
+                            return lines << "sml::session()." << rhs.header();
+                        }
                         // "abc".upper(): text methods live on sml::Text
                         lines << text_operand(lhs) << op << rhs.header()
                     } else if op.as_str() == "::" {
@@ -506,6 +509,9 @@ pub const STDLIB: &[&str] = &[
     "printf", "abs", "min", "max", "sqrt", "pow", "ln", "log", "log10", "exp", "floor", "ceil", "round", "div", "clamp", "sign",
     "len", "str", "num", "format", "sum", "mean", "bar_index", "crosses_above", "crosses_below", "is_nan",
 ];
+
+/// The trading session, unless the strategy has something else of that name.
+pub const SESSION: &str = "session";
 
 /// Indicators a ticker offers (`Tickers[sym].sma(20)`).
 pub const INDICATORS: &[&str] = &["sma", "ema", "rsi", "stddev", "highest", "lowest", "atr", "change", "pct_change"];

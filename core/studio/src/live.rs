@@ -25,7 +25,9 @@ use crate::market::Bar;
 use crate::model::{self, Severity};
 use crate::paper::{self, PaperResults};
 use crate::sim::{Clock, Config, Costs, Engine, PositionInfo, ProcessInfo, Risk, SimError, Stats, StepReport, Timeline, Trade};
+use crate::session::{self, Calendars, Sessions};
 use ezt_broker as bk;
+use ezt_data::Calendar;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{File, OpenOptions};
@@ -216,6 +218,10 @@ pub struct DeployRequest {
     /// (a 50-day average) work from the start. Only for a market-data feed with a bar size.
     #[serde(default)]
     pub warmup_bars: Option<usize>,
+    /// The trading calendar behind `session`, by its name in Settings (left out: the one for the
+    /// first symbol).
+    #[serde(default)]
+    pub calendar: Option<String>,
 }
 
 impl DeployRequest {
@@ -244,6 +250,12 @@ fn yes() -> bool {
     true
 }
 
+/// `session` for a deployment. A calendar that cannot be read is reported by the engine, like one
+/// that is missing.
+fn sessions(calendar: Option<&Calendar>, feed: &FeedSpec) -> Sessions {
+    Sessions::of(calendar, feed.real_dates(), feed.is_quotes()).unwrap_or_else(Sessions::Missing)
+}
+
 fn engine_config(stored: &Stored) -> Config {
     Config { detail: Default::default(), news: None, financials: None,
         machine: stored.machine.clone(),
@@ -253,6 +265,7 @@ fn engine_config(stored: &Stored) -> Config {
         slippage_bps: stored.slippage_bps,
         risk: stored.initial_risk.clone(),
         options: stored.options.clone(),
+        session: sessions(stored.calendar.as_ref(), &stored.feed),
         client_prefix: Some(stored.id.clone()),
     }
 }
@@ -358,6 +371,9 @@ struct Stored {
     max_drawdown_pct: Option<f64>,
     #[serde(default)]
     options: bk::options::SimulatedOptions,
+    /// The trading calendar as it was at the start, so that a restart gives the same results.
+    #[serde(default)]
+    calendar: Option<Calendar>,
     #[serde(default)]
     execution: Execution,
     /// A paper run (see [`DeployRequest::paper`]).
@@ -569,6 +585,7 @@ pub struct Manager {
     data: Arc<ezt_data::Registry>,
     inference: Arc<ezt_inference::Registry>,
     limits: SharedLimits,
+    calendars: Mutex<Calendars>,
     /// The account's notification channels.
     notifier: Arc<crate::notify::Notifier>,
     simulated_costs: std::sync::RwLock<SimulatedCosts>,
@@ -662,6 +679,7 @@ impl Manager {
             inference,
             limits: Arc::new(std::sync::RwLock::new(limits)),
             simulated_costs: std::sync::RwLock::default(),
+            calendars: Default::default(),
             results: Arc::new(OnceLock::new()),
             paper_only: AtomicBool::new(false),
         });
@@ -742,6 +760,11 @@ impl Manager {
     }
 
     /// Applies new limits to the manager and every deployment.
+    /// The trading calendars that new deployments choose from.
+    pub fn set_calendars(&self, calendars: Calendars) {
+        *lock(&self.calendars) = calendars;
+    }
+
     pub fn set_limits(&self, limits: LiveLimits) {
         *self.limits.write().unwrap_or_else(|p| p.into_inner()) = limits;
     }
@@ -815,6 +838,12 @@ impl Manager {
                 paper::check_sandbox(&spec).map_err(LiveError::Invalid)?;
             }
         }
+        let calendar = if req.calendar.is_some() || session::used_by(&strategy, req.machine.as_deref()) {
+            let symbols = req.feed.symbols();
+            lock(&self.calendars).choose(req.calendar.as_deref(), symbols.first().map_or("", |s| s)).map_err(LiveError::Invalid)?
+        } else {
+            None
+        };
         let bar_seconds = req.bar_seconds.unwrap_or_else(|| req.feed.default_bar_seconds());
         let mut feed = feed::open_any(&req.feed, bar_seconds, Some(&self.brokers), Some(&self.data)).map_err(LiveError::Invalid)?;
         let wanted = req.warmup_bars.unwrap_or(0);
@@ -869,7 +898,7 @@ impl Manager {
             let sink = call_sink(&dir).map_err(LiveError::Internal)?;
             trading = Some(self.brokers.trading(broker, effective, sink, vec![], bk::ReplayGate::opened()).map_err(LiveError::Invalid)?);
         }
-        let cfg = Config { detail: Default::default(), news: None, financials: None, machine: req.machine.clone(), params: req.params.clone(), initial_cash, fee_bps, slippage_bps, risk: risk.clone(), options: req.options.clone(), client_prefix: Some(id.clone()) };
+        let cfg = Config { detail: Default::default(), news: None, financials: None, machine: req.machine.clone(), params: req.params.clone(), initial_cash, fee_bps, slippage_bps, risk: risk.clone(), options: req.options.clone(), session: sessions(calendar.as_ref(), &req.feed), client_prefix: Some(id.clone()) };
         let strategy = Arc::new(strategy);
         let engine = match trading {
             Some(b) => Engine::with_broker(strategy, &req.feed.symbols(), bar_seconds, &cfg, b),
@@ -906,6 +935,7 @@ impl Manager {
             initial_risk: risk,
             max_drawdown_pct: req.max_drawdown_pct,
             options: req.options,
+            calendar,
             execution,
             paper,
             created_ms: now_ms(),
@@ -1707,6 +1737,7 @@ mod tests {
             execution: Execution::Simulated,
             paper: false,
             warmup_bars: None,
+            calendar: None,
         }
     }
 
@@ -1972,6 +2003,46 @@ mod tests {
         assert_eq!(first.events.last().unwrap().seq, first.last_seq.min(first.events.last().unwrap().seq));
         let all = dep.detail(&Cursor { after_seq: Some(0), ..Default::default() });
         assert!(all.events.len() > INITIAL_EVENTS, "paging forward from 0 returns everything");
+        m.shutdown();
+    }
+
+    #[test]
+    fn a_deployment_keeps_the_calendar_it_started_with() {
+        const HOURS: &str = r#"machine M { param sym: Symbol = "TEST"; init { launch (p, A); } process p { listen Tickers[sym]; state A: goto A { printf("%s %d %d", session.date, session.minute, session.minutes_left); } } }"#;
+        let calendars = |hours: &str| {
+            let s = crate::settings::Settings::in_memory(Arc::new(|_| None));
+            crate::session::register(&s);
+            s.add_connection(crate::session::SECTION, "floor", "calendar", serde_json::json!({ "time_zone": "Europe/London", "hours": [hours], "default": true }).as_object().unwrap()).unwrap();
+            Calendars::read(&s)
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let m = Manager::open(dir.path()).unwrap();
+        // Two half hours from the middle of a session, with one missing between them.
+        let csv = "date,close\n2026-07-01T10:00:00Z,10\n2026-07-01T11:00:00Z,11\n";
+        let ask = || {
+            let mut r = request(HOURS, FeedSpec::Replay { symbol: "TEST".into(), data: ReplayData::Csv { csv: csv.into() }, tick_ms: 20 });
+            r.params = Default::default();
+            r.bar_seconds = Some(1800.0);
+            r
+        };
+        let e = m.deploy(ask()).unwrap_err().to_string();
+        assert!(e.contains("Trading calendars"), "{e}");
+        m.set_calendars(calendars("Mon-Fri 08:00-16:30"));
+        let mut wrong = ask();
+        wrong.calendar = Some("nowhere".into());
+        assert!(m.deploy(wrong).unwrap_err().to_string().contains("nowhere"));
+        let s = m.deploy(ask()).unwrap();
+        let lines = |d: &Deployment| d.detail(&Cursor::default()).events.into_iter().map(|e| e.message).filter(|t| t.contains("2026-07-01 ")).collect::<Vec<_>>();
+        let dep = m.get(&s.id).unwrap();
+        wait_until("two bars", || lines(&dep).len() >= 2);
+        let before = lines(&dep);
+        assert!(before[0].contains("2026-07-01 210 300") && before[1].contains("2026-07-01 270 240"), "{before:?}");
+        m.shutdown();
+        drop((dep, m));
+        // Changed hours are for new deployments: this one gives the same results after a restart.
+        let m = Manager::open(dir.path()).unwrap();
+        m.set_calendars(calendars("Mon-Fri 09:00-12:00"));
+        assert_eq!(lines(&m.get(&s.id).unwrap()), before);
         m.shutdown();
     }
 

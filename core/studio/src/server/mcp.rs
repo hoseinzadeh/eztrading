@@ -91,6 +91,7 @@ fn run_input() -> Value {
             "initial_cash": { "type": "number", "description": "Simulated money to start with (default 100000)." },
             "fee_bps": { "type": "number", "minimum": 0, "description": "Fee per trade in hundredths of a percent (default: the person's own setting, which starts at 0)." },
             "slippage_bps": { "type": "number", "minimum": 0, "description": "How much worse than the price market and stop orders fill, in hundredths of a percent (default: the person's own setting, which starts at 0). Real trading always has some, so try a result with 1 to 10 before believing it." },
+            "calendar": { "type": "string", "description": "Name of the trading calendar behind `session`, from Studio's Settings (default: the one set up for the symbol)." },
         }),
     )
 }
@@ -137,7 +138,7 @@ const TOOLS: &[Tool] = &[
         about: "Runs the tests of a strategy. The guide says how to write them.",
         effect: Effect::Reads,
         bots: false,
-        input: || with(strategy_input(), json!({ "tests": { "type": "string", "description": "The text of a .test.json file. A test has `prices` (closes) or `bars` (time, open, high, low, close), and can set `fee_bps` and `slippage_bps`. Leave it out to use the tests saved beside `strategy`." } })),
+        input: || with(strategy_input(), json!({ "tests": { "type": "string", "description": "The text of a .test.json file. A test has `prices` (closes) or `bars` (time, open, high, low, close), and can set `fee_bps`, `slippage_bps` and, for `session`, a `calendar`. Leave it out to use the tests saved beside `strategy`." } })),
         required: &[],
     },
     Tool {
@@ -400,6 +401,7 @@ struct Run {
     initial_cash: Option<f64>,
     fee_bps: Option<f64>,
     slippage_bps: Option<f64>,
+    calendar: Option<String>,
     // backtest
     bars: Option<usize>,
     start: Option<String>,
@@ -563,7 +565,7 @@ async fn backtest(state: &web::Data<AppState>, r: Run) -> Answer {
         }
         None => json!({ "kind": "generate", "symbol": symbol, "generator": r.generated_prices.unwrap_or_else(|| json!({})) }),
     };
-    let request = given(json!({ "source": source, "machine": r.machine, "params": r.params, "data": data, "initial_cash": r.initial_cash, "fee_bps": r.fee_bps, "slippage_bps": r.slippage_bps }));
+    let request = given(json!({ "source": source, "machine": r.machine, "params": r.params, "data": data, "initial_cash": r.initial_cash, "fee_bps": r.fee_bps, "slippage_bps": r.slippage_bps, "calendar": r.calendar }));
     let v = json_of(run_backtest(state.clone(), web::Json(args(request)?)).await).await?;
     if v["ok"] != json!(true) {
         return Err(text(&v["error"])?);
@@ -576,6 +578,7 @@ async fn backtest(state: &web::Data<AppState>, r: Run) -> Answer {
         "to": bars.last().map(|x| &x["label"]),
         "symbols": b["symbols"],
         "machine": b["machine"],
+        "calendar": v["calendar"],
         "stats": b["stats"],
         "trades": ends(&b["trades"]),
         "final_states": b["final_states"],
@@ -654,6 +657,7 @@ async fn start(state: &web::Data<AppState>, r: Run) -> Answer {
         "fee_bps": r.fee_bps,
         "slippage_bps": r.slippage_bps,
         "warmup_bars": r.warmup_bars,
+        "calendar": r.calendar,
         "max_drawdown_pct": r.max_drawdown_pct,
         "max_position_value": r.max_position_value,
         "execution": { "kind": "simulated" },
@@ -755,6 +759,13 @@ mod tests {
         assert!(tool!("backtest", json!({ "strategy": "mine.sm", "provider": "none" })).1);
         assert!(tool!("run_tests", json!({ "strategy": "mine.sm" })).0.as_str().unwrap().contains("no saved tests"));
         assert_eq!(tool!("list_data_providers", json!({})).0["providers"], json!([]));
+
+        // A strategy that reads `session` needs a trading calendar from Settings and real dates.
+        let hours = "machine H { param sym: Symbol; init { launch (p, A); } process p { listen Tickers[sym]; state A: goto B on session.is_open; state B; } }";
+        for (calendar, why) in [(json!(null), "real dates and times"), (json!("nowhere"), "no trading calendar named")] {
+            let (v, failed) = tool!("backtest", json!({ "source": hours, "calendar": calendar }));
+            assert!(failed && v.to_string().contains(why), "{v}");
+        }
 
         // A bot trades simulated money, and can be paused and stopped again.
         let (bot, failed) = tool!("start_bot", json!({ "name": "Try", "strategy": "mine.sm", "generated_prices": { "kind": "sine" }, "max_drawdown_pct": 20, "slippage_bps": 3 }));

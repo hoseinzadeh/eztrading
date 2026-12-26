@@ -17,6 +17,7 @@ pub fn analyze(s: &Strategy) -> Vec<Diagnostic> {
         machine(m, &mut out);
         calls(s, m, &mut out);
         members(s, m, &mut out);
+        crate::session::check(s, m, &mut out);
     }
     loops(s, &mut out);
     out.sort_by_key(|d| (d.line, d.col));

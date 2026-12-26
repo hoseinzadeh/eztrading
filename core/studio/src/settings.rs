@@ -501,6 +501,8 @@ pub struct TestStep {
 /// Checks that a connection works (reaches the server, the key is accepted, ...).
 /// Runs on a blocking thread; it must not print or return secret values.
 pub type Tester = Arc<dyn Fn(&Resolved) -> Vec<TestStep> + Send + Sync>;
+/// Finds a mistake in a connection that its fields do not show one by one.
+pub type Check = Arc<dyn Fn(&Resolved) -> Result<(), String> + Send + Sync>;
 /// Called after a section was saved.
 pub type Listener = Arc<dyn Fn(&Settings) + Send + Sync>;
 
@@ -707,6 +709,7 @@ pub struct Settings {
     store: Option<Box<dyn SettingsStore>>,
     sections: RwLock<Vec<Section>>,
     testers: RwLock<HashMap<(String, String), Tester>>,
+    checks: RwLock<HashMap<String, Check>>,
     listeners: RwLock<Vec<(String, Listener)>>,
     data: Mutex<Data>,
     overrides: Mutex<BTreeMap<(String, String), (Value, String)>>,
@@ -744,6 +747,7 @@ impl Settings {
             store,
             sections: RwLock::new(vec![]),
             testers: RwLock::new(HashMap::new()),
+            checks: RwLock::new(HashMap::new()),
             listeners: RwLock::new(vec![]),
             data: Mutex::new(data),
             overrides: Mutex::new(BTreeMap::new()),
@@ -801,6 +805,17 @@ impl Settings {
             }
         }
         self.testers.write().unwrap_or_else(|p| p.into_inner()).insert((section_id.into(), conn_type.into()), tester);
+    }
+
+    /// Refuses a connection of this section that `check` finds a mistake in, beyond what its
+    /// fields check one by one.
+    pub fn register_check(&self, section_id: &str, check: Check) {
+        self.checks.write().unwrap_or_else(|p| p.into_inner()).insert(section_id.into(), check);
+    }
+
+    fn check_connection(&self, sec: &Section, conn: &StoredConn, data: &Data) -> Res<()> {
+        let check = self.checks.read().unwrap_or_else(|p| p.into_inner()).get(&sec.id).cloned();
+        check.map_or(Ok(()), |c| c(&self.resolve_conn(sec, conn, data)).map_err(SettingsError::Invalid))
     }
 
     /// Calls `f` after the section is saved (also after a connection is added, changed or removed).
@@ -1076,6 +1091,7 @@ impl Settings {
         secrets.clear();
         apply(&fields, values, &mut conn.values, secrets)?;
         check_required(&fields, &conn.values, secrets)?;
+        self.check_connection(&sec, &conn, &next)?;
         next.connections.entry(section.into()).or_default().push(conn);
         self.save(&next)?;
         *data = next;
@@ -1119,8 +1135,9 @@ impl Settings {
             }
         }
         check_required(&fields, &conn.values, &secrets)?;
-        list[idx] = conn;
+        list[idx] = conn.clone();
         next.secrets.insert(format!("{section}/{new_name}"), secrets);
+        self.check_connection(&sec, &conn, &next)?;
         self.save(&next)?;
         *data = next;
         drop(data);
