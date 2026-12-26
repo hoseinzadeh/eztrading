@@ -108,7 +108,8 @@
         "open_orders": {
           "path": "/v2/orders",
           "query": {
-            "status": "open"
+            "status": "open",
+            "limit": "500"
           }
         },
         "order_by_client_id": {
@@ -152,7 +153,9 @@
           "expired": "expired",
           "rejected": "rejected",
           "suspended": "rejected",
-          "stopped": "rejected"
+          "stopped": "open",
+          "calculated": "open",
+          "pending_review": "open"
         },
         "client_id": {
           "charset": "any",
@@ -160,7 +163,8 @@
         },
         "order_id": {
           "charset": "alnum_dash"
-        }
+        },
+        "price_decimals": 2
       }
     },
     {

@@ -128,6 +128,13 @@ mapping gives the address, the headers and the request body with placeholders
 and `{{key}}`, which is allowed only in headers), and the dotted paths of the
 answer, token counts and error message in the reply.
 
+In a reply path, a number picks one item of a list and `*` picks the first item
+that has the rest of the path: `content.*.text` finds the answer also when a
+model puts its thinking before it, where `content.0.text` would find nothing. A
+token count may add paths up with `+`, for services that count thinking apart
+from the answer
+(`usageMetadata.candidatesTokenCount+usageMetadata.thoughtsTokenCount`).
+
 ### A mapping's own fields
 
 A service may take settings that every connection should choose, such as
@@ -163,7 +170,7 @@ somewhere.
 
 ## The strategy-writing assistant
 
-The assistant in Studio's AI tab and the `ezt-agent` command use the same
+The assistant in Studio's Assistant tab and the `ezt-agent` command use the same
 connections. They need a mapping with a `chat` section (all the example ones have
 one), share the connection's key, address and rate and cost limits, and wait up
 to `rate_wait_secs` for a free slot when the per-minute limit is reached. The
@@ -182,6 +189,10 @@ account kept as files before are moved in when it is opened (the files are
 kept as `*.moved`), and removing an account removes its connections and keys.
 The section lists:
 
+* **Service buttons**: Claude, OpenAI, Gemini, DeepSeek and others. A press
+  opens the connection form with that service's setup and short steps; nothing
+  is saved until you press **Save**. See
+  [One-click services](studio.md#one-click-services).
 * **Connections**: provider, model, server, where the key comes from, whether
   it is ready, today's usage and the daily cost limit, with **Test**, **Edit**
   and **Remove**. **Add connection** opens a form built from the provider's
@@ -193,7 +204,8 @@ The section lists:
   override, reasoning effort, timeouts, turns per task and size limits, with
   **Save**.
 * **Providers**: the mappings, with **Edit**, **Copy** and **Remove** (a
-  mapping in use can't be removed), **Add provider** and **Import JSON…**. The
+  mapping in use can't be removed) and **Add provider**, folded under
+  *Advanced*. **Import a connection file…** is next to the connections. The
   provider form has the name, address, path, key environment variable and
   description, and the whole mapping as JSON under *Advanced*.
 
@@ -201,9 +213,11 @@ The section lists:
 
 `examples/deepseek-connection.json` holds a `deepseek` provider and a
 `DeepSeek` connection (model `deepseek-flash`, with daily limits and prices).
-It has no key in it.
+It has no key in it. The **DeepSeek** button in **Settings → AI** uses this same
+file: press it, paste your key, press **Test**, then **Save**. To import the
+file by hand:
 
-1. Under Providers, press **Import JSON…** and choose the file.
+1. In **Settings → AI**, press **Import a connection file…** and choose the file.
 2. The `DeepSeek` connection shows *not ready*: press **Edit** on it, paste
    your DeepSeek API key, press **Test**, then **Save**. On a server, the
    `DEEPSEEK_API_KEY` environment variable works too.

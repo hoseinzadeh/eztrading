@@ -1,0 +1,25 @@
+{
+  "id": "amazon-rds",
+  "group": "database",
+  "name": "Amazon RDS",
+  "about": "PostgreSQL on AWS",
+  "page": {
+    "label": "Open the RDS console",
+    "url": "https://console.aws.amazon.com/rds/"
+  },
+  "steps": [
+    "Make a PostgreSQL database in RDS. Let this server's address in through its security group.",
+    "Copy the endpoint into Host, and enter the user and password.",
+    "Download Amazon's certificate bundle for RDS. Start Studio with SSL_CERT_FILE set to that file.",
+    "Press Test, then Save."
+  ],
+  "fields": [
+    "host",
+    "port",
+    "database",
+    "user",
+    "password",
+    "tls",
+    "init_schema"
+  ]
+}

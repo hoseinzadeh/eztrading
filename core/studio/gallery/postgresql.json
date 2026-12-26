@@ -1,0 +1,23 @@
+{
+  "id": "postgresql",
+  "group": "database",
+  "name": "PostgreSQL",
+  "about": "Your own server",
+  "page": {
+    "label": "Open PostgreSQL's download page",
+    "url": "https://www.postgresql.org/download/"
+  },
+  "steps": [
+    "On the database server, make a database and a user that owns it.",
+    "Enter the address, user and password below, press Test, then Save."
+  ],
+  "fields": [
+    "host",
+    "port",
+    "database",
+    "user",
+    "password",
+    "tls",
+    "init_schema"
+  ]
+}

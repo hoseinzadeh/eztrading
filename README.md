@@ -33,7 +33,8 @@ machine Threshold {
 }
 ```
 
-Full file: [`examples/threshold.sm`](examples/threshold.sm).
+Full file: [`examples/threshold.sm`](examples/threshold.sm). To read and write SML yourself, or to
+teach it to an AI agent, see [SML in five minutes](docs/sml-guide.md).
 
 ## Quick start
 
@@ -54,7 +55,9 @@ cargo run -p agent -- generate "Buy AAPL after two consecutive down days, \
   --provider openai-chat --model <model-id> -o my_strategy.sm
 ```
 
-`ezt-agent` is documented in [docs/agent.md](docs/agent.md).
+`ezt-agent` is documented in [docs/agent.md](docs/agent.md). You can also let Claude, ChatGPT or
+another AI app write, test and practise strategies in your Studio over MCP:
+[docs/ai-apps.md](docs/ai-apps.md).
 
 ### Strategy Studio
 
@@ -102,7 +105,8 @@ follow its results for weeks, see [docs/paper-trading.md](docs/paper-trading.md)
 | `examples/`, `tests/` | Example strategies (with `.test.json` tests) and test fixtures. |
 
 How the pieces fit together: [docs/architecture.md](docs/architecture.md).
-The language: [docs/sml-language.md](docs/sml-language.md).
+The language: [SML in five minutes](docs/sml-guide.md), then the full [reference](docs/sml-language.md).
+Coding agents start at [AGENTS.md](AGENTS.md).
 
 ## Running the full platform
 
@@ -138,7 +142,7 @@ Requirements and caveats you should know about before trying:
 | SML compiler (`compile`) | Builds on current Rust; parses and generates C++ for the examples. Reports syntax errors with line/column and exits non-zero on failure. **Semantic checking is shallow**: member access, call arguments and `goto` targets are not verified. |
 | `ezt-agent` | Unit-tested; the agent loop was exercised end to end against a local stand-in for the API. It has **not** been evaluated against the live API on a benchmark of requests. |
 | Live deployments | Run inside Studio on a simulated account; restart recovery is tested bit for bit. Market-data providers (Twelve Data, Tradier, or your own mapping) were tested only against local stand-ins, not the real services. Not connected to `srvman`/`jobsrv` ([docs/live.md](docs/live.md)). |
-| Brokerage connections | A `Broker` trait, a paper broker, one generic adapter that any brokerage plugs into with a JSON mapping, limits, kill switch and replay-based recovery ([docs/brokers.md](docs/brokers.md)). Tested only against local imitations of brokerage APIs; nothing is built in: mappings and connections live in the configuration store (the database when one is set up), imported from JSON or added in Settings, and the example Alpaca and Tradier mappings (Tradier: stocks, options and spreads, [docs/tradier.md](docs/tradier.md)) are **unverified** against the real services. Real-money use is gated behind `--allow-live`. |
+| Brokerage connections | A `Broker` trait, a paper broker, one generic adapter that any brokerage plugs into with a JSON mapping, limits, kill switch and replay-based recovery ([docs/brokers.md](docs/brokers.md)). Tested only against local imitations of brokerage APIs; nothing is built in: mappings and connections live in the configuration store (the database when one is set up), imported from JSON or added in Settings, and brokerages with an MCP server and a browser sign-in work too ([docs](docs/brokers.md#brokerages-with-an-mcp-server)), and the example Alpaca, Robinhood and Tradier mappings (Tradier: stocks, options and spreads, [docs/tradier.md](docs/tradier.md)) are **unverified** against the real services. Real-money use is gated behind `--allow-live`. |
 | Strategy Studio | Unit-tested (parser, analysis, diagram, simulator, tests, API) and driven end to end in a real browser. The simulator is a preview of the C++ runtime, not the runtime itself (see [docs/studio.md](docs/studio.md#what-the-simulator-does-and-does-not-do)). |
 | `srvman`, `datasrv`, `jobsrv`, `codesrv`, `cli` | Run end to end on one machine (upload, compile, load, launch, prices, restart recovery, CLI and Studio) with `db/schema.sql` and a local stand-in for Twelve Data. Not tested on several machines, with the real Twelve Data service, under load or for long. No authentication between clients and servers. See [docs/cluster.md](docs/cluster.md). |
 

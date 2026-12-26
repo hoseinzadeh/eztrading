@@ -1,0 +1,17 @@
+{
+  "format": "eztrading-settings/1",
+  "sections": {
+    "database": {
+      "connections": [
+        {
+          "name": "sqlite",
+          "type": "sqlite",
+          "values": {
+            "path": "eztrading.db",
+            "init_schema": true
+          }
+        }
+      ]
+    }
+  }
+}

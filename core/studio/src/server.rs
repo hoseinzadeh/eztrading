@@ -5,6 +5,10 @@
 //! `application/json` (so a foreign web page cannot trigger them without a CORS
 //! preflight, which is never granted), and only touches `*.sm` and
 //! `*.test.json` files directly inside its workspace directory.
+//!
+//! AI apps use the same handlers as tools: see [`mcp`].
+
+mod mcp;
 
 use crate::cluster_access::{Refused, Viewer};
 use actix_web::{HttpMessage as _, HttpRequest};
@@ -40,6 +44,9 @@ pub const CHARTS_JS: &str = include_str!("../assets/charts.js");
 pub const NOTIFY_JS: &str = include_str!("../assets/notify.js");
 pub const OPTIONS_JS: &str = include_str!("../assets/options.js");
 pub const PAPER_JS: &str = include_str!("../assets/paper.js");
+pub const GALLERY_JS: &str = include_str!("../assets/gallery.js");
+pub const BROKER_SIGN_IN_HTML: &str = include_str!("../assets/broker-sign-in.html");
+pub const BROKER_SIGN_IN_JS: &str = include_str!("../assets/broker-sign-in.js");
 /// The strategy a new paper run starts with unless another is picked.
 pub const TREND_RIDER: &str = include_str!("../../../examples/trend_rider.sm");
 
@@ -134,6 +141,7 @@ pub fn configure(cfg: &mut web::ServiceConfig, state: web::Data<AppState>) {
     let allowed = state.allowed_hosts.clone();
     let max_body = state.settings.usize(config::SERVER, "max_body_kib").max(64) * 1024;
     cfg.app_data(state)
+        .app_data(web::PayloadConfig::new(max_body)) // the body of /mcp
         .app_data(web::JsonConfig::default().limit(max_body).error_handler(|err, _| ApiError::bad(err.to_string()).into()))
         .service(
             web::scope("")
@@ -150,9 +158,17 @@ pub fn configure(cfg: &mut web::ServiceConfig, state: web::Data<AppState>) {
                 .route("/compare.js", web::get().to(|| async { page("text/javascript; charset=utf-8", COMPARE_JS) }))
                 .route("/options.js", web::get().to(|| async { page("text/javascript; charset=utf-8", OPTIONS_JS) }))
                 .route("/paper.js", web::get().to(|| async { page("text/javascript; charset=utf-8", PAPER_JS) }))
+                .route("/gallery.js", web::get().to(|| async { page("text/javascript; charset=utf-8", GALLERY_JS) }))
+                .route("/gallery/{logo}", web::get().to(gallery_logo))
+                .route(BROKER_SIGN_IN, web::get().to(broker_signed_in))
+                .route("/broker-sign-in.js", web::get().to(|| async { page("text/javascript; charset=utf-8", BROKER_SIGN_IN_JS) }))
                 .route("/sml-language.js", web::get().to(|| async { page("text/javascript; charset=utf-8", SML_JS) }))
                 .route("/favicon.ico", web::get().to(|| async { HttpResponse::NoContent().finish() }))
+                // Only POST: there is no stream to open and no session to end.
+                .service(web::resource("/mcp").route(web::post().to(mcp::serve)))
+                .route("/api/connect/apps", web::get().to(mcp::address))
                 .route("/api/health", web::get().to(health))
+                .route("/api/gallery", web::get().to(|| async { HttpResponse::Ok().json(crate::gallery::catalog()) }))
                 .route("/api/files", web::get().to(list_files))
                 .route("/api/files/{name}", web::get().to(read_file))
                 .route("/api/files/{name}", web::put().to(write_file))
@@ -180,6 +196,8 @@ pub fn configure(cfg: &mut web::ServiceConfig, state: web::Data<AppState>) {
                 .route("/api/brokers/mappings/{api}", web::delete().to(broker_mapping_delete))
                 .route("/api/brokers/connections/{name}", web::put().to(broker_connection_put))
                 .route("/api/brokers/connections/{name}", web::delete().to(broker_connection_delete))
+                .route("/api/brokers/connections/{name}/sign-in", web::post().to(broker_sign_in))
+                .route("/api/brokers/sign-in", web::post().to(broker_sign_in_finish))
                 .route("/api/brokers/{name}/settings", web::get().to(brokers_settings))
                 .route("/api/brokers/{name}/test", web::post().to(brokers_test))
                 .route("/api/notifications", web::get().to(notify_list))
@@ -248,6 +266,12 @@ fn page(content_type: &'static str, body: &'static str) -> HttpResponse {
         .insert_header((header::CACHE_CONTROL, "no-cache"))
         .insert_header(("X-Content-Type-Options", "nosniff"))
         .body(body)
+}
+
+/// A service's logo, shown on its button in Settings.
+async fn gallery_logo(name: web::Path<String>) -> ApiResult {
+    let bytes = crate::gallery::logo(&name).ok_or_else(|| ApiError::not_found("no such logo"))?;
+    Ok(HttpResponse::Ok().insert_header((header::CONTENT_TYPE, "image/png")).insert_header((header::CACHE_CONTROL, "no-cache")).insert_header(("X-Content-Type-Options", "nosniff")).body(bytes))
 }
 
 async fn health(state: web::Data<AppState>) -> HttpResponse {
@@ -1736,6 +1760,37 @@ async fn broker_connection_delete(state: web::Data<AppState>, name: web::Path<St
     Ok(HttpResponse::Ok().json(json!({ "deleted": name })))
 }
 
+/// Where a brokerage's sign-in page sends the browser back to.
+const BROKER_SIGN_IN: &str = "/broker-sign-in";
+
+/// Starts a browser sign-in for a connection to a brokerage that has one. Answers with the
+/// brokerage's address to open.
+async fn broker_sign_in(state: web::Data<AppState>, req: HttpRequest, name: web::Path<String>) -> ApiResult {
+    may_write(&state, &req)?;
+    let back = crate::auth::address_of(&req) + BROKER_SIGN_IN;
+    let brokers = state.live.brokers().clone();
+    let url = web::block(move || brokers.sign_in(&name, &back)).await.map_err(|e| ApiError::internal(e.to_string()))?.map_err(ApiError::bad)?;
+    Ok(HttpResponse::Ok().json(json!({ "open": url })))
+}
+
+/// The page the browser comes back to. Its address holds a one-time code, so it is not kept.
+async fn broker_signed_in() -> HttpResponse {
+    HttpResponse::Ok()
+        .insert_header((header::CONTENT_TYPE, "text/html; charset=utf-8"))
+        .insert_header((header::CACHE_CONTROL, "no-store"))
+        .insert_header(("X-Content-Type-Options", "nosniff"))
+        .insert_header(("X-Frame-Options", "DENY"))
+        .insert_header(("Referrer-Policy", "no-referrer"))
+        .body(BROKER_SIGN_IN_HTML)
+}
+
+/// Finishes it with what the browser came back with.
+async fn broker_sign_in_finish(state: web::Data<AppState>, body: web::Json<crate::sign_in::Answer>) -> ApiResult {
+    let brokers = state.live.brokers().clone();
+    let name = web::block(move || brokers.finish_sign_in(&body)).await.map_err(|e| ApiError::internal(e.to_string()))?.map_err(ApiError::bad)?;
+    Ok(HttpResponse::Ok().json(json!({ "connection": name })))
+}
+
 #[derive(Deserialize)]
 struct KillBody {
     on: bool,
@@ -2281,7 +2336,7 @@ mod tests {
         s
     }
 
-    fn state(dir: &std::path::Path) -> web::Data<AppState> {
+    pub(super) fn state(dir: &std::path::Path) -> web::Data<AppState> {
         prepare_workspace(dir).unwrap();
         // The compiler binary is not needed by these tests (compile is exercised in the CLI tests).
         let checker = Arc::new(Checker::new(PathBuf::from("/nonexistent/compile"), PathBuf::from("/nonexistent/libs")));
@@ -3210,6 +3265,69 @@ mod tests {
         assert_eq!(r["status"], "running");
         let r: Value = atest::call_and_read_body_json(&app, post(&format!("/api/live/{id}/cancel-orders"), json!({})).to_request()).await;
         assert_eq!(r["id"], id);
+        st.live.shutdown();
+    }
+
+    #[actix_web::test]
+    async fn a_brokerage_is_opened_with_a_browser_sign_in_over_http() {
+        let dir = tempfile::tempdir().unwrap();
+        prepare_workspace(dir.path()).unwrap();
+        let root = dir.path().to_owned();
+        let (fake, brokers) = web::block(move || {
+            let fake = ezt_broker::fake_mcp::FakeMcp::start("ACC1", 5_000.0);
+            let brokers = crate::brokers::tests::robinhood_at(&root, &fake);
+            (fake, brokers)
+        })
+        .await
+        .unwrap();
+        fake.price("ACME", 100.0);
+        let st = web::Data::new(AppState {
+            dir: dir.path().to_path_buf(),
+            checker: Arc::new(Checker::new(PathBuf::from("/nonexistent/compile"), PathBuf::from("/nonexistent/libs"))),
+            stdlib: String::new(),
+            allowed_hosts: vec![],
+            live: live::Manager::open_with(dir.path(), Arc::new(brokers)).unwrap(),
+            cluster: crate::cluster::Cluster::new(None),
+            settings: test_settings(),
+            ai_db: None,
+        });
+        let app = app!(st);
+        let l: Value = atest::call_and_read_body_json(&app, get("/api/brokers").to_request()).await;
+        assert_eq!((l["brokers"][0]["ready"].clone(), l["brokers"][0]["signed_in"].clone()), (json!(false), json!(false)), "{l}");
+        let r: Value = atest::call_and_read_body_json(&app, post("/api/brokers/connections/robinhood/sign-in", json!({})).to_request()).await;
+        let open = r["open"].as_str().unwrap().to_owned();
+        // It comes back to the address this browser uses for Studio.
+        assert!(open.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A8787%2Fbroker-sign-in"), "{open}");
+        let to = web::block(move || {
+            let http = reqwest::blocking::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+            http.get(open).send().unwrap().headers()["location"].to_str().unwrap().to_owned()
+        })
+        .await
+        .unwrap();
+        let q: serde_json::Map<String, Value> = reqwest::Url::parse(&to).unwrap().query_pairs().map(|(k, v)| (k.into_owned(), Value::String(v.into_owned()))).collect();
+        let r: Value = atest::call_and_read_body_json(&app, post("/api/brokers/sign-in", Value::Object(q)).to_request()).await;
+        assert_eq!(r, json!({ "connection": "robinhood" }));
+        let t: Value = atest::call_and_read_body_json(&app, post("/api/brokers/robinhood/test", json!({ "symbol": "ACME" })).to_request()).await;
+        assert_eq!(t["ok"], true, "{t}");
+        assert_eq!(atest::call_service(&app, post("/api/brokers/connections/nope/sign-in", json!({})).to_request()).await.status(), StatusCode::BAD_REQUEST);
+
+        // A bot trades through it, and keeps trading when the access runs out on the way.
+        let mut body = deploy_body(json!({"kind": "broker", "broker": "robinhood", "symbols": ["ACME"], "tick_ms": 250}));
+        body["execution"] = json!({"kind": "broker", "broker": "robinhood"});
+        let s: Value = atest::call_and_read_body_json(&app, post("/api/live", body).to_request()).await;
+        assert_eq!((s["status"].clone(), s["execution"].clone()), (json!("running"), json!("robinhood")), "{s}");
+        let id = s["id"].as_str().unwrap().to_owned();
+        fake.expire();
+        fake.price("ACME", 90.0);
+        let mut detail = Value::Null;
+        for _ in 0..200 {
+            detail = atest::call_and_read_body_json(&app, get(&format!("/api/live/{id}")).to_request()).await;
+            if !detail["positions"].as_array().unwrap().is_empty() { break; }
+            actix_web::rt::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(detail["orders"][0]["state"], "filled", "{detail}");
+        let sent = fake.calls().iter().filter(|c| c.contains("place_equity_order")).count();
+        assert_eq!(sent, detail["orders"].as_array().unwrap().len(), "{detail}");
         st.live.shutdown();
     }
 

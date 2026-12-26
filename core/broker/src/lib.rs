@@ -10,6 +10,8 @@
 mod connection;
 pub mod mapping;
 pub mod fake;
+pub mod fake_mcp;
+pub mod mcp;
 mod fills;
 mod guard;
 pub mod options;
@@ -18,7 +20,7 @@ mod record;
 mod rest;
 mod types;
 
-pub use connection::{env_only, read_secret_file, ConnectionSpec, CredentialRef};
+pub use connection::{env_only, read_secret_file, ConnectionSpec, CredentialRef, TokenSource};
 pub use mapping::Mapping;
 pub use fills::{Fill, FillTracker};
 pub use guard::{Guarded, KillSwitch, Limits};
@@ -35,6 +37,12 @@ use std::collections::BTreeMap;
 pub trait Broker: Send {
     fn name(&self) -> &str;
     fn environment(&self) -> Environment;
+
+    /// For a connection to an MCP server: compares its tools with what the mapping calls,
+    /// and says what it found. `None` for everything else, where there is nothing to compare.
+    fn check_tools(&mut self) -> Result<Option<String>> {
+        Ok(None)
+    }
 
     fn account(&mut self) -> Result<Account>;
     fn positions(&mut self) -> Result<Vec<Position>>;
@@ -123,6 +131,9 @@ impl Broker for Box<dyn Broker> {
     }
     fn environment(&self) -> Environment {
         (**self).environment()
+    }
+    fn check_tools(&mut self) -> Result<Option<String>> {
+        (**self).check_tools()
     }
     fn account(&mut self) -> Result<Account> {
         (**self).account()

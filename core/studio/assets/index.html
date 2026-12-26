@@ -9,14 +9,20 @@
 <body>
 <header class="top">
   <div class="brand"><span class="brand-ez">ez</span><span class="brand-tr">Trading</span><span class="brand-sub">Studio</span></div>
-  <nav class="views" role="tablist" aria-label="Views">
-    <button id="view-editor" class="view active" role="tab">Editor</button>
-    <button id="view-compare" class="view" role="tab" title="Backtest several strategies side by side">Compare</button>
-    <button id="view-options" class="view" role="tab" title="Option chains with greeks, and the option positions your deployments and accounts hold">Options</button>
-    <button id="view-paper" class="view" role="tab" title="Paper trading: practice runs with no real money, tracked over weeks">Paper</button>
-    <button id="view-live" class="view" role="tab">Live <span id="live-pill" class="pill" hidden></span></button>
-    <button id="view-cluster" class="view" role="tab" hidden>Cluster <span id="cluster-pill" class="pill" hidden></span></button>
-    <button id="view-settings" class="view" role="tab" title="Connections, servers, limits and the AI assistant">Settings <span id="settings-pill" class="pill" hidden></span></button>
+  <nav class="views" aria-label="Views">
+    <button id="view-editor" class="view active">Editor</button>
+    <button id="view-paper" class="view" title="Practice runs with no real money, tracked over weeks">Paper</button>
+    <button id="view-live" class="view" title="Strategies running on the server">Live <span id="live-pill" class="pill" hidden></span></button>
+    <details class="menu" id="more-views">
+      <summary class="view" id="more-label">More</summary>
+      <div class="menu-items">
+        <button id="view-compare" class="menu-item">Compare<small>Backtest several strategies side by side</small></button>
+        <button id="view-options" class="menu-item">Options<small>Option chains and the positions you hold</small></button>
+        <button id="view-cluster" class="menu-item" hidden>Cluster <span id="cluster-pill" class="pill" hidden></span><small>Bots running on the server cluster</small></button>
+        <button id="show-start" class="menu-item">Get started<small>The first steps, one by one</small></button>
+      </div>
+    </details>
+    <button id="view-settings" class="view" title="Your connections and how Studio works">Settings <span id="settings-pill" class="pill" hidden></span></button>
   </nav>
   <div class="file-actions">
     <span id="file-name" class="file-name">no file</span><span id="dirty" class="dirty" hidden>●</span>
@@ -24,11 +30,16 @@
     <button id="btn-save" class="btn" title="Save (Ctrl/Cmd+S)">Save</button>
   </div>
   <div class="run-actions">
-    <button id="btn-compile" class="btn" title="Run the real SML compiler">Compile</button>
-    <button id="btn-run" class="btn primary" title="Simulate the strategy on price data">▶ Backtest</button>
-    <button id="btn-tests" class="btn" title="Run the tests for this strategy">✔ Tests</button>
-    <button id="btn-cluster-deploy" class="btn deploy" hidden title="Compile this strategy on the server cluster and run it as a bot">⬆ Cluster</button>
-    <button id="btn-deploy" class="btn deploy" title="Run this strategy continuously on the server (paper trading)">⬆ Deploy</button>
+    <button id="btn-run" class="btn primary" title="See how this strategy would have done on past prices">▶ Backtest</button>
+    <button id="btn-deploy" class="btn deploy" title="Keep this strategy running on the server (with practice money unless you pick a brokerage account)">⬆ Deploy</button>
+    <details class="menu right" id="more-actions">
+      <summary class="btn" title="More actions" aria-label="More actions">⋯</summary>
+      <div class="menu-items">
+        <button id="btn-tests" class="menu-item">Run tests<small>Check the strategy against its saved tests</small></button>
+        <button id="btn-compile" class="menu-item">Compile<small>Check it with the real SML compiler</small></button>
+        <button id="btn-cluster-deploy" class="menu-item" hidden>Deploy to the cluster<small>Run it as a bot on the server cluster</small></button>
+      </div>
+    </details>
   </div>
   <div id="status" class="status" role="status"></div>
   <button id="btn-account" class="btn account" hidden title="Your account: password, sessions, sign out"></button>
@@ -40,9 +51,8 @@
     <button id="pane-results" type="button">Results</button>
   </nav>
   <aside class="files" aria-label="Files">
-    <h2>Workspace</h2>
+    <h2>Strategies</h2>
     <ul id="file-list"></ul>
-    <p class="hint">Strategies are <code>.sm</code> files; <code>name.test.json</code> holds the tests of <code>name.sm</code>.</p>
   </aside>
 
   <section class="center">
@@ -55,13 +65,21 @@
 
   <section class="right">
     <nav class="tabs" role="tablist">
-      <button class="tab active" data-tab="diagram" role="tab">Diagram</button>
-      <button class="tab" data-tab="backtest" role="tab">Backtest</button>
+      <button class="tab" id="tab-btn-start" data-tab="start" role="tab" hidden>Get started</button>
+      <button class="tab active" data-tab="backtest" role="tab">Backtest</button>
+      <button class="tab" data-tab="ai" role="tab">Assistant</button>
+      <button class="tab" data-tab="diagram" role="tab">Diagram</button>
       <button class="tab" data-tab="tests" role="tab">Tests <span id="tests-pill" class="pill" hidden></span></button>
-      <button class="tab" data-tab="ai" role="tab">AI</button>
     </nav>
 
-    <div id="tab-diagram" class="panel active">
+    <div id="tab-start" class="panel">
+      <h2 class="start-title">Welcome to Studio</h2>
+      <p class="start-intro">The first step needs no setup. The others can wait until you want them.</p>
+      <ol id="start-steps" class="start-steps"></ol>
+      <button type="button" id="start-hide" class="linkish">Hide this. You can bring it back from More.</button>
+    </div>
+
+    <div id="tab-diagram" class="panel">
       <div class="row">
         <label>Machine <select id="machine-select"></select></label>
         <span class="muted">Transitions are tried in the order shown; a state's actions run on every wake-up.</span>
@@ -69,72 +87,69 @@
       <div id="diagram" class="diagram"></div>
     </div>
 
-    <div id="tab-backtest" class="panel">
-      <details open class="card">
-        <summary>Data</summary>
+    <div id="tab-backtest" class="panel active">
+      <div class="card">
         <div class="grid">
-          <label>Source
-            <select id="data-kind"><option value="generate">Synthetic</option><option value="csv">CSV</option><option value="provider">Data provider</option></select>
+          <label>Prices
+            <select id="data-kind"><option value="generate">Made-up prices</option><option value="provider">Real history</option><option value="csv">My CSV file</option></select>
           </label>
-          <label title="One symbol, or several separated by commas">Symbols <input id="data-symbol" value="TEST" placeholder="ORCL, AAPL"></label>
-          <label id="bar-seconds-wrap">Bar size
-            <select id="bar-seconds">
-              <option value="86400" selected>1 day</option><option value="604800">1 week</option>
-              <option value="3600">1 hour</option><option value="300">5 minutes</option>
-            </select>
-          </label>
-        </div>
-        <div id="gen-fields" class="grid">
-          <label>Pattern
+          <label id="gen-kind-wrap">Pattern
             <select id="gen-kind">
-              <option value="random_walk">Random walk</option><option value="sine">Oscillating</option>
-              <option value="trend_up">Uptrend</option><option value="trend_down">Downtrend</option><option value="crash">Crash</option>
+              <option value="random_walk">Random walk</option><option value="sine">Up and down</option>
+              <option value="trend_up">Rising</option><option value="trend_down">Falling</option><option value="crash">Crash</option>
             </select>
           </label>
-          <label>Bars <input id="gen-bars" type="number" min="2" max="20000" value="250"></label>
-          <label>Seed <input id="gen-seed" type="number" min="0" value="7"></label>
-          <label>Start price <input id="gen-start" type="number" min="0.01" step="any" value="100"></label>
-          <label>Volatility %/bar <input id="gen-vol" type="number" min="0" step="any" value="1.5"></label>
-          <label>Cycle (bars) <input id="gen-period" type="number" min="2" value="60"></label>
+          <label id="data-symbol-wrap" title="One symbol, or several separated by commas">Symbols <input id="data-symbol" value="TEST" placeholder="ORCL, AAPL"></label>
+          <label class="hist-range prov">From <input id="hist-start" type="date"></label>
+          <label class="hist-range prov">To <input id="hist-end" type="date" title="Leave empty for up to now"></label>
+          <label class="hist-recent prov" hidden>Bars <input id="hist-bars" type="number" min="1" max="20000" value="500"></label>
+          <label class="prov">Bar size <input id="hist-size" list="hist-sizes" value="1day" placeholder="1day, 1h, 5min"><datalist id="hist-sizes"></datalist></label>
+          <label>Starting cash <input id="cash" type="number" min="1" step="any" value="100000"></label>
         </div>
-        <div id="provider-fields" hidden>
-          <div class="grid">
-            <label>Provider <select id="hist-provider"></select></label>
-            <label>Bar size <input id="hist-size" list="hist-sizes" value="1day" placeholder="1day, 1h, 5min"><datalist id="hist-sizes"></datalist></label>
-            <label>History
-              <select id="hist-mode"><option value="range">Date range</option><option value="recent">Most recent bars</option></select>
-            </label>
-            <label class="hist-range">From <input id="hist-start" type="date"></label>
-            <label class="hist-range">To <input id="hist-end" type="date"></label>
-            <label class="hist-recent" hidden>Bars <input id="hist-bars" type="number" min="1" max="20000" value="500"></label>
-            <label title="Match limit and stop orders against smaller bars, so the order of moves inside a bar is known">Match orders on
-              <select id="hist-detail"><option value="">The same bars</option><option value="1h">1-hour bars</option><option value="15min">15-minute bars</option><option value="5min">5-minute bars</option></select>
-            </label>
-            <label class="inline"><input id="hist-refresh" type="checkbox"> Fetch again</label>
-          </div>
-          <p class="hint" id="hist-hint">Bars come from a provider you set up under Live &gt; Market data, with its own keys. Dates are whole days in UTC; leave To empty for up to now. Loaded history is saved in the database, so running the backtest again doesn't ask the provider again; tick Fetch again to replace it.</p>
-        </div>
+        <div id="hist-none" class="setup-note" hidden><span>Real history needs a market-data connection.</span> <button type="button" class="btn" id="hist-connect">Connect market data</button></div>
         <div id="csv-fields" hidden>
           <textarea id="csv-text" rows="5" spellcheck="false" placeholder="date,close&#10;2024-01-02,101.5&#10;2024-01-03,102.1"></textarea>
           <input id="csv-file" type="file" accept=".csv,.txt,text/csv">
           <p class="hint">Columns: <code>close</code>, <code>date,close</code> or <code>date,open,high,low,close,volume</code>; a header row is optional.</p>
         </div>
-      </details>
-      <details open class="card">
-        <summary>Account</summary>
-        <div class="grid">
-          <label>Starting cash <input id="cash" type="number" min="1" step="any" value="100000"></label>
-          <label>Fee (bps per fill) <input id="fee" type="number" min="0" max="1000" step="any" value="0"></label>
-          <label title="How much worse than the price market and stop orders fill">Slippage (bps) <input id="slippage" type="number" min="0" max="1000" step="any" value="0"></label>
-          <label title="Where news() and sentiment() get headlines. Needs price data with real dates.">News <select id="bt-news"><option value="">None</option></select></label>
-          <label title="Whether the strategy's AI calls are really made. Answers are remembered, so a rerun asks nothing again.">AI calls <select id="bt-ai"><option value="off">Off (use fallbacks)</option><option value="cache">On (remember answers)</option></select></label>
-        </div>
-      </details>
-      <details open class="card">
-        <summary>Parameters</summary>
-        <div id="params" class="grid"></div>
-        <p class="hint">Leave a field empty to use the default from the source.</p>
-      </details>
+        <details class="more" id="params-wrap">
+          <summary>Strategy settings <span id="params-count" class="pill">0</span></summary>
+          <div id="params" class="grid"></div>
+          <p class="hint">Leave a field empty to use the value in the code.</p>
+        </details>
+        <details class="more" id="bt-more">
+          <summary>More options</summary>
+          <div id="provider-fields" class="grid" hidden>
+            <label>Data from <select id="hist-provider"></select></label>
+            <label>History
+              <select id="hist-mode"><option value="range">Between two dates</option><option value="recent">Most recent bars</option></select>
+            </label>
+            <label title="Match limit and stop orders against smaller bars, so the order of moves inside a bar is known">Match orders on
+              <select id="hist-detail"><option value="">The same bars</option><option value="1h">1-hour bars</option><option value="15min">15-minute bars</option><option value="5min">5-minute bars</option></select>
+            </label>
+            <label class="inline" title="Loaded history is saved, so a rerun doesn't ask the provider again. Tick to replace it."><input id="hist-refresh" type="checkbox"> Fetch again</label>
+          </div>
+          <div id="gen-fields" class="grid">
+            <label>Bars <input id="gen-bars" type="number" min="2" max="20000" value="250"></label>
+            <label title="The same number gives the same prices again">Seed <input id="gen-seed" type="number" min="0" value="7"></label>
+            <label>Start price <input id="gen-start" type="number" min="0.01" step="any" value="100"></label>
+            <label>Volatility (% per bar) <input id="gen-vol" type="number" min="0" step="any" value="1.5"></label>
+            <label title="How many bars one up-and-down takes">Cycle (bars) <input id="gen-period" type="number" min="2" value="60"></label>
+          </div>
+          <div class="grid">
+            <label id="bar-seconds-wrap">Bar size
+              <select id="bar-seconds">
+                <option value="86400" selected>1 day</option><option value="604800">1 week</option>
+                <option value="3600">1 hour</option><option value="300">5 minutes</option>
+              </select>
+            </label>
+            <label title="Charged on every buy and sell. 100 bps is 1%.">Fee (bps, 100 = 1%) <input id="fee" type="number" min="0" max="1000" step="any" value="0"></label>
+            <label title="How much worse than the price market and stop orders fill. 100 bps is 1%.">Slippage (bps, 100 = 1%) <input id="slippage" type="number" min="0" max="1000" step="any" value="0"></label>
+            <label title="Where news() and sentiment() get headlines. Needs price data with real dates.">News <select id="bt-news"><option value="">None</option></select></label>
+            <label title="Whether the strategy's AI calls are really made. Answers are remembered, so a rerun asks nothing again.">AI calls <select id="bt-ai"><option value="off">Off (use fallbacks)</option><option value="cache">On (remember answers)</option></select></label>
+          </div>
+        </details>
+      </div>
       <div class="row"><button id="btn-run2" class="btn primary">▶ Run backtest</button><span id="bt-msg" class="muted"></span></div>
       <div id="bt-error" class="error-box" hidden></div>
       <div id="bt-results" hidden>
@@ -151,7 +166,7 @@
         <div class="table-wrap"><table id="trades"><thead><tr><th>Bar</th><th>Date</th><th>Side</th><th>Shares</th><th>Price</th><th>Process</th><th>State</th><th>P&amp;L</th></tr></thead><tbody></tbody></table></div>
         <div id="logs-wrap" hidden><h3>printf output</h3><pre id="logs"></pre></div>
       </div>
-      <p class="disclaimer">A preview simulation: orders fill at the bar's close, there is no slippage or liquidity model, and the real C++ runtime may differ. Not financial advice.</p>
+      <p class="disclaimer">A preview simulation: orders fill at the bar's close, there is no liquidity model, and the real C++ runtime may differ. Not financial advice.</p>
     </div>
 
     <div id="tab-tests" class="panel">
@@ -168,6 +183,7 @@
 
     <div id="tab-ai" class="panel chat-panel">
       <p id="ai-status" class="muted"></p>
+      <div id="ai-setup" class="setup-note" hidden><span>The assistant writes and changes strategies for you. It needs an AI connection with your own key.</span> <button type="button" class="btn primary" id="ai-connect">Connect an AI</button></div>
       <div id="chat-log" class="chat-log" aria-live="polite"></div>
       <div class="chat-chips" id="chat-chips">
         <button class="chip" data-say="Explain what this strategy does and what could go wrong.">Explain it</button>
@@ -194,23 +210,13 @@
     <div id="live-summary" class="live-summary"></div>
     <div class="row"><button id="live-new" class="btn primary">⬆ Deploy from the editor</button></div>
     <ul id="dep-list"></ul>
-    <h3 class="side-h">Brokerage connections</h3>
+    <h3 class="side-h">Brokerage accounts</h3>
     <div id="broker-bar" class="broker-bar">
       <button id="kill-toggle" class="btn" title="While on, no deployment can buy. Selling and cancelling still work.">Kill switch: off</button>
       <button id="emergency" class="btn danger" title="Kill switch on, pause every brokerage deployment, cancel its working orders">Emergency stop</button>
     </div>
     <ul id="broker-list" class="broker-list"></ul>
-    <h3 class="side-h">Market data</h3>
-    <div id="data-where-row" class="row" hidden><label>Providers on <select id="data-where"><option value="local">This computer</option><option value="cluster">Cluster</option></select></label></div>
-    <p id="data-where-note" class="hint" hidden></p>
-    <ul id="data-list" class="broker-list"></ul>
-    <div class="row"><button id="data-add" class="btn">+ Add provider</button><button id="data-import" class="btn">Import JSON</button></div>
-    <p class="hint">Where live prices come from. None are built in: each provider is a mapping of its API that you write here or import (examples in <code>examples/data-providers/</code>; see docs/data-providers.md). Providers are saved in the database. Keys you enter here are encrypted there with the master key and never shown again.</p>
-    <p class="hint">Deployments run on this server, keep running when you close the browser, and are restored after a restart. They trade on a <strong>simulated account</strong> unless you pick a brokerage connection (add them by importing JSON or in the settings; see docs/brokers.md). Test a connection and use its paper environment first.</p>
-    <h3 class="side-h">Notifications</h3>
-    <p class="hint">Alerts about your deployments, by email, SMS, push, chat or a webhook. Only you see these.</p>
-    <ul id="notify-list" class="broker-list"></ul>
-    <div class="row"><select id="notify-preset" aria-label="Kind of notification"></select><button type="button" id="notify-add" class="btn">Add</button></div>
+    <button type="button" id="live-connections" class="linkish">Manage brokerage accounts, market data and notifications</button>
   </aside>
 
   <section class="live-main">
@@ -338,19 +344,23 @@
   </aside>
   <section class="cmp-main">
     <div class="card">
-      <p class="hint">A paper run trades with practice money only: on Studio's simulated account, or through a sandbox (paper) brokerage connection. Real-money connections are refused. Each day's results are saved, so you can watch it for weeks.</p>
+      <p class="hint">Runs a strategy on real prices with practice money only, and saves each day's results so you can watch it for weeks.</p>
       <div class="grid">
         <label>Strategy <select id="pp-strategy"><option value="default">Trend rider (default)</option></select></label>
         <label class="cmp-wide" title="Separated by commas">Symbols <input id="pp-symbols" value="SPY" spellcheck="false"></label>
         <label title="Sandbox (paper) connections only">Orders go to <select id="pp-conn"></select></label>
         <label title="A provider with daily price history">Prices from <select id="pp-provider"></select></label>
         <label>Starting cash <input id="pp-cash" type="number" min="1" step="any" value="100000"></label>
+        <label title="Sell everything and pause when the account falls this far from its peak (optional)">Stop at drop (%) <input id="pp-maxdd" type="number" min="0" max="100" step="any" placeholder="none"></label>
+      </div>
+      <details class="more"><summary>More options</summary>
+      <div class="grid">
+        <label class="cmp-wide">Name <input id="pp-name" placeholder="Optional"></label>
         <label title="Past days given to the strategy before it starts, so its averages are ready on day one">Warm-up days <input id="pp-warmup" type="number" min="0" max="1000" value="120"></label>
         <label title="How often Studio checks for a newly finished day">Check every (seconds) <input id="pp-interval" type="number" min="10" value="300"></label>
-        <label title="Sell everything and pause when the account falls this far from its peak (optional)">Stop at drop (%) <input id="pp-maxdd" type="number" min="0" max="100" step="any" placeholder="none"></label>
-        <label class="cmp-wide">Name <input id="pp-name" placeholder="Optional"></label>
       </div>
-      <p id="pp-noprov" class="warn-box" hidden>No data provider with daily history is set up. Add one in Settings (for example Tradier with your sandbox token), then come back.</p>
+      </details>
+      <div id="pp-noprov" class="setup-note" hidden><span>A paper run needs a market-data connection with daily history.</span> <button type="button" class="btn" id="pp-connect">Connect market data</button></div>
       <p id="pp-refused" class="hint" hidden></p>
       <div class="row"><button id="pp-start" class="btn primary">▶ Start paper run</button><span id="pp-msg" class="muted" role="status"></span></div>
     </div>
@@ -409,18 +419,32 @@
 
 <main id="settings-view" class="settings" hidden>
   <aside class="set-nav">
-    <h3 class="side-h">Settings</h3>
-    <ul id="set-sections" class="set-list"></ul>
-    <p class="hint">Saved in <span id="set-storage">this workspace</span>. Secrets you enter are kept apart and are never sent back to this page.</p>
+    <div id="set-sections"></div>
     <div class="row" id="set-file-row">
       <button type="button" class="btn" id="set-export" title="Download every saved setting as JSON (secret values are left out)">Export JSON</button>
       <button type="button" class="btn" id="set-import" title="Load a settings file, or a brokerage, AI or market-data file (eztrading-config)">Import JSON</button>
       <input type="file" id="set-import-file" accept="application/json,.json" hidden>
     </div>
+    <p class="hint">Saved in <span id="set-storage">this workspace</span>. Keys you enter are never shown again.</p>
   </aside>
   <section class="set-main">
     <div id="set-banner"></div>
     <div id="set-body"></div>
+    <div id="set-data" hidden>
+      <h2>Market data</h2>
+      <p class="hint">Where real prices come from, for backtests and running strategies. Connect a service and paste its key.</p>
+      <div id="data-where-row" class="row" hidden><label>Providers on <select id="data-where"><option value="local">This computer</option><option value="cluster">Cluster</option></select></label></div>
+      <p id="data-where-note" class="hint" hidden></p>
+      <ul id="data-list" class="broker-list"></ul>
+      <div class="row"><button type="button" id="data-import" class="btn primary">Import a connection file…</button><button type="button" id="data-add" class="btn">Write one by hand</button></div>
+      <p class="hint">A connection file describes one service's API as JSON. The project's <code>examples/data-providers/</code> folder has some, and docs/data-providers.md explains the format. Keys are encrypted when Studio keeps them in its database.</p>
+    </div>
+    <div id="set-notify" hidden>
+      <h2>Notifications</h2>
+      <p class="hint">Alerts about your running strategies, by email, SMS, push, chat or a webhook. Only you see these.</p>
+      <ul id="notify-list" class="broker-list"></ul>
+      <div class="row"><select id="notify-preset" aria-label="Kind of notification"></select><button type="button" id="notify-add" class="btn primary">Add</button></div>
+    </div>
   </section>
 </main>
 
@@ -478,12 +502,15 @@
 <div id="conn-modal" class="modal" hidden>
   <form id="conn-form" class="modal-box wide" autocomplete="off">
     <h2 id="cn-title">Add a connection</h2>
+    <div id="cn-guide" class="guide" hidden></div>
     <div class="grid">
       <label>Name <input id="cn-name" maxlength="40" required pattern="[A-Za-z0-9_\-]+" title="Letters, digits, - and _"></label>
-      <label>Type <select id="cn-type"></select></label>
+      <label id="cn-type-wrap">Type <select id="cn-type"></select></label>
     </div>
     <p id="cn-desc" class="hint"></p>
     <div id="cn-fields" class="set-fields"></div>
+    <details class="more" id="cn-more" hidden><summary>More options</summary><div id="cn-more-fields" class="set-fields"></div></details>
+    <div id="cn-use" class="setup-note" hidden><span>Studio picks its database when it starts, and a new one starts empty. To use this one, start Studio with:</span><code id="cn-command"></code></div>
     <ul id="cn-steps" class="bt-steps"></ul>
     <div id="cn-error" class="error-box" hidden></div>
     <div class="row"><button type="submit" id="cn-save" class="btn primary">Save</button><button type="button" id="cn-test" class="btn">Test</button><button type="button" id="cn-cancel" class="btn">Cancel</button></div>
@@ -493,20 +520,22 @@
 <div id="ai-conn-modal" class="modal" hidden>
   <form id="ai-conn-form" class="modal-box wide" autocomplete="off">
     <h2 id="aic-title">Add an AI connection</h2>
-    <div class="grid">
+    <div id="aic-guide" class="guide" hidden></div>
+    <div class="grid" id="aic-who">
       <label>Name <input id="aic-name" maxlength="64" required pattern="[A-Za-z0-9_\-]+" title="Letters, digits, - and _"></label>
-      <label>Provider <select id="aic-provider"></select></label>
+      <label>Service <select id="aic-provider"></select></label>
     </div>
     <p id="aic-provider-desc" class="hint"></p>
     <div class="set-fields">
-      <div class="set-field">
+      <div class="set-field" id="aic-key-row">
         <label class="fl" for="aic-key">API key</label>
         <div class="fi"><input id="aic-key" type="password" autocomplete="new-password" spellcheck="false"><label id="aic-clear-wrap" class="inline" hidden><input id="aic-clear" type="checkbox"> Remove the saved key</label></div>
         <div class="fh" id="aic-key-help"></div>
       </div>
     </div>
     <div id="aic-params" class="set-fields"></div>
-    <div id="aic-fields" class="set-fields"></div>
+    <div id="aic-main" class="set-fields"></div>
+    <details class="more" id="aic-more"><summary>More options</summary><div id="aic-fields" class="set-fields"></div></details>
     <ul id="aic-steps" class="bt-steps"></ul>
     <div id="aic-error" class="error-box" hidden></div>
     <div class="row"><button type="submit" id="aic-save" class="btn primary">Save</button><button type="button" id="aic-test" class="btn" title="Ask one short question with these values (it may cost a little)">Test</button><button type="button" id="aic-cancel" class="btn">Cancel</button></div>
@@ -564,59 +593,31 @@
 
 <div id="deploy-modal" class="modal" hidden>
   <form id="deploy-form" class="modal-box wide">
-    <h2>Deploy to the server</h2>
+    <h2>Deploy</h2>
     <p class="muted" id="dp-source"></p>
     <div class="grid">
       <label class="span2">Name <input id="dp-name" maxlength="60" required></label>
-      <label>Start <select id="dp-start"><option value="1">immediately</option><option value="0">paused</option></select></label>
-    </div>
-
-    <h3>Price feed</h3>
-    <div class="grid">
-      <label>Source
+      <label>Prices
         <select id="dp-feed">
-          <option value="simulated">Simulated live stream</option>
-          <option value="replay">Replay history</option>
-          <option value="data">Market-data provider</option>
-          <option value="broker">Quotes from the brokerage connection</option>
+          <option value="simulated">Made-up live prices</option>
+          <option value="data">Real prices</option>
+          <option value="broker">Prices from the brokerage account</option>
+          <option value="replay">Replay a past market</option>
         </select>
       </label>
       <label id="dp-symbol-wrap">Symbol <input id="dp-symbol" value="TEST"></label>
       <label id="dp-symbols-wrap" hidden>Symbols <input id="dp-symbols" value="AAPL"></label>
-      <label id="dp-provider-wrap" hidden>Provider <select id="dp-provider"></select></label>
+      <label id="dp-provider-wrap" hidden>Data from <select id="dp-provider"></select></label>
       <label id="dp-datasize-wrap" hidden>Bars <select id="dp-datasize"></select></label>
-      <label id="dp-tick-wrap">Seconds per bar <input id="dp-tick" type="number" min="0.02" step="any" value="1"></label>
-      <label id="dp-interval-wrap" hidden>Poll every (seconds) <input id="dp-interval" type="number" min="5" step="1" value="60"></label>
-      <label id="dp-minstep-wrap" hidden>At most one step per (ms, 0 = every price) <input id="dp-minstep" type="number" min="0" max="3600000" step="1" value="0"></label>
-      <label id="dp-reconnect-wrap" hidden>Reconnect after (ms) <input id="dp-reconnect" type="number" min="10" max="600000" step="1" value="1000"></label>
-    </div>
-    <div id="dp-gen" class="grid">
-      <label>Pattern
-        <select id="dp-gen-kind"><option value="random_walk">Random walk</option><option value="sine">Oscillating</option><option value="trend_up">Uptrend</option><option value="trend_down">Downtrend</option><option value="crash">Crash</option></select>
+      <label>Orders go to
+        <select id="dp-exec"><option value="">Practice account (no real money)</option></select>
       </label>
-      <label>Seed <input id="dp-seed" type="number" min="0" value="7"></label>
-      <label>Start price <input id="dp-start-price" type="number" min="0.01" step="any" value="100"></label>
-      <label>Volatility %/bar <input id="dp-vol" type="number" min="0" step="any" value="1.5"></label>
-      <label>Cycle (bars) <input id="dp-period" type="number" min="2" value="60"></label>
-      <label id="dp-bars-wrap" hidden>History bars <input id="dp-bars" type="number" min="2" max="20000" value="500"></label>
-    </div>
-    <div id="dp-csv-wrap" hidden>
-      <label>CSV history (optional; replaces the pattern) <textarea id="dp-csv" rows="3" spellcheck="false" placeholder="date,close&#10;2024-01-02,101.5"></textarea></label>
+      <label id="dp-cash-wrap">Starting cash <input id="dp-cash" type="number" min="1" step="any" value="100000"></label>
+      <label title="Sells everything and pauses when the account falls this far from its peak">Stop at drop (%) <input id="dp-maxdd" type="number" min="0.1" max="100" step="any" placeholder="none"></label>
     </div>
     <p id="dp-feed-note" class="hint"></p>
-    <div class="grid" id="dp-barsize-wrap">
-      <label>Market time per bar
-        <select id="dp-barsecs"><option value="86400" selected>1 day</option><option value="3600">1 hour</option><option value="300">5 minutes</option><option value="60">1 minute</option><option value="604800">1 week</option></select>
-      </label>
-    </div>
-
-    <h3>Execution</h3>
-    <div class="grid">
-      <label class="span2">Orders go to
-        <select id="dp-exec"><option value="">Simulated account (paper)</option></select>
-      </label>
-    </div>
     <div id="dp-exec-broker" hidden>
+      <h3>Limits for this deployment</h3>
       <div class="grid">
         <label>Max order value <input id="dp-lim-order" type="number" min="1" step="any" placeholder="connection default"></label>
         <label>Max position value <input id="dp-lim-pos" type="number" min="1" step="any" placeholder="connection default"></label>
@@ -625,18 +626,39 @@
       <div id="dp-exec-note" class="hint"></div>
       <label id="dp-confirm-wrap" class="live-confirm" hidden><span id="dp-confirm-label"></span> <input id="dp-confirm" autocomplete="off" spellcheck="false"></label>
     </div>
-
-    <h3>Account and risk</h3>
-    <div class="grid">
-      <label id="dp-cash-wrap">Starting cash <input id="dp-cash" type="number" min="1" step="any" value="100000"></label>
-      <label id="dp-fee-wrap">Fee (bps per fill) <input id="dp-fee" type="number" min="0" max="1000" step="any" value="0"></label>
-      <label>Max drawdown % <input id="dp-maxdd" type="number" min="0.1" max="100" step="any" placeholder="none"></label>
-      <label>Max position value <input id="dp-maxpos" type="number" min="1" step="any" placeholder="none"></label>
-    </div>
-    <p class="hint">At the drawdown limit the deployment closes all positions and pauses. A buy that would exceed the position limit is reduced.</p>
-
-    <h3>Parameters</h3>
-    <div id="dp-params" class="grid"></div>
+    <details class="more" id="dp-params-wrap">
+      <summary>Strategy settings <span id="dp-params-count" class="pill">0</span></summary>
+      <div id="dp-params" class="grid"></div>
+      <p class="hint">Leave a field empty to use the value in the code.</p>
+    </details>
+    <details class="more" id="dp-more">
+      <summary>More options</summary>
+      <div class="grid">
+        <label>Start <select id="dp-start"><option value="1">right away</option><option value="0">paused</option></select></label>
+        <label title="A buy that would go over this is reduced">Max position value <input id="dp-maxpos" type="number" min="1" step="any" placeholder="none"></label>
+        <label id="dp-fee-wrap" title="Charged on every buy and sell. 100 bps is 1%.">Fee (bps, 100 = 1%) <input id="dp-fee" type="number" min="0" max="1000" step="any" value="0"></label>
+        <label id="dp-tick-wrap">Seconds per bar <input id="dp-tick" type="number" min="0.02" step="any" value="1"></label>
+        <label id="dp-interval-wrap" hidden>Check prices every (seconds) <input id="dp-interval" type="number" min="5" step="1" value="60"></label>
+        <label id="dp-minstep-wrap" hidden>At most one step per (ms, 0 = every price) <input id="dp-minstep" type="number" min="0" max="3600000" step="1" value="0"></label>
+        <label id="dp-reconnect-wrap" hidden>Reconnect after (ms) <input id="dp-reconnect" type="number" min="10" max="600000" step="1" value="1000"></label>
+        <label id="dp-barsize-wrap">Market time per bar
+          <select id="dp-barsecs"><option value="86400" selected>1 day</option><option value="3600">1 hour</option><option value="300">5 minutes</option><option value="60">1 minute</option><option value="604800">1 week</option></select>
+        </label>
+      </div>
+      <div id="dp-gen" class="grid">
+        <label>Pattern
+          <select id="dp-gen-kind"><option value="random_walk">Random walk</option><option value="sine">Up and down</option><option value="trend_up">Rising</option><option value="trend_down">Falling</option><option value="crash">Crash</option></select>
+        </label>
+        <label>Seed <input id="dp-seed" type="number" min="0" value="7"></label>
+        <label>Start price <input id="dp-start-price" type="number" min="0.01" step="any" value="100"></label>
+        <label>Volatility (% per bar) <input id="dp-vol" type="number" min="0" step="any" value="1.5"></label>
+        <label>Cycle (bars) <input id="dp-period" type="number" min="2" value="60"></label>
+        <label id="dp-bars-wrap" hidden>History bars <input id="dp-bars" type="number" min="2" max="20000" value="500"></label>
+      </div>
+      <div id="dp-csv-wrap" hidden>
+        <label>Your own price history (optional CSV; replaces the pattern) <textarea id="dp-csv" rows="3" spellcheck="false" placeholder="date,close&#10;2024-01-02,101.5"></textarea></label>
+      </div>
+    </details>
 
     <div id="dp-error" class="error-box" hidden></div>
     <p id="dp-disclaimer" class="disclaimer"></p>
@@ -701,6 +723,7 @@
 <script src="/sml-language.js"></script>
 <script src="/charts.js"></script>
 <script src="/app.js"></script>
+<script src="/gallery.js"></script>
 <script src="/compare.js"></script>
 <script src="/notify.js"></script>
 <script src="/account.js" onerror="this.remove()"></script>

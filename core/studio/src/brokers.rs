@@ -18,6 +18,8 @@
 
 use crate::config_store::{ConfigStore, DbConfigStore, FileConfig};
 use crate::settings::{self as st, Resolved, Settings, SettingsError};
+use crate::sign_in::{Answer, SignIns};
+use ezt_broker::mapping::SIGN_IN;
 use ezt_broker::*;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -46,6 +48,7 @@ pub const DEFAULT_MAX_DOCUMENT_BYTES: u64 = 64 * 1024;
 struct Reader {
     mappings: Arc<dyn ConfigStore>,
     env: EnvFn,
+    sign_ins: Arc<SignIns>,
 }
 
 /// A connection read from Settings, with the credential values it was saved with.
@@ -53,6 +56,7 @@ pub struct Loaded {
     pub spec: ConnectionSpec,
     values: BTreeMap<String, String>,
     env: EnvFn,
+    sign_ins: Arc<SignIns>,
 }
 
 impl Loaded {
@@ -68,12 +72,20 @@ impl Loaded {
     }
 
     fn connect(&self) -> Result<Box<dyn Broker>, String> {
-        self.spec.connect(&|r| self.resolve(r)).map_err(|e| e.message)
+        let tokens = self.spec.mapping.sign_in.as_ref().map(|_| self.sign_ins.source(self.spec.name(), &self.spec.base_url()));
+        self.spec.connect_with(&|r| self.resolve(r), tokens).map_err(|e| e.message)
+    }
+
+    /// For a brokerage opened with a browser sign-in: whether there is one. It may have run out.
+    fn signed_in(&self) -> Option<bool> {
+        self.spec.mapping.sign_in.as_ref().map(|_| self.sign_ins.signed_in(self.spec.name(), &self.spec.base_url()))
     }
 
     /// Every credential without a value, as "label (where it should come from)".
     fn missing(&self) -> Vec<String> {
-        self.spec
+        let sign_in = (self.signed_in() == Some(false)).then(|| "Brokerage sign-in (not signed in yet)".to_owned());
+        let credentials = self
+            .spec
             .missing(&|r| self.resolve(r))
             .into_iter()
             .map(|(slot, r)| {
@@ -82,8 +94,8 @@ impl Loaded {
                     CredentialRef::Setting(_) => format!("{label} (not set in Settings)"),
                     other => format!("{label} ({} is not set)", other.describe()),
                 }
-            })
-            .collect()
+            });
+        sign_in.into_iter().chain(credentials).collect()
     }
 }
 
@@ -121,6 +133,10 @@ impl Reader {
                 }
             }
         }
+        // What a sign-in gave is read where it is used, never from here.
+        if let Some(d) = doc.as_object_mut() {
+            d.remove(SIGN_IN);
+        }
         tidy(&mut doc);
         let creds: Map<String, Value> = mapping
             .credentials
@@ -135,7 +151,7 @@ impl Reader {
             .collect();
         doc["credentials"] = Value::Object(creds);
         let spec = ConnectionSpec::load(&doc, &|api| self.mapping_json(api))?;
-        Ok(Loaded { spec, values, env: self.env.clone() })
+        Ok(Loaded { spec, values, env: self.env.clone(), sign_ins: self.sign_ins.clone() })
     }
 }
 
@@ -164,6 +180,8 @@ pub struct BrokerInfo {
     pub missing_env: Vec<String>,
     /// Every credential without a value, as "label (where it should come from)".
     pub missing: Vec<String>,
+    /// For a brokerage opened with a browser sign-in: whether there is one. It may have run out.
+    pub signed_in: Option<bool>,
     /// Why the description cannot be used, if so.
     pub error: Option<String>,
     pub ready: bool,
@@ -337,7 +355,8 @@ impl Brokers {
     /// Mappings in `mappings`, connections in the Settings section [`SECTION`] (registered here).
     /// `env` must read the same environment as `settings` does.
     pub fn new(mappings: Arc<dyn ConfigStore>, settings: Arc<Settings>, allow_live: bool, env: EnvFn) -> Self {
-        let b = Self { reader: Reader { mappings, env }, settings, kill: KillSwitch::default(), allow_live, max_document_bytes: DEFAULT_MAX_DOCUMENT_BYTES };
+        let sign_ins = SignIns::new(&settings, SECTION);
+        let b = Self { reader: Reader { mappings, env, sign_ins }, settings, kill: KillSwitch::default(), allow_live, max_document_bytes: DEFAULT_MAX_DOCUMENT_BYTES };
         b.refresh_settings();
         b
     }
@@ -448,6 +467,19 @@ impl Brokers {
         Ok(v)
     }
 
+    /// Starts a browser sign-in for a saved connection. Returns the brokerage's address to open;
+    /// the browser comes back to `redirect`.
+    pub fn sign_in(&self, name: &str, redirect: &str) -> Result<String, String> {
+        let l = self.load(name)?;
+        let how = l.spec.mapping.sign_in.as_ref().ok_or_else(|| format!("`{name}` is not opened with a sign-in"))?;
+        self.reader.sign_ins.begin(name, &l.spec.base_url(), how, redirect)
+    }
+
+    /// Finishes a sign-in with what the browser came back with. Returns the connection's name.
+    pub fn finish_sign_in(&self, a: &Answer) -> Result<String, String> {
+        self.reader.sign_ins.finish(a, &|name| self.spec(name).map(|s| s.base_url()))
+    }
+
     pub fn kill_switch(&self) -> KillSwitch {
         self.kill.clone()
     }
@@ -506,6 +538,9 @@ impl Brokers {
             return Err(format!("`{name}` is a reserved word; pick another connection name"));
         }
         self.mapping_json(&mapping)?;
+        if values.get(SIGN_IN).is_some_and(|v| !v.is_null()) {
+            return Err("a brokerage sign-in cannot be written or imported: save the connection, then press its Sign in button in Settings".into());
+        }
         // Check the connection as it will be, before anything is saved. Credential values are
         // not needed for that.
         let current = self.settings.connection(SECTION, &name).filter(|c| c.kind == mapping);
@@ -645,6 +680,7 @@ impl Brokers {
                         error: live_blocked.then(|| "live trading is disabled; start the server with --allow-live".to_owned()),
                         missing_env,
                         missing,
+                        signed_in: l.signed_in(),
                         name,
                     }
                 }
@@ -659,6 +695,7 @@ impl Brokers {
                     limits: None,
                     missing_env: vec![],
                     missing: vec![],
+                    signed_in: None,
                     error: Some(e),
                     ready: false,
                 },
@@ -761,6 +798,14 @@ fn run_test(loaded: Result<Loaded, String>, symbol: Option<&str>) -> Vec<TestSte
         return steps;
     }
     let Some(mut b) = conn else { return steps };
+    // A brokerage reached over MCP: whether its tools are still the ones the mapping calls.
+    let tools = b.check_tools();
+    if !matches!(tools, Ok(None)) {
+        let ok = step("tools", &mut || tools.clone().map(|t| t.unwrap_or_default()).map_err(|e| e.message));
+        if !ok && tools.is_err_and(|e| e.kind == ErrorKind::Auth) {
+            return steps;
+        }
+    }
     step("account", &mut || b.account().map(|a| format!("cash {:.2}, equity {:.2}, buying power {:.2} {}", a.cash, a.equity, a.buying_power, a.currency)).map_err(|e| e.message));
     step("positions", &mut || b.positions().map(|p| format!("{} open position(s)", p.len())).map_err(|e| e.message));
     step("open orders", &mut || b.open_orders().map(|o| format!("{} working order(s)", o.len())).map_err(|e| e.message));
@@ -823,6 +868,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::config_store::MemoryConfig;
     use ezt_broker::fake::{FakeServer, Flavor};
+    use ezt_broker::fake_mcp::FakeMcp;
 
     /// An import file from `examples/brokers/` (`alpaca.json`, `tradier.json`, ...).
     pub(crate) fn example(file: &str) -> Value {
@@ -875,6 +921,140 @@ pub(crate) mod tests {
         let r = b.import(&[example_record("alpaca.json", "alpaca"), example_record("tradier.json", "tradier"), c]);
         assert!(r.errors.is_empty(), "{r:?}");
         (dir, b)
+    }
+
+    /// The Robinhood example at a stand-in: a connection `robinhood`, not signed in.
+    pub(crate) fn robinhood_at(dir: &Path, server: &FakeMcp) -> Brokers {
+        let b = reopen(dir, false, Arc::new(|_| None));
+        let mut m = example_mapping("robinhood");
+        m["environments"]["paper"] = json!({ "base_url": server.url() });
+        b.save_mapping(&m).unwrap();
+        b.save_connection(&json!({ "name": "robinhood", "type": "robinhood", "values": { "environment": "paper", "credentials.account": "ACC1" } })).unwrap();
+        b
+    }
+
+    const BACK: &str = "http://localhost:8787/broker-sign-in";
+
+    /// Does what the browser does: opens the address and reads where it is sent back to.
+    pub(crate) fn browse(open: &str) -> Answer {
+        let http = reqwest::blocking::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+        let r = http.get(open).send().unwrap();
+        let to = r.headers()["location"].to_str().unwrap().to_owned();
+        assert!(to.starts_with(BACK), "{to}");
+        let q: Map<String, Value> = reqwest::Url::parse(&to).unwrap().query_pairs().map(|(k, v)| (k.into_owned(), Value::String(v.into_owned()))).collect();
+        serde_json::from_value(q.into()).unwrap()
+    }
+
+    #[test]
+    fn a_browser_sign_in_opens_a_brokerage_and_lasts() {
+        let server = FakeMcp::start("ACC1", 5_000.0);
+        let dir = tempfile::tempdir().unwrap();
+        let b = robinhood_at(dir.path(), &server);
+        let info = |b: &Brokers| b.list().remove(0);
+        assert_eq!((info(&b).ready, info(&b).signed_in), (false, Some(false)));
+        assert!(info(&b).missing[0].contains("not signed in"), "{:?}", info(&b));
+        let steps = b.test("robinhood", None);
+        assert!(!steps.last().unwrap().ok && steps.last().unwrap().detail.contains("sign in to `robinhood` in Settings"), "{steps:?}");
+
+        let open = b.sign_in("robinhood", BACK).unwrap();
+        for part in ["response_type=code", "code_challenge_method=S256", "resource=http", "scope=trade", "state="] {
+            assert!(open.contains(part), "{open}");
+        }
+        let a = browse(&open);
+        assert_eq!(b.finish_sign_in(&a).unwrap(), "robinhood");
+        // The same answer a second time is worth nothing.
+        assert!(b.finish_sign_in(&a).unwrap_err().contains("under way"));
+        assert_eq!((info(&b).ready, info(&b).signed_in), (true, Some(true)));
+        let steps = b.test("robinhood", None);
+        assert!(steps.iter().all(|s| s.ok) && steps[1].detail.contains("all 6 that are used fit"), "{steps:?}");
+
+        // Nothing it gave is shown or exported.
+        for text in [b.settings.view().to_string(), b.settings.export().to_string(), b.settings("robinhood").unwrap().to_string(), format!("{:?}", b.list())] {
+            assert!(!text.contains("tok-access") && !text.contains("tok-refresh"), "{text}");
+        }
+        // It is renewed when it runs out, for every connection in use and after a restart.
+        let (mut one, mut two) = (b.connect("robinhood").unwrap(), b.connect("robinhood").unwrap());
+        for _ in 0..3 {
+            server.expire();
+            assert_eq!(one.account().unwrap().cash, 5_000.0);
+            assert_eq!(two.account().unwrap().cash, 5_000.0);
+        }
+        server.expire();
+        let again = reopen(dir.path(), false, Arc::new(|_| None));
+        assert!(again.connect("robinhood").unwrap().account().is_ok());
+        // Taken back at the brokerage: it says what to do.
+        server.revoke();
+        let e = again.connect("robinhood").unwrap().account().unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Auth);
+        assert!(e.message.contains("sign in to `robinhood` in Settings"), "{e}");
+    }
+
+    #[test]
+    fn many_at_once_renew_a_sign_in_once() {
+        let server = FakeMcp::start("ACC1", 5_000.0);
+        let dir = tempfile::tempdir().unwrap();
+        let b = robinhood_at(dir.path(), &server);
+        b.finish_sign_in(&browse(&b.sign_in("robinhood", BACK).unwrap())).unwrap();
+        server.expire();
+        let all: Vec<_> = (0..8).map(|_| b.connect("robinhood").unwrap()).map(|mut c| std::thread::spawn(move || c.account().map(|a| a.cash))).collect();
+        for t in all {
+            assert_eq!(t.join().unwrap().unwrap(), 5_000.0);
+        }
+    }
+
+    #[test]
+    fn a_sign_in_belongs_to_its_connection_and_server() {
+        let (server, other) = (FakeMcp::start("ACC1", 1.0), FakeMcp::start("ACC1", 2.0));
+        let dir = tempfile::tempdir().unwrap();
+        let b = robinhood_at(dir.path(), &server);
+        // It cannot be written by hand or imported.
+        let e = b.save_connection(&json!({ "name": "robinhood", "type": "robinhood", "values": { "sign_in": "{}" } })).unwrap_err();
+        assert!(e.contains("press its Sign in button"), "{e}");
+        assert!(b.sign_in("nope", BACK).is_err());
+        // One begun elsewhere, or with a made-up state, is not finished here.
+        let dir2 = tempfile::tempdir().unwrap();
+        let theirs = robinhood_at(dir2.path(), &server);
+        let a = browse(&theirs.sign_in("robinhood", BACK).unwrap());
+        assert!(b.finish_sign_in(&a).unwrap_err().contains("another account"));
+        // An answer from another sign-in server is not used.
+        let mut a = browse(&b.sign_in("robinhood", BACK).unwrap());
+        a.iss = Some("https://evil.example".into());
+        assert!(b.finish_sign_in(&a).unwrap_err().contains("another sign-in server"));
+        // Only the newest one of a connection counts.
+        let first = browse(&b.sign_in("robinhood", BACK).unwrap());
+        let second = browse(&b.sign_in("robinhood", BACK).unwrap());
+        assert!(b.finish_sign_in(&first).is_err());
+        b.finish_sign_in(&second).unwrap();
+        // The mapping now points somewhere else: what the first server gave never goes there.
+        let mut m = example_mapping("robinhood");
+        m["environments"]["paper"] = json!({ "base_url": other.url() });
+        b.save_mapping(&m).unwrap();
+        assert_eq!(b.list()[0].signed_in, Some(false));
+        assert!(b.connect("robinhood").unwrap().account().unwrap_err().message.contains("not signed in"));
+        // Cleared like any other credential.
+        b.settings.update_connection(SECTION, "robinhood", None, None, &Map::from_iter([(SIGN_IN.to_owned(), Value::Null)])).unwrap();
+        assert!(b.settings.connection(SECTION, "robinhood").unwrap().values.get(SIGN_IN).map_or(true, Value::is_null));
+    }
+
+    #[test]
+    fn a_sign_in_that_fails_says_why() {
+        let server = FakeMcp::start("ACC1", 1.0);
+        let dir = tempfile::tempdir().unwrap();
+        let b = robinhood_at(dir.path(), &server);
+        server.refuse_sign_in(true);
+        let a = browse(&b.sign_in("robinhood", BACK).unwrap());
+        assert!(b.finish_sign_in(&a).unwrap_err().contains("access was not given"));
+        server.refuse_sign_in(false);
+        // A brokerage that only sends people back to their own computer.
+        server.only_local();
+        assert!(b.sign_in("robinhood", BACK).is_ok());
+        let e = b.sign_in("robinhood", "https://studio.example/broker-sign-in").unwrap_err();
+        assert!(e.contains("only addresses on this computer"), "{e}");
+        server.without_pkce();
+        assert!(b.sign_in("robinhood", BACK).unwrap_err().contains("PKCE"));
+        // A brokerage opened with a key has no such button.
+        b.import(&[example("tradier.json")]);
+        assert!(b.sign_in("tradier-sandbox", BACK).unwrap_err().contains("not opened with a sign-in"));
     }
 
     #[test]

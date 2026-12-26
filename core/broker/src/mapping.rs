@@ -1,5 +1,6 @@
-//! A broker *mapping*: how one brokerage's HTTP API expresses the platform's
-//! operations (account, positions, quotes, orders, option spreads).
+//! A broker *mapping*: how one brokerage's API expresses the platform's
+//! operations (account, positions, quotes, orders, option spreads). The API is
+//! plain HTTP, or an MCP server's tools (`"protocol": "mcp"`).
 //!
 //! A mapping is a JSON document that describes an API, not an account: it names the hosts of each environment (`paper`,
 //! `live`), the credentials the API needs as *slots* (`token`, `account`...),
@@ -18,6 +19,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
+/// The settings key a connection's sign-in is kept under (see [`SignIn`]).
+pub const SIGN_IN: &str = "sign_in";
+
 /// The current mapping format.
 pub const FORMAT: u32 = 1;
 
@@ -33,6 +37,14 @@ pub struct Mapping {
     pub title: String,
     #[serde(default)]
     pub description: String,
+    /// `http` (the default) or `mcp`: every operation then names a `tool` of the MCP server
+    /// at `base_url` and its `arguments`, instead of a `path`.
+    #[serde(default)]
+    pub protocol: Protocol,
+    /// The account is opened by signing in at the brokerage in a browser (OAuth), for an MCP
+    /// server that asks for it. The program that keeps the connection does the sign-in.
+    #[serde(default)]
+    pub sign_in: Option<SignIn>,
     pub environments: Environments,
     /// Credential slots the API needs; templates use them as `{cred.NAME}`.
     #[serde(default)]
@@ -54,6 +66,10 @@ pub struct Mapping {
     /// Text in a refusal that means "too many requests", for APIs that don't answer 429.
     #[serde(default)]
     pub throttle_text: Option<String>,
+    /// For `mcp`: words in a tool's error that mean the service failed, not that it refused.
+    /// An order that ends in one may have been placed, so it is reported as unknown.
+    #[serde(default = "default_outage_text")]
+    pub outage_text: Vec<String>,
 
     pub account: Endpoint,
     pub positions: Endpoint,
@@ -115,8 +131,33 @@ fn default_auth_status() -> Vec<u16> {
     vec![401]
 }
 
+fn default_outage_text() -> Vec<String> {
+    ["timeout", "timed out", "unavailable", "internal", "try again", "gateway"].into_iter().map(String::from).collect()
+}
+
 fn default_error_paths() -> Vec<String> {
     ["message", "error", "errors.error", "fault.faultstring", "detail", "errors[0]"].into_iter().map(String::from).collect()
+}
+
+/// How requests are sent.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Protocol {
+    #[default]
+    Http,
+    /// Model Context Protocol: tool calls over its Streamable HTTP transport.
+    Mcp,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct SignIn {
+    /// What to ask permission for. Default: what the server says it needs.
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    /// Shown next to the sign-in button.
+    #[serde(default)]
+    pub help: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -212,21 +253,31 @@ pub struct Endpoint {
     pub method: String,
     /// Relative path (joined to the environment's `base_url`) or `{url.NAME}/...`.
     /// `{symbol}`, `{id}`, `{client_id}` and `{cred.NAME}` are filled in.
+    #[serde(default)]
     pub path: String,
+    /// For `mcp`: the tool to call.
+    #[serde(default)]
+    pub tool: Option<String>,
     #[serde(default)]
     pub query: BTreeMap<String, String>,
-    #[serde(default)]
+    /// The request body, or (as `arguments`) the tool's arguments.
+    #[serde(default, alias = "arguments")]
     pub body: Option<Value>,
     /// Where the useful object is (or the array, for lists). Default: the whole reply.
     #[serde(default)]
     pub at: Option<String>,
     /// For a list: take the item whose field at this path equals what is looked up
-    /// (the symbol for `quote`, the client id for `order_by_client_id`).
+    /// (the symbol for `quote`, the order id for `order`, the client id for
+    /// `order_by_client_id`).
     #[serde(default)]
     pub find: Option<String>,
     /// For `open_orders` and `order_by_client_id`: the list comes in pages.
     #[serde(default)]
     pub paging: Option<Paging>,
+    /// For `open_orders`, `order_by_client_id` and `positions`: a reply names where the
+    /// rest of the list starts.
+    #[serde(default)]
+    pub cursor: Option<Cursor>,
     /// Field name -> path inside the reply (`a.b[0].c`, alternatives with `|`).
     #[serde(default)]
     pub map: BTreeMap<String, String>,
@@ -244,6 +295,16 @@ pub struct Paging {
     pub per_page: u32,
 }
 
+/// How to ask for the rest of a list, when a reply says where it goes on.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Cursor {
+    /// The query parameter (or tool argument) the cursor is sent as.
+    pub send: String,
+    /// Where the next cursor is in a reply; missing, null or empty means the end.
+    pub next: String,
+}
+
 fn get() -> String {
     "GET".into()
 }
@@ -257,7 +318,11 @@ fn post() -> String {
 pub struct PlaceEndpoint {
     #[serde(default = "post")]
     pub method: String,
+    #[serde(default)]
     pub path: String,
+    /// For `mcp`: the tool to call; the bodies below are its arguments.
+    #[serde(default)]
+    pub tool: Option<String>,
     #[serde(default)]
     pub body_format: BodyFormat,
     /// One body per order kind. Placeholders: `{symbol} {underlying} {option_symbol} {class}
@@ -284,7 +349,11 @@ pub struct PlaceEndpoint {
 pub struct MultiLegEndpoint {
     #[serde(default = "post")]
     pub method: String,
+    #[serde(default)]
     pub path: String,
+    /// For `mcp`: the tool to call; the bodies below are its arguments.
+    #[serde(default)]
+    pub tool: Option<String>,
     #[serde(default)]
     pub body_format: BodyFormat,
     /// One body per net price. Placeholders: `{underlying} {class} {tif} {client_id} {price} {cred.NAME}`.
@@ -451,6 +520,9 @@ pub struct QuantityRules {
     pub equity: QtyRule,
     #[serde(default = "whole")]
     pub option: QtyRule,
+    /// The most decimals an amount of shares may have; more are rounded down.
+    #[serde(default)]
+    pub equity_decimals: Option<u32>,
 }
 
 fn whole() -> QtyRule {
@@ -459,7 +531,7 @@ fn whole() -> QtyRule {
 
 impl Default for QuantityRules {
     fn default() -> Self {
-        Self { equity: QtyRule::Any, option: QtyRule::Whole }
+        Self { equity: QtyRule::Any, option: QtyRule::Whole, equity_decimals: None }
     }
 }
 
@@ -473,10 +545,27 @@ pub struct ClientIdRule {
     pub replace: Option<String>,
     #[serde(default)]
     pub max_len: Option<usize>,
+    /// Send a UUID made from our id instead (always the same one for the same id).
+    #[serde(default)]
+    pub uuid: bool,
+}
+
+/// A UUID that depends only on `id`, laid out as a name-based (version 5) one.
+fn uuid_of(id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&Sha256::digest(format!("eztrading:{id}").as_bytes())[..16]);
+    b[6] = (b[6] & 0x0f) | 0x50;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
 }
 
 impl ClientIdRule {
     pub fn apply(&self, id: &str) -> String {
+        if self.uuid {
+            return uuid_of(id);
+        }
         let rep = self.replace.as_deref().and_then(|r| r.chars().next()).unwrap_or('-');
         let out: String = id.chars().map(|c| if self.charset.allows(c) { c } else { rep }).collect();
         match self.max_len {
@@ -494,7 +583,7 @@ pub struct IdRule {
 }
 
 /// True for an `http://` URL on this machine (allowed only for local test servers).
-pub(crate) fn is_local(url: &str) -> bool {
+pub fn is_local(url: &str) -> bool {
     let h = host(url);
     url.starts_with("http://") && (h == "127.0.0.1" || h == "localhost" || h == "[::1]")
 }
@@ -552,9 +641,75 @@ pub(crate) fn valid_name(n: &str) -> bool {
 impl Mapping {
     /// Parse and check a mapping.
     pub fn parse(v: &Value) -> std::result::Result<Mapping, String> {
-        let m: Mapping = serde_json::from_value(v.clone()).map_err(|e| e.to_string())?;
+        let mut m: Mapping = serde_json::from_value(v.clone()).map_err(|e| e.to_string())?;
         m.check(v)?;
+        if m.protocol == Protocol::Mcp {
+            // Whether a call may be repeated follows from what it does, not from HTTP.
+            let reads = [&mut m.account, &mut m.positions, &mut m.quote, &mut m.order, &mut m.open_orders];
+            let optional = [&mut m.order_by_client_id, &mut m.option_expirations, &mut m.option_strikes, &mut m.option_chain];
+            for e in reads.into_iter().chain(optional.into_iter().flatten()) {
+                e.method = get();
+            }
+            m.cancel_order.method = post();
+            m.place_order.method = post();
+            if let Some(p) = &mut m.place_multileg {
+                p.method = post();
+            }
+        }
         Ok(m)
+    }
+
+    /// For `mcp`: every tool the mapping calls, as (what for, tool, argument names).
+    pub fn tools(&self) -> Vec<(&'static str, &str, Vec<String>)> {
+        fn names(v: &Value) -> Vec<String> {
+            v.as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default()
+        }
+        let mut out = vec![];
+        for (what, e) in self.endpoints() {
+            if let Some(t) = &e.tool {
+                let mut args = e.body.as_ref().map(names).unwrap_or_default();
+                args.extend(e.cursor.as_ref().map(|c| c.send.clone()));
+                out.push((what, t.as_str(), args));
+            }
+        }
+        if let Some(t) = &self.place_order.tool {
+            for (what, body) in [("place_order.market", &self.place_order.market), ("place_order.limit", &self.place_order.limit), ("place_order.stop", &self.place_order.stop)] {
+                out.push((what, t.as_str(), names(body)));
+            }
+        }
+        if let Some((p, t)) = self.place_multileg.as_ref().and_then(|p| p.tool.as_ref().map(|t| (p, t))) {
+            for (what, body) in [("place_multileg.market", Some(&p.market)), ("place_multileg.debit", Some(&p.debit)), ("place_multileg.credit", Some(&p.credit)), ("place_multileg.even", p.even.as_ref())] {
+                if let Some(body) = body {
+                    let mut args = names(body);
+                    match p.legs.style {
+                        LegStyle::Array => args.extend(p.legs.field.clone()),
+                        LegStyle::Indexed => {}
+                    }
+                    out.push((what, t.as_str(), args));
+                }
+            }
+        }
+        out
+    }
+
+    /// Every operation that is a plain request, by name.
+    fn endpoints(&self) -> Vec<(&'static str, &Endpoint)> {
+        let mut out = vec![
+            ("account", &self.account),
+            ("positions", &self.positions),
+            ("quote", &self.quote),
+            ("cancel_order", &self.cancel_order),
+            ("order", &self.order),
+            ("open_orders", &self.open_orders),
+        ];
+        let optional = [
+            ("order_by_client_id", &self.order_by_client_id),
+            ("option_expirations", &self.option_expirations),
+            ("option_strikes", &self.option_strikes),
+            ("option_chain", &self.option_chain),
+        ];
+        out.extend(optional.into_iter().filter_map(|(what, e)| Some((what, e.as_ref()?))));
+        out
     }
 
     fn env_list(&self) -> Vec<(Environment, &EnvUrls)> {
@@ -655,36 +810,35 @@ impl Mapping {
         if let Some(p) = bad {
             return Err(format!("`{{{p}}}` is not a known placeholder (credentials must be declared under `credentials`)"));
         }
-        let mut paths: Vec<(&str, &str, &str)> = vec![
-            ("account", &self.account.path, &self.account.method),
-            ("positions", &self.positions.path, &self.positions.method),
-            ("quote", &self.quote.path, &self.quote.method),
-            ("place_order", &self.place_order.path, &self.place_order.method),
-            ("cancel_order", &self.cancel_order.path, &self.cancel_order.method),
-            ("order", &self.order.path, &self.order.method),
-            ("open_orders", &self.open_orders.path, &self.open_orders.method),
-        ];
-        if let Some(l) = &self.order_by_client_id {
-            paths.push(("order_by_client_id", &l.path, &l.method));
-        }
+        let mut calls: Vec<(&str, &str, &str, Option<&String>)> = self.endpoints().into_iter().map(|(what, e)| (what, e.path.as_str(), e.method.as_str(), e.tool.as_ref())).collect();
+        calls.push(("place_order", &self.place_order.path, &self.place_order.method, self.place_order.tool.as_ref()));
         if let Some(m) = &self.place_multileg {
-            paths.push(("place_multileg", &m.path, &m.method));
+            calls.push(("place_multileg", &m.path, &m.method, m.tool.as_ref()));
         }
-        if let Some(e) = &self.option_expirations {
-            paths.push(("option_expirations", &e.path, &e.method));
-        }
-        if let Some(e) = &self.option_strikes {
-            paths.push(("option_strikes", &e.path, &e.method));
-        }
-        if let Some(e) = &self.option_chain {
-            paths.push(("option_chain", &e.path, &e.method));
-        }
-        for e in std::iter::once(&self.open_orders).chain(&self.order_by_client_id) {
+        for (what, e) in self.endpoints() {
             if e.paging.as_ref().is_some_and(|p| p.per_page == 0) {
                 return Err("`paging.per_page` must be at least 1".into());
             }
+            if e.paging.is_some() && !["open_orders", "order_by_client_id"].contains(&what) {
+                return Err(format!("`{what}.paging`: only `open_orders` and `order_by_client_id` are read in pages"));
+            }
+            if e.cursor.is_some() && !["open_orders", "order_by_client_id", "positions"].contains(&what) {
+                return Err(format!("`{what}.cursor`: only `open_orders`, `order_by_client_id` and `positions` go on from a cursor"));
+            }
+            if e.cursor.is_some() && e.paging.is_some() {
+                return Err(format!("`{what}` has both `paging` and `cursor`: pick the one the API uses"));
+            }
         }
-        for (what, path, method) in paths {
+        if self.protocol == Protocol::Mcp {
+            return self.check_mcp(&calls).and_then(|_| self.check_rest());
+        }
+        if self.sign_in.is_some() {
+            return Err("`sign_in` is for an MCP server (`\"protocol\": \"mcp\"`)".into());
+        }
+        for (what, path, method, tool) in calls {
+            if tool.is_some() {
+                return Err(format!("`{what}.tool` is for an MCP server (`\"protocol\": \"mcp\"`)"));
+            }
             Method::from_bytes(method.to_uppercase().as_bytes()).map_err(|_| format!("`{what}.method` is not an HTTP method"))?;
             if !(path.starts_with('/') || path.starts_with("{url.")) {
                 return Err(format!("`{what}.path` must start with `/` or `{{url.NAME}}` (requests only go to the hosts under `environments`)"));
@@ -693,6 +847,44 @@ impl Mapping {
                 return Err(format!("`{what}.path`: `{{url.NAME}}` must be followed by `/`"));
             }
         }
+        self.check_rest()
+    }
+
+    /// What an MCP mapping has instead of paths.
+    fn check_mcp(&self, calls: &[(&str, &str, &str, Option<&String>)]) -> std::result::Result<(), String> {
+        for (what, path, _, tool) in calls {
+            match tool {
+                None => return Err(format!("`{what}.tool` is needed: the name of the MCP server's tool")),
+                Some(t) if t.is_empty() || t.len() > 128 || t.chars().any(|c| c.is_control() || c.is_whitespace()) => return Err(format!("`{what}.tool` is not a tool name")),
+                Some(_) => {}
+            }
+            if !path.is_empty() {
+                return Err(format!("`{what}.path`: an MCP server is called by `tool`, at the environment's `base_url`"));
+            }
+        }
+        for (what, e) in self.endpoints() {
+            if !e.query.is_empty() || e.paging.is_some() {
+                return Err(format!("`{what}`: a tool takes `arguments` (and `cursor`), not `query` or `paging`"));
+            }
+            if e.body.as_ref().is_some_and(|b| !b.is_object()) {
+                return Err(format!("`{what}.arguments` is an object"));
+            }
+        }
+        for (what, body) in [("market", &self.place_order.market), ("limit", &self.place_order.limit), ("stop", &self.place_order.stop)] {
+            if !body.is_object() {
+                return Err(format!("`place_order.{what}` is an object: the tool's arguments"));
+            }
+        }
+        for (_, u) in self.env_list() {
+            if !u.urls.is_empty() {
+                return Err("`urls`: an MCP server has one address, `base_url`".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// The checks that don't depend on how requests are sent.
+    fn check_rest(&self) -> std::result::Result<(), String> {
         if !self.account.map.contains_key("cash") {
             return Err("`account.map` needs `cash`".into());
         }
@@ -751,7 +943,7 @@ impl Mapping {
                 })
             })
             .collect();
-        let fields: Vec<Value> = self
+        let mut fields: Vec<Value> = self
             .credentials
             .iter()
             .map(|(k, s)| {
@@ -764,12 +956,18 @@ impl Mapping {
                 json!({"key": format!("credentials.{k}"), "label": s.label, "kind": "secret", "required": false, "needed": !s.optional, "help": help})
             })
             .collect();
+        if let Some(s) = &self.sign_in {
+            // Filled in by the sign-in, never by hand; a form shows a button for it.
+            let help = if s.help.is_empty() { "Sign in at the brokerage in your browser." } else { &s.help };
+            fields.insert(0, json!({"key": SIGN_IN, "label": "Brokerage sign-in", "kind": "secret", "required": false, "needed": true, "help": help}));
+        }
         json!({
             "name": self.api,
             "label": if self.title.is_empty() { &self.api } else { &self.title },
             "help": self.description,
             "fields": fields,
             "environments": environments,
+            "sign_in": self.sign_in.is_some(),
             "capabilities": {
                 "options": self.supports_options(),
                 "multileg": self.supports_multileg(),
@@ -841,7 +1039,7 @@ mod tests {
 
     #[test]
     fn client_ids_are_rewritten_to_fit() {
-        let r = ClientIdRule { charset: Charset::AlnumDash, replace: None, max_len: Some(6) };
+        let r = ClientIdRule { charset: Charset::AlnumDash, replace: None, max_len: Some(6), uuid: false };
         assert_eq!(r.apply("dep_1/x"), "dep-1-");
         assert_eq!(ClientIdRule::default().apply("a_b"), "a_b");
     }

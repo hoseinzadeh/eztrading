@@ -1,0 +1,21 @@
+{
+  "format": "eztrading-settings/1",
+  "sections": {
+    "database": {
+      "connections": [
+        {
+          "name": "digitalocean",
+          "type": "postgres",
+          "values": {
+            "host": "",
+            "port": 25060,
+            "database": "defaultdb",
+            "user": "doadmin",
+            "tls": "require",
+            "init_schema": true
+          }
+        }
+      ]
+    }
+  }
+}

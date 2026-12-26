@@ -1,0 +1,16 @@
+{
+  "id": "groq",
+  "group": "ai",
+  "name": "Groq",
+  "about": "Open models, fast",
+  "page": {
+    "label": "Open Groq's keys page",
+    "url": "https://console.groq.com/keys"
+  },
+  "steps": [
+    "Open the Groq console and sign in, or make an account.",
+    "Press Create API Key and copy it.",
+    "Paste the key below, press Test, then Save."
+  ],
+  "note": "Groq is a trademark of Groq LLC and/or its affiliates."
+}

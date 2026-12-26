@@ -162,7 +162,7 @@ See [examples/inference-providers/README.md](../examples/inference-providers/REA
 
 ## Strategy Studio
 
-The same agent powers the AI tab of [Strategy Studio](studio.md), where the result
+The same agent powers the Assistant tab of [Strategy Studio](studio.md), where the result
 appears next to the editor, the diagram, the backtest and the tests.
 
 ## Development

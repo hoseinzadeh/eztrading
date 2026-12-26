@@ -1,0 +1,22 @@
+{
+  "id": "alpaca",
+  "group": "broker",
+  "name": "Alpaca",
+  "about": "US stocks",
+  "page": {
+    "label": "Open Alpaca's dashboard",
+    "url": "https://app.alpaca.markets/brokerage/dashboard/overview"
+  },
+  "steps": [
+    "Open Alpaca and sign in, or sign up. Every account has paper trading, with no real money.",
+    "Click the account number at the top left and pick your paper account.",
+    "Under API Keys on the right, press Generate New Keys. The secret is shown only once.",
+    "Paste both below, press Test, then Save. Test only reads: it never places an order."
+  ],
+  "note": "Starts on paper trading. Paper and live keys differ.",
+  "fields": [
+    "credentials.key_id",
+    "credentials.secret_key",
+    "environment"
+  ]
+}

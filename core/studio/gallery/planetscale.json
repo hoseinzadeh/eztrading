@@ -1,0 +1,24 @@
+{
+  "id": "planetscale",
+  "group": "database",
+  "name": "PlanetScale",
+  "about": "Hosted MySQL",
+  "page": {
+    "label": "Open PlanetScale",
+    "url": "https://app.planetscale.com"
+  },
+  "steps": [
+    "Make a MySQL database. In its settings, allow foreign keys, and leave safe migrations off for the branch.",
+    "Press Connect, make a password, and copy the host, user and password below.",
+    "Press Test, then Save."
+  ],
+  "fields": [
+    "host",
+    "port",
+    "database",
+    "user",
+    "password",
+    "tls",
+    "init_schema"
+  ]
+}

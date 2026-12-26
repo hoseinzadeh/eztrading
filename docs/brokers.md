@@ -13,8 +13,8 @@ for a brokerage with a conventional HTTP API; see [Connections and mappings](#co
 >
 > * Nothing is built in: Studio starts with no brokerage at all, and you add the
 >   mappings and connections you want (by importing JSON, or in Settings).
-> * Everything here was tested against **local imitations** of two brokerage APIs
->   (`ezt-fakebroker`), never against a real brokerage. The example Alpaca and
+> * Everything here was tested against **local imitations** of three brokerage APIs
+>   (`ezt-fakebroker`), never against a real brokerage. The example Alpaca, Robinhood and
 >   Tradier mappings in [`examples/brokers/`](../examples/brokers/) (see [tradier.md](tradier.md))
 >   were written from those services' public documentation and are **unverified**. Use the **Test** button, then the paper
 >   or sandbox environment, before trusting any connection.
@@ -45,7 +45,7 @@ The import is saved, so later starts need no `--import`. `alpaca.json` brings th
 Alpaca mapping and an `alpaca-paper` connection; `/tmp/demo.json` adds `demo`,
 pointed at the local stand-in.
 
-Open **Live → Brokerage connections → Test**, deploy a strategy with *Orders go
+Open **Live → Brokerage accounts → Test**, deploy a strategy with *Orders go
 to: demo*, and move the market:
 
 ```sh
@@ -210,8 +210,10 @@ There are four ways to put them there:
 The example files in [`examples/brokers/`](../examples/brokers/) are only examples:
 nothing loads them unless you import them. [`tradier.json`](../examples/brokers/tradier.json)
 and [`alpaca.json`](../examples/brokers/alpaca.json) each hold a mapping and a paper
-connection; [`tradier-live.json.example`](../examples/brokers/tradier-live.json.example)
-is a real-money Tradier connection, to import after `tradier.json` (see [tradier.md](tradier.md)).
+connection. [`robinhood.json`](../examples/brokers/robinhood.json) opens with a sign-in in the
+browser and has real money only ([below](#robinhood)).
+[`tradier-live.json.example`](../examples/brokers/tradier-live.json.example) is a real-money
+Tradier connection, to import after `tradier.json` (see [tradier.md](tradier.md)).
 
 ### The import file
 
@@ -272,8 +274,8 @@ missing, by name. An older connection document's `{"store": "KEY"}` credential i
 refused on import; type the value in Settings instead.
 
 Every brokerage, Tradier included, goes through the same generic adapter
-(`RestBroker`, `core/broker/src/rest.rs`) driven by its mapping. There is no
-brokerage-specific code.
+(`RestBroker`, `core/broker/src/rest.rs`) driven by its mapping, whether the
+brokerage has an HTTP API or an MCP server. There is no brokerage-specific code.
 
 A mapping that a connection still uses cannot be removed through the API, and
 neither can a connection a running deployment trades or reads quotes through. (The
@@ -420,9 +422,87 @@ does not have it. After a timeout or lost reply the adapter asks
 `order_by_client_id`; without it the order is reported as "may or may not have
 been placed" and the deployment stops.
 
-**Not expressible in a mapping:** sign-ins that need a browser or token refresh
-(OAuth), streaming APIs (websockets), FIX, and request signing (HMAC). A brokerage
+**Not expressible in a mapping:** a browser sign-in for an API that is not an MCP
+server, streaming APIs (websockets), FIX, and request signing (HMAC). A brokerage
 that needs one of these needs Rust code: implement the `Broker` trait (see below).
+
+### Brokerages with an MCP server
+
+Some brokerages let programs trade through an MCP server (the
+[Model Context Protocol](https://modelcontextprotocol.io)), a list of named tools
+that AI assistants also use. A bot can use one like any other brokerage: the strategy
+decides, and Studio calls the tools itself. No AI model takes part, and the same
+limits, kill switch, emergency stop and restart rules apply. A mapping says
+`"protocol": "mcp"`, gives the server's address as `base_url`, and names a `tool` with its
+`arguments` where another mapping has a `path` with its `query` or `body`:
+
+```json
+"protocol": "mcp",
+"environments": { "live": { "base_url": "https://agent.example.com/mcp/trading" } },
+"sign_in": { "scopes": ["trade"], "help": "Opens Example in your browser" },
+"quote": {
+  "tool": "get_equity_quotes",
+  "arguments": { "symbols": ["{symbol}"] },
+  "at": "data.results", "find": "quote.symbol",
+  "map": { "last": "quote.last_trade_price", "bid": "quote.bid_price", "ask": "quote.ask_price" }
+},
+"place_order": {
+  "tool": "place_equity_order",
+  "market": { "symbol": "{symbol}", "side": "{side}", "quantity": "{qty}", "type": "market", "ref_id": "{client_id}" }
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `tool`, `arguments` | The tool to call and what to give it. An order's `market`, `limit` and `stop` templates are its arguments. `at`, `find` and `map` then read the answer as usual, from the tool's structured content or from JSON in its text. |
+| `cursor` | For a list in pages: `{"send": "cursor", "next": "data.next_cursor"}`, the argument to send and where the next one is in the answer. |
+| `sign_in` | The server wants a sign-in in the browser. `scopes` are asked for (the server's own list when left out); `help` is shown in Settings. Leave `sign_in` out for a server that takes a key in `headers`. |
+| `outage_text` | Words in a tool's error that mean the brokerage is down or busy. Any other error of a tool that places an order is a refusal, which the strategy sees as a `rejected` order. |
+| `quantity.equity_decimals` | With `any`: how many decimals of a share the brokerage takes. The rest is cut off, with a note. |
+| `client_id.uuid` | The brokerage wants a UUID: one is worked out from our client id, always the same one. |
+
+Before it places an order, the adapter checks that the server still offers the tools the
+mapping uses, with the arguments the mapping gives them. If one changed, orders are held
+back until the mapping is updated. The **Test** button shows the same check. An order
+whose answer was lost is never sent again.
+
+**The sign-in.** Save the connection, then press **Sign in** next to it. The
+brokerage's own page opens in a new tab, and Studio gets a key for this one connection when
+you allow it: your password never reaches Studio. The key is kept like every other secret
+(encrypted in the database), goes only to the server it was made for, and is
+renewed by itself. When the brokerage takes it back, deployments stop and say
+"sign in to ... in Settings". **Clear** in the connection's form removes it here; to end it at
+the brokerage, remove EZTrading there. The server must offer OAuth 2.1 with PKCE and let
+programs register themselves, as the MCP specification describes.
+
+* The browser is sent back to this Studio (`/broker-sign-in`), at the address you opened it
+  with. Some brokerages accept only programs on your own computer: a hosted Studio is then
+  told so by the brokerage, and shows it.
+* A sign-in cannot be put in a file or exported.
+* Only deployments in Studio can use such a connection. The order server of a cluster cannot
+  yet: it reports that the connection is not signed in.
+
+#### Robinhood
+
+[`robinhood.json`](../examples/brokers/robinhood.json), also a button in Settings →
+Brokerage accounts, connects a Robinhood *agentic account*: a separate account
+that holds only what you move into it. US stocks only, no options and no short selling.
+
+**It is real money from the first order**: Robinhood describes no practice mode for it.
+So Studio must run with `--allow-live`, and the connection needs both value limits (see
+[Real money](#real-money)); the file starts with $100 per order and $300 per position.
+The mapping was written from public descriptions of Robinhood's tools and tested only
+against an imitation of them. **Nobody has tried it on a real account.** Press Test first (it only
+reads), then start with an amount you can afford to lose.
+
+To try everything without an account, run the imitation:
+
+```sh
+cargo run -p broker --bin ezt-fakebroker -- --flavor mcp --price ACME=100
+```
+
+Then add a `paper` environment with the address it prints to a copy of the mapping
+(`"paper": { "base_url": "http://127.0.0.1:18900/mcp/trading" }`), import it, and sign in.
 
 ### In Settings
 
@@ -535,6 +615,8 @@ deployment is restored (state from the log) but stays paused, saying why.
 | `PUT /api/brokers/connections/{name}` `{"type", "values"}` | Add or edit a connection (a `name` in the body must match); values left out are kept |
 | `DELETE /api/brokers/connections/{name}` | Remove a connection no running deployment uses |
 | `GET` / `PUT` / `DELETE /api/brokers/mappings/{api}` | Read, add or replace (its `api` must match), or remove a mapping no connection uses |
+| `POST /api/brokers/connections/{name}/sign-in` | Start a sign-in in the browser; replies with the address to `open` |
+| `POST /api/brokers/sign-in` `{"state", "code", "iss"?}` | Finish it, with what the browser came back to `/broker-sign-in` with |
 | `POST /api/brokers/{name}/test` `{"symbol"?}` | Read-only check: credentials, account, positions, open orders, a quote. Never places an order. |
 | `POST /api/brokers/kill` `{"on": true\|false}` | Kill switch |
 | `POST /api/live/emergency-stop` | Kill switch on, pause and cancel as above |
@@ -563,6 +645,9 @@ stateful fake brokerage you can test against.
   lists, options, spreads, per-contract sizes); mapping and connection checks
   (credentials only from the names given, requests only to the mapping's hosts,
   live connections never redirected).
+* The MCP side against a local imitation of Robinhood's server (`ezt_broker::fake_mcp`):
+  reads, orders, lost replies, tools that changed, the whole sign-in, renewal by several
+  deployments at once, a sign-in taken back, and a bot trading through it.
 * Studio tests: orders reaching a broker, strategy trading through a brokerage,
   restart recovery without re-sending, a crash between sending and logging an
   order, outages, missing credentials after a restart, limits, the kill switch and

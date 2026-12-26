@@ -1,0 +1,18 @@
+{
+  "id": "robinhood",
+  "group": "broker",
+  "name": "Robinhood",
+  "about": "US stocks, real money only",
+  "steps": [
+    "In Robinhood, open an agentic account and put in only what a bot may lose. It is separate from your main account.",
+    "Type that account's number below, check the limits, then press Save.",
+    "In the list, press Sign in next to the connection and allow EZTrading. Then press Test: it only reads and never places an order."
+  ],
+  "note": "There is no practice mode here. EZTrading's Robinhood setup was written from public descriptions and has never been tried on a real account, so start very small. Bots can use it only when Studio was started with --allow-live.",
+  "fields": [
+    "credentials.account",
+    "limits.max_order_value",
+    "limits.max_position_value",
+    "limits.max_orders"
+  ]
+}

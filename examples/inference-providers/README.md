@@ -9,6 +9,10 @@ into Strategy Studio (`POST /api/inference/import`, or the settings page).
 `ANTHROPIC_API_KEY` when imported with `ezt-db`. See
 [docs/inference.md](../../docs/inference.md).
 
+Reply paths (`response.text` and the token counts) are dotted: a number picks an
+item of a list, `*` the first item that has the rest of the path, and `+` adds
+two counts together.
+
 A mapping never contains a key. `{{key}}` is filled in from the connection's
 key (entered in Settings, or an environment variable; see the docs).
 

@@ -30,7 +30,7 @@
           ]
         },
         "response": {
-          "text": "content.0.text",
+          "text": "content.*.text",
           "input_tokens": "usage.input_tokens",
           "output_tokens": "usage.output_tokens",
           "error": "error.message"

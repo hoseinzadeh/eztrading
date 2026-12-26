@@ -14,8 +14,8 @@ EZTrading: you import the example file, or write your own mapping.
 
 ## 1. Credentials (local only)
 
-Create a sandbox account at <https://developer.tradier.com> and copy its access
-token and account number. Either type them into Settings later (they are saved
+With a Tradier brokerage account, open <https://web.tradier.com/user/api> and copy the sandbox
+access token and account number. Either type them into Settings later (they are saved
 encrypted and never shown again), or keep them in your shell or a `.env` file,
 which is git-ignored (start from [`.env.example`](../.env.example)):
 
@@ -44,7 +44,7 @@ the dashboard (`POST /api/brokers/import`), and add or edit Tradier accounts und
 Settings → **Brokerage accounts**, where the token can be typed in or given as
 `${TRADIER_TOKEN}`.
 
-Open **Live → Brokerage connections → tradier-sandbox → Test** (or **Test** on the
+Open **Live → Brokerage accounts → tradier-sandbox → Test** (or **Test** on the
 connection in Settings). The test only reads (balances, positions, open orders, a
 quote) and never places an order. Then deploy a strategy with *Orders go to:
 tradier-sandbox* and a broker price feed. The sandbox's market data is delayed, so

@@ -12,6 +12,10 @@
 //! The owner's Settings (section [`config::ACCOUNTS`]) decide whether people may ask for an
 //! account on the sign-in page (and whether it waits for approval), and which of the owner's
 //! email notification channels sends password-reset links.
+//!
+//! AI apps sign in to `/mcp` with tokens of their own: see [`connect`].
+
+mod connect;
 
 use crate::accounts::{Accounts, NewPasskey, PasskeyReply, Who};
 use crate::config;
@@ -87,11 +91,11 @@ impl Auth {
         }
     }
 
-    fn state_of(&self, who: &Who) -> Option<web::Data<AppState>> {
-        if who.owner {
+    fn state_of(&self, name: &str, owner: bool) -> Option<web::Data<AppState>> {
+        if owner {
             return Some(self.owner.clone());
         }
-        self.members().get(&who.name).cloned()
+        self.members().get(name).cloned()
     }
 
     /// Stops a removed member's deployments and sets their files aside (nothing is deleted).
@@ -144,11 +148,7 @@ impl Auth {
         if !set.trim().is_empty() {
             return set.trim().trim_end_matches('/').to_owned();
         }
-        // The Host header, which the gate checked, and not X-Forwarded-Host, which a client can
-        // set to send someone a link to another site.
-        let host = req.headers().get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("localhost");
-        let scheme = if req.connection_info().scheme() == "https" { "https" } else { "http" };
-        format!("{scheme}://{host}")
+        address_of(req)
     }
 
     /// Sends an account email in the background, so that the reply takes as long whoever it is
@@ -166,6 +166,15 @@ impl Auth {
             }
         });
     }
+}
+
+/// The address of this Studio as the browser used it for `req`.
+pub(crate) fn address_of(req: &HttpRequest) -> String {
+    // The Host header, which was checked before any handler runs, and not X-Forwarded-Host, which a
+    // client can set to send someone a link to another site.
+    let host = req.headers().get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("localhost");
+    let scheme = if req.connection_info().scheme() == "https" { "https" } else { "http" };
+    format!("{scheme}://{host}")
 }
 
 /// Whether a request was made to this computer by its own name (`localhost`, 127.0.0.1 or ::1).
@@ -190,12 +199,16 @@ fn asset(content_type: &'static str, body: &'static str) -> HttpResponse {
 
 /// What may be fetched without being signed in: the sign-in page and what it needs.
 fn public(path: &str) -> bool {
-    matches!(
+    connect::public(path) || matches!(
         path,
         "/app.css"
             | "/login.js"
             | "/favicon.ico"
             | "/reset"
+            // A brokerage's sign-in page sends the browser here, without the session cookie: the
+            // page holds nothing, and what it asks for next does need the session.
+            | "/broker-sign-in"
+            | "/broker-sign-in.js"
             | "/api/auth/status"
             | "/api/auth/login"
             | "/api/auth/setup"
@@ -207,20 +220,35 @@ fn public(path: &str) -> bool {
     )
 }
 
-/// Runs before every request: lets only signed-in users through, and hands the
-/// request the workspace of whoever sent it.
+/// Runs before every request: lets only signed-in users (and, to `/mcp`, the apps they connected)
+/// through, and hands the request the workspace of whoever sent it.
 pub async fn gate<B: MessageBody + 'static>(auth: web::Data<Arc<Auth>>, mut req: ServiceRequest, next: Next<B>) -> Result<ServiceResponse<EitherBody<B, BoxBody>>, actix_web::Error> {
     use actix_web::http::StatusCode;
     let header_of = |name| req.headers().get(name).and_then(|v: &header::HeaderValue| v.to_str().ok());
     if !server::host_allowed(header_of(header::HOST), &auth.allowed_hosts) || !server::origin_allowed(header_of(header::ORIGIN), &auth.allowed_hosts) {
-        return Ok(req.into_response(refuse(StatusCode::NOT_FOUND, "not found")).map_into_right_body());
+        // MCP asks for this status; elsewhere nothing says that a Studio is here.
+        let status = if req.path() == connect::MCP { StatusCode::FORBIDDEN } else { StatusCode::NOT_FOUND };
+        return Ok(req.into_response(refuse(status, "not found")).map_into_right_body());
     }
-    if !public(req.path()) {
+    if req.path() == connect::MCP {
+        // Only an app's own token opens this, and it opens nothing else.
+        let Some(app) = connect::bearer(req.request()).and_then(|t| auth.accounts.app_access(t, now())) else {
+            let reply = connect::ask_to_sign_in(req.request());
+            return Ok(req.into_response(reply).map_into_right_body());
+        };
+        let Some(state) = auth.state_of(&app.user, app.owner) else {
+            return Ok(req.into_response(refuse(StatusCode::SERVICE_UNAVAILABLE, "your workspace could not be opened; see the server's log")).map_into_right_body());
+        };
+        let mut data = Extensions::new();
+        data.insert(state);
+        req.add_data_container(Rc::new(data));
+        req.extensions_mut().insert(app);
+    } else if !public(req.path()) {
         let Some(who) = auth.who(req.request()) else {
             let reply = if req.path() == "/" { asset("text/html; charset=utf-8", LOGIN_HTML).map_into_boxed_body() } else { refuse(StatusCode::UNAUTHORIZED, "sign in first") };
             return Ok(req.into_response(reply).map_into_right_body());
         };
-        let Some(state) = auth.state_of(&who) else {
+        let Some(state) = auth.state_of(&who.name, who.owner) else {
             return Ok(req.into_response(refuse(StatusCode::SERVICE_UNAVAILABLE, "your workspace could not be opened; see the server's log")).map_into_right_body());
         };
         let mut data = Extensions::new();
@@ -608,7 +636,8 @@ async fn remove_user(auth: web::Data<Arc<Auth>>, req: HttpRequest, name: web::Pa
 
 /// The sign-in routes. Register them before [`server::configure`], and wrap the app in [`gate`].
 pub fn routes(cfg: &mut web::ServiceConfig) {
-    cfg.route("/login.js", web::get().to(|| async { asset("text/javascript; charset=utf-8", LOGIN_JS) }))
+    cfg.configure(connect::routes)
+        .route("/login.js", web::get().to(|| async { asset("text/javascript; charset=utf-8", LOGIN_JS) }))
         .route("/account.js", web::get().to(|| async { asset("text/javascript; charset=utf-8", ACCOUNT_JS) }))
         .route("/reset", web::get().to(|| async { asset("text/html; charset=utf-8", LOGIN_HTML) }))
         .route("/api/auth/status", web::get().to(status))
@@ -714,6 +743,14 @@ mod tests {
         assert_eq!(r["skipped"], json!(["database"]), "{r}");
         assert_eq!(call!(get, "/api/auth/users", Some(&bob), None).0, StatusCode::FORBIDDEN);
         assert_eq!(call!(delete, "/api/auth/users/ann", Some(&bob), None).0, StatusCode::FORBIDDEN);
+
+        // The page a brokerage sends the browser back to opens without a session (the cookie does
+        // not come along from another site); finishing the sign-in needs one.
+        assert!(call!(get, "/broker-sign-in?state=x&code=y", None, None).1.as_str().unwrap().contains("bs-title"));
+        assert_eq!(call!(get, "/broker-sign-in.js", None, None).0, StatusCode::OK);
+        assert_eq!(call!(post, "/api/brokers/sign-in", None, Some(json!({ "state": "x", "code": "y" }))).0, StatusCode::UNAUTHORIZED);
+        assert_eq!(call!(post, "/api/brokers/connections/x/sign-in", None, Some(json!({}))).0, StatusCode::UNAUTHORIZED);
+        assert_eq!(call!(post, "/api/brokers/sign-in", Some(&bob), Some(json!({ "state": "x", "code": "y" }))).0, StatusCode::BAD_REQUEST);
 
         // Signing out ends the session even if the cookie is kept.
         assert_eq!(call!(post, "/api/auth/logout", Some(&ann), None).0, StatusCode::OK);

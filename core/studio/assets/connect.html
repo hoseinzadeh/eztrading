@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Connect an app · eztrading Studio</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body class="login-page">
+<div class="login-box connect-box">
+  <div class="brand"><span class="brand-ez">ez</span><span class="brand-tr">Trading</span><span class="brand-sub">Studio</span></div>
+  <h1 id="cn-title">One moment…</h1>
+  <p id="cn-text" class="muted" role="status"></p>
+  <div id="cn-ask" hidden>
+    <p>An app that calls itself <b id="cn-app"></b> wants to use your Studio. After you allow it, you go back to:</p>
+    <p class="connect-site" id="cn-site"></p>
+    <p id="cn-warning" class="error-box" hidden>This is an app on your own computer. Allow it only if you just started connecting it yourself.</p>
+    <p class="hint">Allow it only if you started this and know that address.</p>
+    <h2>It can</h2>
+    <ul>
+      <li>read, write and replace your strategies</li>
+      <li>check, test and backtest them with your market data</li>
+      <li>see your bots, what they hold and how they do</li>
+    </ul>
+    <label class="inline" id="cn-bots-wrap"><input type="checkbox" id="cn-bots" checked> It can also start, pause and stop bots that trade simulated money</label>
+    <h2>It cannot</h2>
+    <ul>
+      <li>trade real money or use your brokerage accounts</li>
+      <li>see your keys or change your settings</li>
+    </ul>
+    <p class="hint">You are signed in as <b id="cn-account"></b>. You can disconnect the app any time in Settings, AI.</p>
+    <div class="connect-buttons"><button type="button" class="btn primary" id="cn-allow">Allow</button> <button type="button" class="btn" id="cn-deny">Don't allow</button></div>
+  </div>
+  <a class="btn" id="cn-home" href="/" hidden>Open Studio</a>
+</div>
+<script src="/connect.js"></script>
+</body>
+</html>

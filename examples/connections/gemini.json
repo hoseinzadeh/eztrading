@@ -1,0 +1,93 @@
+{
+  "format": "eztrading-config",
+  "version": 1,
+  "configs": [
+    {
+      "kind": "inference_provider",
+      "name": "gemini",
+      "body": {
+        "name": "gemini",
+        "description": "Google Gemini API",
+        "base_url": "https://generativelanguage.googleapis.com",
+        "path": "/v1beta/models/{{model}}:generateContent",
+        "key": {
+          "env": "GEMINI_API_KEY",
+          "required": true
+        },
+        "headers": {
+          "x-goog-api-key": "{{key}}"
+        },
+        "fields": [
+          {
+            "key": "effort",
+            "label": "Thinking effort",
+            "kind": "select",
+            "options": [
+              "low",
+              "medium",
+              "high"
+            ],
+            "default": "low",
+            "help": "For strategy questions (AI.ask and the rest). Higher is slower and costs more. The strategy assistant has its own setting."
+          }
+        ],
+        "body": {
+          "systemInstruction": {
+            "parts": [
+              {
+                "text": "{{system}}"
+              }
+            ]
+          },
+          "contents": [
+            {
+              "role": "user",
+              "parts": [
+                {
+                  "text": "{{prompt}}"
+                }
+              ]
+            }
+          ],
+          "generationConfig": {
+            "maxOutputTokens": "{{max_tokens}}",
+            "thinkingConfig": {
+              "thinkingLevel": "{{effort}}"
+            }
+          }
+        },
+        "response": {
+          "text": "candidates.0.content.parts.*.text",
+          "input_tokens": "usageMetadata.promptTokenCount",
+          "output_tokens": "usageMetadata.candidatesTokenCount+usageMetadata.thoughtsTokenCount",
+          "error": "error.message"
+        },
+        "chat": {
+          "format": "gemini",
+          "effort": "generationConfig.thinkingConfig.thinkingLevel"
+        }
+      }
+    },
+    {
+      "kind": "inference_connection",
+      "name": "Gemini",
+      "body": {
+        "name": "Gemini",
+        "provider": "gemini",
+        "description": "Gemini Flash, by Google",
+        "model": "gemini-3.8-flash",
+        "max_tokens": 4096,
+        "timeout_secs": 60,
+        "calls_per_minute": 10,
+        "calls_per_day": 500,
+        "max_prompt_chars": 8000,
+        "input_cost_per_mtok": 1.5,
+        "output_cost_per_mtok": 7.5,
+        "max_cost_per_day": 2.0,
+        "params": {
+          "effort": "low"
+        }
+      }
+    }
+  ]
+}

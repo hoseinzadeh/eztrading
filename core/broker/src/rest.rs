@@ -1,4 +1,5 @@
-//! The one brokerage adapter: drives any HTTP brokerage from a [`Mapping`].
+//! The one brokerage adapter: drives any HTTP brokerage, or a brokerage's MCP
+//! server, from a [`Mapping`].
 //!
 //! Everything API-specific (hosts, paths, body shapes, field names, status and
 //! side words, quantity and id rules) comes from the mapping. What is common to
@@ -14,16 +15,20 @@
 //! * **Credentials stay put.** They are read from the sources the user named in
 //!   the connection, only sent to the environment's declared hosts, and redacted
 //!   from every message (also in their URL-encoded form).
+//! * **An MCP server is checked before it is used.** Its list of tools is compared with
+//!   what the mapping calls; an order is not sent while anything in it does not fit.
 //! * **Contracts are what the brokerage says they are.** An option's size and
 //!   expiry come from its quote when the mapping maps them.
 
 use crate::mapping::*;
+use crate::mcp::{Fault, Session, ToolReply};
 use crate::options::{is_option, underlying, Leg, MultiLegRequest, NetPrice, OptionSymbol, Right, CONTRACT_SIZE};
 use crate::*;
 use reqwest::blocking::Client;
 use reqwest::Method;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// A stop for a brokerage that never ends its list.
@@ -325,13 +330,24 @@ pub struct RestBroker {
     buying: bool,
     /// The HTTP status of the last reply (0 if there was none).
     last_status: u16,
+    /// For an MCP mapping: the open session, and what does not fit about its tools.
+    mcp: Option<(Session, Vec<(&'static str, String)>)>,
+    tokens: Option<Arc<dyn TokenSource>>,
 }
 
 impl RestBroker {
     /// Build a connection; `resolve` reads each credential from the source the user
     /// named for it (an environment variable or a saved secret). Nothing is sent yet.
     pub fn connect(spec: &ConnectionSpec, resolve: &dyn Fn(&CredentialRef) -> Option<String>) -> Result<RestBroker> {
+        Self::connect_with(spec, resolve, None)
+    }
+
+    /// [`Self::connect`], with what keeps the browser sign-in of a mapping that has one.
+    pub fn connect_with(spec: &ConnectionSpec, resolve: &dyn Fn(&CredentialRef) -> Option<String>, tokens: Option<Arc<dyn TokenSource>>) -> Result<RestBroker> {
         let m = spec.mapping.clone();
+        if m.sign_in.is_some() && tokens.is_none() {
+            return Err(BrokerError::new(ErrorKind::Auth, format!("{} opens with a sign-in in the browser, which only Studio can keep; use this connection from Studio", spec.name())));
+        }
         let mut creds = Vars::new();
         let mut secrets = Vec::new();
         for (slot, r) in &spec.credentials {
@@ -375,6 +391,8 @@ impl RestBroker {
             market_data: false,
             buying: false,
             last_status: 0,
+            mcp: None,
+            tokens: tokens.filter(|_| spec.mapping.sign_in.is_some()),
         })
     }
 
@@ -527,7 +545,136 @@ impl RestBroker {
         Err(last)
     }
 
-    fn call(&mut self, e: &Endpoint, v: &Vars) -> Result<Value> {
+    /// The token to send, kept out of every message. `stale`: one the server just refused.
+    fn token(&mut self, stale: Option<&str>) -> Result<Option<String>> {
+        let Some(src) = self.tokens.clone() else { return Ok(None) };
+        let t = src.token(stale)?;
+        if t.len() >= 4 && !self.secrets.contains(&t) {
+            // Longest first, so no secret is cut up by a shorter one inside it.
+            self.secrets.push(encode(&t));
+            self.secrets.push(t.clone());
+            self.secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+            self.secrets.dedup();
+        }
+        Ok(Some(t))
+    }
+
+    /// Opens the session if there is none. Sends nothing but questions about the server itself.
+    fn open_session(&mut self, token: &mut Option<String>) -> Result<()> {
+        if self.mcp.is_some() {
+            return Ok(());
+        }
+        let client = self.client()?;
+        let timeout = Duration::from_secs(self.m.timeout_secs.unwrap_or(15).clamp(1, 120));
+        let mut open = Session::open(client.clone(), &self.base, timeout, self.headers.clone(), token.as_deref());
+        if matches!(open, Err(Fault::SignIn(_))) && token.is_some() {
+            *token = self.token(token.clone().as_deref())?;
+            open = Session::open(client, &self.base, timeout, self.headers.clone(), token.as_deref());
+        }
+        let s = open.map_err(|f| self.fault(f))?;
+        let problems = self.m.tools().into_iter().filter_map(|(what, tool, args)| Some((what, s.problem(tool, &args)?))).collect();
+        self.mcp = Some((s, problems));
+        Ok(())
+    }
+
+    /// What a failure of the MCP server means here.
+    fn fault(&self, f: Fault) -> BrokerError {
+        let text = self.redact(f.to_string());
+        let auth = |text: String| {
+            let hint = if self.m.auth_hint.is_empty() { String::new() } else { format!(" ({})", self.m.auth_hint) };
+            BrokerError::new(ErrorKind::Auth, format!("{text}{hint}"))
+        };
+        match f {
+            Fault::SignIn(_) => auth(format!("{} did not accept the sign-in", self.m.api)),
+            Fault::SessionEnded => BrokerError::unavailable(text),
+            Fault::Status(s, _) if self.m.auth_status.contains(&s) => auth(text),
+            Fault::Status(429 | 500..=599, _) | Fault::Lost(_) => BrokerError::unavailable(format!("{}: {text}", self.name)),
+            Fault::Status(..) => BrokerError::rejected(text),
+            // Refused as asked: no such tool or method, or bad arguments.
+            Fault::Rpc(-32602..=-32600 | -32700, _) => BrokerError::rejected(text),
+            Fault::Rpc(..) => BrokerError::unavailable(text),
+        }
+    }
+
+    /// One tool call of an MCP server; `method` says whether it may be repeated, as for [`Self::send`].
+    /// A request the server certainly did not take (it refused the token, or had ended
+    /// the session) is sent again once; an order whose fate is unknown never is.
+    fn tool(&mut self, what: &str, method: &str, tool: &str, args: Value) -> Result<Value> {
+        let read = method.eq_ignore_ascii_case("GET");
+        let class = match () {
+            _ if !read => Class::Orders,
+            _ if self.market_data => Class::Quotes,
+            _ => Class::Reads,
+        };
+        let mut last = BrokerError::unavailable("no attempt made");
+        for _ in 0..if read { 2 } else { 1 } {
+            let buying = self.buying;
+            if let Some(max) = self.shared.as_mut().and_then(|s| s.take(class, buying).err()) {
+                let why = format!("{}'s limit of {max} requests a minute is used up", self.m.api);
+                return Err(if read { BrokerError::unavailable(why) } else { BrokerError::blocked(why) });
+            }
+            match self.tool_once(what, read, tool, &args) {
+                Err(e) if e.kind == ErrorKind::Unavailable => last = e,
+                done => return done,
+            }
+        }
+        Err(last)
+    }
+
+    fn tool_once(&mut self, what: &str, read: bool, tool: &str, args: &Value) -> Result<Value> {
+        // Until the call itself is sent, a failure is certain: no order went out.
+        let before = |e: BrokerError| if !read && e.kind == ErrorKind::Unavailable { BrokerError::blocked(format!("nothing was sent: {}", e.message)) } else { e };
+        let mut token = self.token(None).map_err(before)?;
+        let (mut signed_in_again, mut opened_again) = (false, false);
+        loop {
+            self.open_session(&mut token).map_err(before)?;
+            let (session, problems) = self.mcp.as_mut().expect("opened above");
+            let placing = what.starts_with("place_");
+            if let Some((op, why)) = problems.iter().find(|(op, _)| placing || op.split('.').next() == Some(what)) {
+                let why = format!("{}'s tools do not match its setup file: {why} (for `{op}`)", self.m.api);
+                return Err(if read { BrokerError::unsupported(why) } else { BrokerError::blocked(format!("{why}; nothing was sent")) });
+            }
+            let ToolReply { value, failed } = match session.call(tool, args.clone(), token.as_deref()) {
+                Ok(r) => r,
+                Err(Fault::SignIn(_)) if token.is_some() && !signed_in_again => {
+                    signed_in_again = true;
+                    token = self.token(token.clone().as_deref()).map_err(before)?;
+                    continue;
+                }
+                Err(Fault::SessionEnded) if !opened_again => {
+                    opened_again = true;
+                    self.mcp = None;
+                    continue;
+                }
+                Err(f) => {
+                    if matches!(f, Fault::Lost(_) | Fault::SessionEnded) {
+                        self.mcp = None;
+                    }
+                    return Err(self.fault(f));
+                }
+            };
+            if !failed {
+                return Ok(value);
+            }
+            let raw = value.to_string();
+            let detail = self.redact(self.error_text(&value, &raw));
+            if self.m.throttle_text.as_ref().is_some_and(|t| raw.contains(t.as_str())) {
+                return Err(if read { BrokerError::unavailable(detail) } else { BrokerError::rejected(detail) });
+            }
+            let low = raw.to_lowercase();
+            let outage = self.m.outage_text.iter().any(|t| low.contains(&t.to_lowercase()));
+            return Err(if outage { BrokerError::unavailable(detail) } else { BrokerError::rejected(detail) });
+        }
+    }
+
+    fn call(&mut self, what: &str, e: &Endpoint, v: &Vars) -> Result<Value> {
+        if let Some(tool) = &e.tool {
+            let args = match &e.body {
+                Some(b) => render_value(b, &self.with_creds(v.clone())).map_err(BrokerError::rejected)?.unwrap_or(Value::Null),
+                None => json!({}),
+            };
+            return self.tool(what, &e.method, tool, args);
+        }
         let url = self.url(&e.path, v, &e.query)?;
         let body = match &e.body {
             Some(b) => Some((BodyFormat::Json, render_value(b, &self.with_creds(v.clone())).map_err(BrokerError::rejected)?.unwrap_or(Value::Null))),
@@ -539,10 +686,13 @@ impl RestBroker {
     /// Every item of a list, over all its pages, stopping early at one that is
     /// `wanted`. A list that cannot be read to its end is an error, never a short
     /// list: "not there" must not be said of an order on an unread page.
-    fn list(&mut self, e: &Endpoint, v: &Vars, wanted: impl Fn(&Value) -> bool) -> Result<Vec<Value>> {
+    fn list(&mut self, what: &str, e: &Endpoint, v: &Vars, wanted: impl Fn(&Value) -> bool) -> Result<Vec<Value>> {
+        if let Some(c) = e.cursor.clone() {
+            return self.list_from(what, e, &c, v, wanted);
+        }
         let Some(p) = e.paging.clone() else {
-            let reply = self.call(e, v)?;
-            return Ok(list_at(&reply, e.at.as_deref()));
+            let reply = self.call(what, e, v)?;
+            return self.items(e, &reply);
         };
         let id = self.m.order_map.id.clone();
         let (mut all, mut seen) = (Vec::new(), BTreeSet::new());
@@ -550,7 +700,7 @@ impl RestBroker {
             let mut one = e.clone();
             one.query.insert(p.page.clone(), page.to_string());
             one.query.insert(p.size.clone(), p.per_page.to_string());
-            let reply = self.call(&one, v)?;
+            let reply = self.call(what, &one, v)?;
             let items = list_at(&reply, e.at.as_deref());
             let full = items.len() >= p.per_page as usize;
             let mut new = false;
@@ -575,6 +725,47 @@ impl RestBroker {
         Err(BrokerError::unavailable(format!("{} did not give the end of its order list ({} orders read)", self.name, all.len())))
     }
 
+    /// The items of a reply that is a list. A tool can answer with any text, so there an
+    /// answer without the list is an error rather than an empty list.
+    fn items(&self, e: &Endpoint, reply: &Value) -> Result<Vec<Value>> {
+        let there = match &e.at {
+            Some(p) => p.split('|').any(|p| walk(reply, p).is_some()),
+            None => !reply.is_string(),
+        };
+        if e.tool.is_some() && !there {
+            return Err(BrokerError::unavailable(format!("the reply of `{}` is not understood: {}", e.tool.as_deref().unwrap_or(""), self.redact(short(reply)))));
+        }
+        Ok(list_at(reply, e.at.as_deref()))
+    }
+
+    /// [`Self::list`] for an API whose replies say where the list goes on.
+    fn list_from(&mut self, what: &str, e: &Endpoint, c: &Cursor, v: &Vars, wanted: impl Fn(&Value) -> bool) -> Result<Vec<Value>> {
+        let mut all = Vec::new();
+        let mut asked = BTreeSet::new();
+        let mut one = e.clone();
+        for _ in 0..MAX_PAGES {
+            let reply = self.call(what, &one, v)?;
+            for item in self.items(e, &reply)? {
+                let stop = wanted(&item);
+                all.push(item);
+                if stop {
+                    return Ok(all);
+                }
+            }
+            let Some(next) = pick(&reply, &c.next).and_then(text) else { return Ok(all) };
+            // A cursor can hold anything; written into a template, its braces must not count.
+            if next.contains(['{', '}']) || !asked.insert(next.clone()) {
+                break;
+            }
+            if e.tool.is_some() {
+                one.body.get_or_insert_with(|| json!({}))[&c.send] = json!(next);
+            } else {
+                one.query.insert(c.send.clone(), next);
+            }
+        }
+        Err(BrokerError::unavailable(format!("{} did not give the end of its list ({} items read)", self.name, all.len())))
+    }
+
     /// The useful part of a reply (`at`), or an error that says the reply was not understood.
     fn at<'a>(&self, e: &Endpoint, reply: &'a Value, what: &str) -> Result<&'a Value> {
         match &e.at {
@@ -583,9 +774,9 @@ impl RestBroker {
         }
     }
 
-    fn call_market(&mut self, e: &Endpoint, v: &Vars) -> Result<Value> {
+    fn call_market(&mut self, what: &str, e: &Endpoint, v: &Vars) -> Result<Value> {
         self.market_data = true;
-        let out = self.call(e, v);
+        let out = self.call(what, e, v);
         self.market_data = false;
         out
     }
@@ -722,7 +913,18 @@ impl RestBroker {
             return Err(BrokerError::rejected(format!("invalid quantity {q}")));
         }
         match rule {
-            QtyRule::Any => Ok(q),
+            QtyRule::Any => match self.m.quantity.equity_decimals.filter(|_| !option) {
+                None => Ok(q),
+                Some(d) => {
+                    let f = 10f64.powi(d.min(12) as i32);
+                    // Written in tens, 0.29 is a hair under 0.29: allow for that before rounding down.
+                    let w = (q * f * (1.0 + 1e-12)).floor() / f;
+                    if w <= 0.0 {
+                        return Err(BrokerError::rejected(format!("{q} is less than the smallest part of a share {} trades", self.m.api)));
+                    }
+                    Ok(w)
+                }
+            },
             _ if q.fract() == 0.0 => Ok(q),
             QtyRule::RoundDown if q >= 1.0 => {
                 let w = q.floor();
@@ -742,11 +944,11 @@ impl RestBroker {
         match &e.find {
             Some(field) => {
                 let is_it = |o: &Value| pick(o, field).and_then(text).as_deref() == Some(cid);
-                let hit = self.list(&e, &v, is_it)?.into_iter().find(is_it);
+                let hit = self.list("order_by_client_id", &e, &v, is_it)?.into_iter().find(is_it);
                 hit.map(|o| self.parse_order(&o, None)).transpose()
             }
             None => {
-                let reply = match self.call(&e, &v) {
+                let reply = match self.call("order_by_client_id", &e, &v) {
                     // Asked for one order by its id: "not found" is an answer, not a failure.
                     Err(_) if self.last_status == 404 => return Ok(None),
                     r => r?,
@@ -770,8 +972,14 @@ impl RestBroker {
                 return Ok(Order { client_id: client_id.to_owned(), ..existing });
             }
         }
-        let url = self.url(&s.path, &Vars::new(), &BTreeMap::new())?;
-        let reply = match self.send(&s.method, &url, Some((s.format, body))) {
+        let sent = match &s.tool {
+            Some(tool) => self.tool(s.what, &s.method, tool, body),
+            None => {
+                let url = self.url(&s.path, &Vars::new(), &BTreeMap::new())?;
+                self.send(&s.method, &url, Some((s.format, body)))
+            }
+        };
+        let reply = match sent {
             Ok(r) => r,
             // The outcome is unknown (it may have been accepted), or a refusal could
             // mean "already placed": ask the brokerage whether it knows this client
@@ -823,9 +1031,9 @@ impl RestBroker {
 
     fn read_positions(&mut self) -> Result<Vec<Position>> {
         let e = self.m.positions.clone();
-        let reply = self.call(&e, &Vars::new())?;
+        let listed = self.list("positions", &e, &Vars::new(), |_| false)?;
         let mut out = Vec::new();
-        for item in list_at(&reply, e.at.as_deref()) {
+        for item in listed {
             let Some(symbol) = field_text(&item, &e.map, "symbol") else { continue };
             let qty = field_num(&item, &e.map, "qty").unwrap_or(0.0);
             if qty.abs() < 1e-12 {
@@ -847,7 +1055,7 @@ impl RestBroker {
 
     fn read_orders(&mut self) -> Result<Vec<Order>> {
         let e = self.m.open_orders.clone();
-        let listed = self.list(&e, &Vars::new(), |_| false)?;
+        let listed = self.list("open_orders", &e, &Vars::new(), |_| false)?;
         listed.iter().map(|v| self.parse_order(v, None)).collect()
     }
 
@@ -928,7 +1136,7 @@ impl RestBroker {
         };
         let body = render_value(template, &self.with_creds(v)).map_err(BrokerError::rejected)?.unwrap_or(Value::Null);
         let fallback = OrderRequest { qty, ..req.clone() };
-        let s = Submit { method: p.method.clone(), path: p.path.clone(), format: p.body_format, at: p.at.clone(), refetch: p.refetch && !fresh, lookup_first: p.lookup_first && !fresh };
+        let s = Submit { what: "place_order", tool: p.tool.clone(), method: p.method.clone(), path: p.path.clone(), format: p.body_format, at: p.at.clone(), refetch: p.refetch && !fresh, lookup_first: p.lookup_first && !fresh };
         self.buying = req.side == Side::Buy;
         let out = self.submit(&req.client_id, &cid, s, body, Some(&fallback));
         self.buying = false;
@@ -945,6 +1153,8 @@ impl RestBroker {
 
 /// Where and how an order is sent.
 struct Submit {
+    what: &'static str,
+    tool: Option<String>,
     method: String,
     path: String,
     format: BodyFormat,
@@ -968,9 +1178,24 @@ impl Broker for RestBroker {
         Ok(self.lookup(&cid)?.map(|o| Order { client_id: client_id.to_owned(), ..o }))
     }
 
+    fn check_tools(&mut self) -> Result<Option<String>> {
+        if self.m.protocol != Protocol::Mcp {
+            return Ok(None);
+        }
+        let mut token = self.token(None)?;
+        self.open_session(&mut token)?;
+        let (session, problems) = self.mcp.as_ref().expect("opened above");
+        if !problems.is_empty() {
+            let all: Vec<String> = problems.iter().map(|(op, why)| format!("{op}: {why}")).collect();
+            return Err(BrokerError::unsupported(format!("orders are held back until this fits: {}", all.join("; "))));
+        }
+        let used: BTreeSet<&str> = self.m.tools().iter().map(|(_, t, _)| *t).collect();
+        Ok(Some(format!("{} tools offered, all {} that are used fit", session.tools.len(), used.len())))
+    }
+
     fn account(&mut self) -> Result<Account> {
         let e = self.m.account.clone();
-        let reply = self.call(&e, &Vars::new())?;
+        let reply = self.call("account", &e, &Vars::new())?;
         let v = self.at(&e, &reply, "account")?;
         let cash = field_num(v, &e.map, "cash").ok_or_else(|| BrokerError::unavailable(format!("the account reply has no cash: {}", self.redact(short(v)))))?;
         let equity = field_num(v, &e.map, "equity").unwrap_or(cash);
@@ -1026,7 +1251,7 @@ impl Broker for RestBroker {
                 return Ok(q.clone());
             }
         }
-        let reply = match (self.call_market(&e, &vars([("symbol", symbol.to_owned()), ("underlying", underlying(symbol))])), old) {
+        let reply = match (self.call_market("quote", &e, &vars([("symbol", symbol.to_owned()), ("underlying", underlying(symbol))])), old) {
             (Ok(r), _) => r,
             (Err(e), Some((age, q))) if e.kind == ErrorKind::Unavailable && age < STALE_QUOTE => return Ok(q),
             (Err(e), _) => return Err(e),
@@ -1119,7 +1344,7 @@ impl Broker for RestBroker {
                 obj.insert(p.legs.field.clone().unwrap_or_default(), Value::Array(legs));
             }
         }
-        let s = Submit { method: p.method.clone(), path: p.path.clone(), format: p.body_format, at: p.at.clone(), refetch: p.refetch, lookup_first: p.lookup_first };
+        let s = Submit { what: "place_multileg", tool: p.tool.clone(), method: p.method.clone(), path: p.path.clone(), format: p.body_format, at: p.at.clone(), refetch: p.refetch, lookup_first: p.lookup_first };
         let o = self.submit(&req.client_id, &cid, s, body, None)?;
         let kind = match (o.kind, req.price) {
             (Kind::Market, NetPrice::Debit { price } | NetPrice::Credit { price }) => Kind::Limit { limit: price },
@@ -1138,7 +1363,7 @@ impl Broker for RestBroker {
     fn cancel_order(&mut self, id: &str) -> Result<Order> {
         self.check_id(id)?;
         let e = self.m.cancel_order.clone();
-        self.call(&e, &vars([("id", id.to_owned())]))?;
+        self.call("cancel_order", &e, &vars([("id", id.to_owned())]))?;
         let o = self.order(id)?;
         self.note_order(&o);
         Ok(o)
@@ -1147,7 +1372,11 @@ impl Broker for RestBroker {
     fn order(&mut self, id: &str) -> Result<Order> {
         self.check_id(id)?;
         let e = self.m.order.clone();
-        let reply = self.call(&e, &vars([("id", id.to_owned())]))?;
+        let reply = self.call("order", &e, &vars([("id", id.to_owned())]))?;
+        if let Some(field) = &e.find {
+            let hit = self.items(&e, &reply)?.into_iter().find(|o| pick(o, field).and_then(text).as_deref() == Some(id));
+            return self.parse_order(&hit.ok_or_else(|| BrokerError::rejected(format!("{} has no order {id}", self.m.api)))?, None);
+        }
         let v = self.at(&e, &reply, "order")?;
         self.parse_order(v, None)
     }
@@ -1162,7 +1391,7 @@ impl Broker for RestBroker {
             return Err(BrokerError::unsupported(format!("{} ({}) does not list options (asked for `{underlying}`)", self.name, self.m.api)));
         };
         check_root(underlying)?;
-        let reply = self.call_market(&e, &vars([("underlying", underlying.to_owned()), ("symbol", underlying.to_owned())]))?;
+        let reply = self.call_market("option_expirations", &e, &vars([("underlying", underlying.to_owned()), ("symbol", underlying.to_owned())]))?;
         if let Some(p) = &e.at {
             if walk(&reply, p.split('|').next().unwrap_or(p).split('.').next().unwrap_or(p)).is_none() {
                 return Err(BrokerError::unavailable(format!("the expirations reply is not understood: {}", self.redact(short(&reply)))));
@@ -1179,7 +1408,7 @@ impl Broker for RestBroker {
         if crate::options::day_of(expiry).is_none() {
             return Err(BrokerError::rejected(format!("`{expiry}` is not a date (YYYY-MM-DD)")));
         }
-        let reply = self.call_market(&e, &vars([("underlying", underlying.to_owned()), ("symbol", underlying.to_owned()), ("expiry", expiry[..10].to_owned())]))?;
+        let reply = self.call_market("option_strikes", &e, &vars([("underlying", underlying.to_owned()), ("symbol", underlying.to_owned()), ("expiry", expiry[..10].to_owned())]))?;
         if let Some(p) = &e.at {
             if walk(&reply, p.split('|').next().unwrap_or(p).split('.').next().unwrap_or(p)).is_none() {
                 return Err(BrokerError::unavailable(format!("the strikes reply is not understood: {}", self.redact(short(&reply)))));
@@ -1197,7 +1426,7 @@ impl Broker for RestBroker {
             return Err(BrokerError::rejected(format!("`{expiry}` is not a date (YYYY-MM-DD)")));
         }
         let expiry = &expiry[..10];
-        let reply = self.call(&e, &vars([("underlying", underlying.to_owned()), ("symbol", underlying.to_owned()), ("expiry", expiry.to_owned())]))?;
+        let reply = self.call("option_chain", &e, &vars([("underlying", underlying.to_owned()), ("symbol", underlying.to_owned()), ("expiry", expiry.to_owned())]))?;
         if let Some(p) = &e.at {
             if walk(&reply, p.split('|').next().unwrap_or(p).split('.').next().unwrap_or(p)).is_none() {
                 return Err(BrokerError::unavailable(format!("the option chain reply is not understood: {}", self.redact(short(&reply)))));

@@ -1,0 +1,218 @@
+{
+  "format": "eztrading-config",
+  "version": 1,
+  "configs": [
+    {
+      "kind": "broker_mapping",
+      "name": "robinhood",
+      "body": {
+        "api": "robinhood",
+        "format": 1,
+        "title": "Robinhood",
+        "description": "Robinhood's agentic trading account, through its MCP server: US stocks, real money only. Written from public descriptions of its tools; never tried on a real account.",
+        "protocol": "mcp",
+        "sign_in": {
+          "help": "Opens Robinhood in your browser, where you allow EZTrading to use your agentic account."
+        },
+        "environments": {
+          "live": {
+            "base_url": "https://agent.robinhood.com/mcp/trading",
+            "label": "Agentic account (real money)"
+          }
+        },
+        "credentials": {
+          "account": {
+            "label": "Account number",
+            "help": "The number of your agentic account, not of your main Robinhood account.",
+            "secret": false,
+            "charset": "alnum"
+          }
+        },
+        "timeout_secs": 30,
+        "auth_hint": "sign in again under Settings, Brokerage accounts",
+        "account": {
+          "tool": "get_portfolio",
+          "arguments": {
+            "account_number": "{cred.account}"
+          },
+          "at": "data",
+          "map": {
+            "cash": "cash",
+            "equity": "total_value",
+            "buying_power": "buying_power.buying_power",
+            "currency": "currency"
+          }
+        },
+        "positions": {
+          "tool": "get_equity_positions",
+          "arguments": {
+            "account_number": "{cred.account}"
+          },
+          "at": "data.positions",
+          "cursor": {
+            "send": "cursor",
+            "next": "data.next_cursor"
+          },
+          "map": {
+            "symbol": "symbol",
+            "qty": "quantity",
+            "avg_cost": "average_buy_price"
+          }
+        },
+        "quote": {
+          "tool": "get_equity_quotes",
+          "arguments": {
+            "symbols": [
+              "{symbol}"
+            ]
+          },
+          "at": "data.results",
+          "find": "quote.symbol",
+          "map": {
+            "last": "quote.last_trade_price",
+            "bid": "quote.bid_price",
+            "ask": "quote.ask_price"
+          }
+        },
+        "place_order": {
+          "tool": "place_equity_order",
+          "at": "data.order|order",
+          "refetch": true,
+          "market": {
+            "account_number": "{cred.account}",
+            "symbol": "{symbol}",
+            "side": "{side}",
+            "type": "market",
+            "quantity": "{qty}",
+            "time_in_force": "{tif}",
+            "market_hours": "regular_hours",
+            "ref_id": "{client_id}"
+          },
+          "limit": {
+            "account_number": "{cred.account}",
+            "symbol": "{symbol}",
+            "side": "{side}",
+            "type": "limit",
+            "quantity": "{qty}",
+            "limit_price": "{limit}",
+            "time_in_force": "{tif}",
+            "market_hours": "regular_hours",
+            "ref_id": "{client_id}"
+          },
+          "stop": {
+            "account_number": "{cred.account}",
+            "symbol": "{symbol}",
+            "side": "{side}",
+            "type": "stop_market",
+            "quantity": "{qty}",
+            "stop_price": "{stop}",
+            "time_in_force": "{tif}",
+            "market_hours": "regular_hours",
+            "ref_id": "{client_id}"
+          }
+        },
+        "cancel_order": {
+          "tool": "cancel_equity_order",
+          "arguments": {
+            "account_number": "{cred.account}",
+            "order_id": "{id}"
+          }
+        },
+        "order": {
+          "tool": "get_equity_orders",
+          "arguments": {
+            "account_number": "{cred.account}",
+            "order_id": "{id}"
+          },
+          "at": "data.orders",
+          "find": "id"
+        },
+        "open_orders": {
+          "tool": "get_equity_orders",
+          "arguments": {
+            "account_number": "{cred.account}",
+            "states": [
+              "new",
+              "queued",
+              "confirmed",
+              "unconfirmed",
+              "partially_filled"
+            ]
+          },
+          "at": "data.orders",
+          "cursor": {
+            "send": "cursor",
+            "next": "data.next_cursor"
+          }
+        },
+        "order_map": {
+          "id": "id",
+          "symbol": "symbol",
+          "side": "side",
+          "qty": "quantity",
+          "filled_qty": "cumulative_quantity",
+          "avg_price": "average_price",
+          "state": "state",
+          "type": "type",
+          "kinds": {
+            "market": "market",
+            "limit": "limit",
+            "stop_market": "stop"
+          },
+          "limit_price": "price",
+          "stop_price": "stop_price",
+          "tif": "time_in_force"
+        },
+        "states": {
+          "new": "open",
+          "queued": "open",
+          "confirmed": "open",
+          "unconfirmed": "open",
+          "partially_filled": "partially_filled",
+          "filled": "filled",
+          "cancelled": "canceled",
+          "canceled": "canceled",
+          "partially_filled_rest_cancelled": "canceled",
+          "voided": "canceled",
+          "rejected": "rejected",
+          "failed": "rejected"
+        },
+        "vocab": {
+          "day": "gfd",
+          "gtc": "gtc"
+        },
+        "sides": {
+          "equity": {
+            "open_long": "buy",
+            "close_long": "sell"
+          }
+        },
+        "quantity": {
+          "equity": "any",
+          "equity_decimals": 6
+        },
+        "client_id": {
+          "uuid": true
+        },
+        "order_id": {
+          "charset": "alnum_dash"
+        },
+        "price_decimals": 2
+      }
+    },
+    {
+      "kind": "brokers",
+      "name": "robinhood",
+      "body": {
+        "type": "robinhood",
+        "values": {
+          "description": "Robinhood agentic account (US stocks, real money).",
+          "environment": "live",
+          "limits.max_order_value": 100,
+          "limits.max_position_value": 300,
+          "limits.max_orders": 20
+        }
+      }
+    }
+  ]
+}

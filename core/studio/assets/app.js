@@ -44,7 +44,7 @@ function el(tag, props, ...children) {
 async function api(method, path, body) {
   const headers = body === undefined ? {} : { 'Content-Type': 'application/json' };
   // A Studio that listens beyond loopback can require a token to change settings.
-  const guarded = (path.startsWith('/api/settings') && (method !== 'GET' || path === '/api/settings/export')) || (path.startsWith('/api/inference/') && method !== 'GET');
+  const guarded = (path.startsWith('/api/settings') && (method !== 'GET' || path === '/api/settings/export')) || (/^\/api\/(inference|brokers)\//.test(path) && method !== 'GET');
   const token = guarded ? sessionStorage.getItem('ezt-settings-token') : null;
   if (token) headers['X-Settings-Token'] = token;
   const res = await fetch(path, {
@@ -56,7 +56,7 @@ async function api(method, path, body) {
   try { data = await res.json(); } catch { /* not JSON */ }
   // The session ended: show the sign-in page.
   if (res.status === 401 && !path.startsWith('/api/auth/')) window.location.reload();
-  if (!res.ok) throw new Error((data && data.error) || `${res.status} ${res.statusText}`);
+  if (!res.ok) throw Object.assign(new Error((data && data.error) || `${res.status} ${res.statusText}`), { status: res.status });
   return data;
 }
 
@@ -227,7 +227,13 @@ function renderParams(params, boxId = 'params') {
   if (box.dataset.key === key) return;
   box.dataset.key = key;
   box.textContent = '';
-  if (!params.length) box.append(el('span', { className: 'muted', textContent: 'This machine has no parameters.' }));
+  // A strategy without settings of its own shows no empty box for them.
+  const wrap = $(boxId + '-wrap');
+  if (wrap) {
+    wrap.hidden = !params.length;
+    $(boxId + '-count').textContent = String(params.length);
+    if (params.some((p) => p.required)) wrap.open = true;
+  } else if (!params.length) box.append(el('span', { className: 'muted', textContent: 'This machine has no parameters.' }));
   for (const p of params) {
     const label = el('label', { title: `${p.name}: ${p.type}` });
     label.append(document.createTextNode((p.label || p.name) + (p.required ? ' *' : '')));
@@ -298,10 +304,19 @@ async function loadFiles() {
   state.files = (await api('GET', '/api/files')).files;
   const list = $('file-list');
   list.textContent = '';
+  // A strategy's tests are part of its row; tests without a strategy get their own.
+  const names = new Set(state.files.map((f) => f.name));
   for (const f of state.files) {
-    const li = el('li', { className: f.name === state.file || f.name === state.testsFile ? 'active' : '' });
-    li.append(el('span', { textContent: f.name }), el('span', { className: 'tag', textContent: f.kind === 'tests' ? 'tests' : '' }));
-    li.addEventListener('click', () => openFile(f.name).catch((e) => say(e.message, 'err')));
+    if (f.kind === 'tests' && names.has(baseName(f.name) + '.sm')) continue;
+    const open = (name) => openFile(name).catch((e) => say(e.message, 'err'));
+    const li = el('li', { className: f.name === state.file || f.name === state.testsFile ? 'active' : '' }, el('span', { textContent: f.kind === 'tests' ? f.name : baseName(f.name), title: f.name }));
+    const tests = f.kind === 'tests' ? f.name : baseName(f.name) + '.test.json';
+    if (names.has(tests)) {
+      const tag = el('span', { className: 'tag', textContent: 'tests', title: 'Open ' + tests });
+      tag.addEventListener('click', (ev) => { ev.stopPropagation(); open(tests); });
+      li.append(tag);
+    }
+    li.addEventListener('click', () => open(f.name));
     list.append(li);
   }
 }
@@ -485,6 +500,10 @@ async function loadHistoryProviders() {
   let providers = [];
   try { providers = (await api('GET', '/api/data-providers')).providers || []; } catch (e) { /* shown when running */ }
   const usable = providers.filter((p) => p.history);
+  // Without a usable provider, say what to do instead of failing on Run.
+  const kept = usable.find((p) => p.name === keep) || usable[0];
+  $('hist-none').hidden = $('data-kind').value !== 'provider' || !!(kept && kept.ready);
+  $('hist-none').querySelector('span').textContent = kept && !kept.ready ? `${kept.name} still needs its key.` : 'Real history needs a market-data connection.';
   sel.textContent = '';
   for (const p of usable) sel.append(el('option', { value: p.name, textContent: p.ready ? p.name : `${p.name} (key missing)` }));
   if (keep && usable.some((p) => p.name === keep)) sel.value = keep;
@@ -496,11 +515,17 @@ async function loadHistoryProviders() {
 }
 
 function showDataFields(kind) {
-  $('gen-fields').hidden = kind !== 'generate';
+  const provider = kind === 'provider';
+  const recent = $('hist-mode').value === 'recent';
+  $('gen-kind-wrap').hidden = $('gen-fields').hidden = kind !== 'generate';
   $('csv-fields').hidden = kind !== 'csv';
-  $('provider-fields').hidden = kind !== 'provider';
-  $('bar-seconds-wrap').hidden = kind === 'provider';
-  if (kind === 'provider') loadHistoryProviders();
+  $('provider-fields').hidden = !provider;
+  document.querySelectorAll('.prov').forEach((n) => { n.hidden = !provider; });
+  document.querySelectorAll('.hist-range').forEach((n) => { n.hidden = !provider || recent; });
+  document.querySelectorAll('.hist-recent').forEach((n) => { n.hidden = !provider || !recent; });
+  $('bar-seconds-wrap').hidden = provider;
+  $('hist-none').hidden = true;
+  if (provider) loadHistoryProviders();
 }
 
 // News and AI choices apply to any kind of price data.
@@ -580,6 +605,7 @@ async function runBacktest() {
     state.backtest = r.backtest;
     state.golden = r.golden;
     renderBacktest(r.backtest);
+    startDone('backtest');
     msg.textContent = `${r.backtest.stats.bars} bars, ${r.backtest.stats.fills} fills`;
     if (r.data) {
       const d = r.data;
@@ -636,8 +662,10 @@ function renderBacktest(b) {
   );
 
   const warn = $('warnings');
-  warn.hidden = !b.warnings.length;
-  warn.textContent = b.warnings.join('\n');
+  const notes = [...b.warnings];
+  if (!s.fills) notes.push('The strategy never traded on these prices. Its buy condition may not have been met: try another pattern, other prices, or change its settings.');
+  warn.hidden = !notes.length;
+  warn.textContent = notes.join('\n');
 
   const shown = state.holders.bt && (b.symbols || []).includes(state.holders.bt.symbol) ? state.holders.bt.symbol : b.symbol;
   showBacktestCharts(b, shown);
@@ -1000,7 +1028,11 @@ async function loadAiStatus() {
   try {
     const s = await api('GET', '/api/ai/status');
     state.ai.enabled = s.enabled;
-    $('ai-status').textContent = s.enabled ? `Using ${s.connection ? 'AI connection ' + s.connection : 'the default AI connection'} (${s.model}). Requests may cost money. Change it in Settings, AI.` : (s.note || 'AI is not available.');
+    $('ai-status').textContent = s.enabled ? `Using ${s.connection || 'your default AI connection'} (${s.model}). Your AI service may charge for each request.` : (s.note || 'AI is not available.');
+    // A connection that isn't set up yet is one button away; other reasons (AI switched off) stay as text.
+    $('ai-setup').hidden = s.enabled || /turned off/.test(s.note || '');
+    $('ai-status').hidden = !$('ai-setup').hidden;
+    renderStart();
     updateChatEnabled();
   } catch (e) {
     $('ai-status').textContent = e.message;
@@ -1232,9 +1264,72 @@ const live = { view: 'editor', list: [], meta: null, selected: null, cur: null, 
 const LIVE_MAX_POINTS = 20000;
 const MAX_ACTIVITY = 600;
 
+// ---- get started ------------------------------------------------------------
+// The first steps, with what is already set up ticked off. Only "hidden" and the first backtest are
+// remembered in this browser; the rest is read from Studio.
+
+const START_KEY = 'ezt-start';
+const startUi = { hidden: false, done: {} };
+try {
+  const saved = JSON.parse(localStorage.getItem(START_KEY) || '{}');
+  startUi.hidden = !!saved.hidden;
+  startUi.done.backtest = !!saved.backtest;
+} catch { /* a blocked or damaged store starts fresh */ }
+
+function saveStart() {
+  try { localStorage.setItem(START_KEY, JSON.stringify({ hidden: startUi.hidden, backtest: !!startUi.done.backtest })); } catch { /* private window */ }
+}
+
+function startDone(step) {
+  if (startUi.done[step]) return;
+  startUi.done[step] = true;
+  saveStart();
+  renderStart();
+}
+
+async function refreshStart() {
+  renderStart();
+  if (startUi.hidden) return;
+  const [data, runs] = await Promise.all([api('GET', '/api/data-providers').catch(() => null), api('GET', '/api/paper').catch(() => null)]);
+  if (data) startUi.done.data = (data.providers || []).some((p) => p.ready);
+  if (runs) startUi.done.paper = (runs.runs || []).length > 0;
+  renderStart();
+}
+
+function renderStart() {
+  $('tab-btn-start').hidden = startUi.hidden;
+  if (startUi.hidden) return;
+  startUi.done.ai = state.ai.enabled;
+  const steps = [
+    ['backtest', 'Run a backtest', 'Studio opened an example strategy. See how it would have done on made-up prices.', 'Run it', runBacktest],
+    ['ai', 'Connect an AI', 'Then ask the assistant for a strategy in plain words. You need a key from an AI service.', 'Connect', () => goSettings(AI_SECTION)],
+    ['data', 'Connect market data', 'Backtest and run strategies on real prices. You need a key from a data service.', 'Connect', () => goSettings(DATA_SECTION)],
+    ['paper', 'Start a paper run', 'Follow a strategy for weeks on real prices with practice money.', 'Open Paper', () => $('view-paper').click()],
+  ];
+  const next = steps.find(([id]) => !startUi.done[id]);
+  const ol = $('start-steps');
+  ol.textContent = '';
+  for (const step of steps) {
+    const [id, title, text, action, run] = step;
+    const done = !!startUi.done[id];
+    const li = el('li', { className: done ? 'done' : '' }, el('div', { className: 'st' }, el('b', { textContent: title }), el('p', { textContent: done ? 'Done.' : text })));
+    if (!done) {
+      const b = el('button', { type: 'button', className: step === next ? 'btn primary' : 'btn', textContent: action });
+      b.addEventListener('click', run);
+      li.append(b);
+    }
+    ol.append(li);
+  }
+}
+
+function closeMenus(except) {
+  document.querySelectorAll('details.menu[open]').forEach((m) => { if (m !== except) m.open = false; });
+}
+
 function setView(view) {
-  live.view = view;
   $('view-editor').classList.toggle('active', view === 'editor');
+  if (view === 'editor' && live.view !== view) { loadAiStatus(); refreshStart(); if ($('data-kind').value === 'provider') loadHistoryProviders(); }
+  live.view = view;
   $('view-live').classList.toggle('active', view === 'live');
   document.querySelector('.layout').hidden = view !== 'editor';
   document.querySelector('.file-actions').hidden = view !== 'editor';
@@ -1250,6 +1345,11 @@ function setView(view) {
   $('view-cluster').classList.toggle('active', view === 'cluster');
   $('settings-view').hidden = view !== 'settings';
   $('view-settings').classList.toggle('active', view === 'settings');
+  // Compare, Options and Cluster sit under More, which shows the one that is open.
+  const extra = { compare: 'Compare', options: 'Options', cluster: 'Cluster' }[view];
+  $('more-label').textContent = extra || 'More';
+  $('more-label').classList.toggle('active', !!extra);
+  closeMenus();
   clearTimeout(live.timer);
   clearTimeout(cluster.timer);
   if (view === 'live') liveLoop(true);
@@ -1291,7 +1391,11 @@ function settingsInput(f, view, opts = {}) {
   const current = view && 'value' in view ? view.value : f.default;
   let input;
   let cleared = false;
-  if (f.kind === 'bool') {
+  if (isSignIn(f)) {
+    // Nothing to type: the brokerage gives it, after a sign-in in the browser.
+    input = el('input', { type: 'hidden', id });
+    if (!(view && view.set)) wrap.append(el('span', { className: 'muted', textContent: 'Save first, then press Sign in next to the connection.' }));
+  } else if (f.kind === 'bool') {
     input = el('input', { type: 'checkbox', id, checked: !!current });
   } else if (f.kind === 'select') {
     input = el('select', { id });
@@ -1319,7 +1423,7 @@ function settingsInput(f, view, opts = {}) {
   input.disabled = !editable;
   wrap.append(input);
   if (f.kind === 'secret' && view) {
-    if (view.set) wrap.append(el('span', { className: 'badge set', textContent: view.env ? 'from ${' + view.env + '}' : 'set' }));
+    if (view.set) wrap.append(el('span', { className: 'badge set', textContent: view.env ? 'from ${' + view.env + '}' : isSignIn(f) ? 'signed in' : 'set' }));
     if (view.set && editable && view.source !== 'default' && !String(view.source).startsWith('environment')) {
       const clear = el('button', { type: 'button', className: 'linkish', textContent: 'Clear' });
       clear.addEventListener('click', () => { cleared = !cleared; clear.textContent = cleared ? 'Will be cleared (undo)' : 'Clear'; input.disabled = cleared; });
@@ -1363,9 +1467,11 @@ function settingsInput(f, view, opts = {}) {
   const label = el('label', { className: 'fl', htmlFor: id, textContent: f.label });
   if (f.required) label.append(el('span', { className: 'req', textContent: ' *' }));
   row.append(label, wrap);
-  const help = [f.help, f.env ? `Environment variable: ${f.env}` : '', f.kind === 'secret' ? 'You can also type ${NAME} to read it from an environment variable.' : ''].filter(Boolean).join(' ');
+  const told = isSignIn(f) || (f.help || '').includes('${');
+  const help = [f.help, f.env ? `Environment variable: ${f.env}` : '', f.kind === 'secret' && !told ? 'You can also type ${NAME} to read it from an environment variable.' : '']
+    .filter(Boolean).map((t, i, all) => (i < all.length - 1 && !/[.!?]$/.test(t) ? t + '.' : t)).join(' ');
   if (help) row.append(el('div', { className: 'fh', textContent: help }));
-  return { row, read, key: f.key };
+  return { row, read, now: () => (f.kind === 'bool' ? input.checked : input.value.trim()), key: f.key };
 }
 
 function collect(inputs) {
@@ -1405,10 +1511,13 @@ async function loadSettings() {
 async function openSettings(sectionId) {
   try { await loadSettings(); } catch (e) { say('Cannot load the settings: ' + e.message, 'err'); return; }
   try { await loadAi(); } catch (e) { aiUi.loadError = e.message; }
+  try { await loadGallery(); } catch { /* the buttons are left out; everything can still be added by hand */ }
   const sections = settingsUi.data.schema;
   if (!sections.length) return;
-  if (sectionId || (settingsUi.section !== SAVED_SECRETS && settingsUi.section !== AI_SECTION && !settingsSection(settingsUi.section))) settingsUi.section = sectionId || sections[0].id;
+  // AI comes first: it is what most people open Settings for.
+  if (sectionId || (!PAGE_SECTIONS.includes(settingsUi.section) && !settingsSection(settingsUi.section))) settingsUi.section = sectionId || AI_SECTION;
   renderSettings();
+  openPageSection();
 }
 
 async function exportSettings() {
@@ -1517,24 +1626,36 @@ function renderSettings() {
   const d = settingsUi.data;
   const nav = $('set-sections');
   nav.textContent = '';
-  for (const s of d.schema) {
-    // The assistant's settings are shown in the AI tab, with the connections it can use.
-    if (s.id === 'assistant') { nav.append(aiNavItem()); continue; }
-    const b = el('button', { type: 'button', className: s.id === settingsUi.section ? 'active' : '', textContent: s.title });
-    if (s.kind === 'connections') b.append(el('span', { className: 'count', textContent: String((d.sections[s.id].connections || []).length) }));
-    b.addEventListener('click', () => { settingsUi.section = s.id; renderSettings(); });
-    nav.append(el('li', {}, b));
+  if (settingsUi.section === 'assistant') settingsUi.section = AI_SECTION; // shown in the AI page
+  const own = (id) => { const s = settingsSection(id); return s ? [{ id: s.id, title: s.title, count: s.kind === 'connections' ? (d.sections[s.id].connections || []).length : null }] : []; };
+  const connections = [
+    { id: AI_SECTION, title: 'AI', count: aiUi.connections.length },
+    { id: DATA_SECTION, title: 'Market data', count: live.data ? live.data.length : null },
+    ...own('brokers'),
+    { id: NOTIFY_SECTION, title: 'Notifications', count: null },
+    ...own('database'),
+  ];
+  const shown = [...connections.map((c) => c.id), 'assistant'];
+  const rest = d.schema.filter((s) => !shown.includes(s.id)).flatMap((s) => own(s.id));
+  rest.push({ id: SAVED_SECRETS, title: 'Saved secrets', count: (d.saved_secrets || []).length });
+  for (const [title, items] of [['Connections', connections], ['Studio', rest]]) {
+    const ul = el('ul', { className: 'set-list' });
+    for (const it of items) {
+      const b = el('button', { type: 'button', className: it.id === settingsUi.section ? 'active' : '', textContent: it.title });
+      if (it.count !== null) b.append(el('span', { className: 'count', textContent: String(it.count) }));
+      b.addEventListener('click', () => { settingsUi.section = it.id; renderSettings(); openPageSection(); });
+      ul.append(el('li', {}, b));
+    }
+    nav.append(el('h3', { className: 'side-h', textContent: title }), ul);
   }
-  if (!d.schema.some((s) => s.id === 'assistant')) nav.append(aiNavItem());
-  const sb = el('button', { type: 'button', className: settingsUi.section === SAVED_SECRETS ? 'active' : '', textContent: 'Saved secrets' });
-  sb.append(el('span', { className: 'count', textContent: String((d.saved_secrets || []).length) }));
-  sb.addEventListener('click', () => { settingsUi.section = SAVED_SECRETS; renderSettings(); });
-  nav.append(el('li', {}, sb));
   renderSettingsBanner();
   const body = $('set-body');
   body.textContent = '';
+  $('set-data').hidden = settingsUi.section !== DATA_SECTION;
+  $('set-notify').hidden = settingsUi.section !== NOTIFY_SECTION;
+  if (settingsUi.section === DATA_SECTION || settingsUi.section === NOTIFY_SECTION) return;
   if (settingsUi.section === SAVED_SECRETS) { renderSavedSecrets(body); return; }
-  if (settingsUi.section === AI_SECTION || settingsUi.section === 'assistant') { settingsUi.section = AI_SECTION; renderAi(body); return; }
+  if (settingsUi.section === AI_SECTION) { renderAi(body); return; }
   const s = settingsSection(settingsUi.section);
   body.append(el('h2', { textContent: s.title }));
   if (s.description) body.append(el('p', { className: 'hint', textContent: s.description }));
@@ -1542,11 +1663,16 @@ function renderSettings() {
   else renderConnectionSection(s, body);
 }
 
-function aiNavItem() {
-  const b = el('button', { type: 'button', className: settingsUi.section === AI_SECTION ? 'active' : '', textContent: 'AI' });
-  b.append(el('span', { className: 'count', textContent: String(aiUi.connections.length) }));
-  b.addEventListener('click', () => { settingsUi.section = AI_SECTION; renderSettings(); });
-  return el('li', {}, b);
+// Market data and notifications have their own lists, loaded when their page opens.
+function openPageSection() {
+  if (settingsUi.section === DATA_SECTION) refreshData().then(() => { if (live.view === 'settings') renderSettings(); }).catch((e) => say(e.message, 'err'));
+  if (settingsUi.section === NOTIFY_SECTION) refreshNotify();
+}
+
+// Opens Settings on one page, from anywhere else in Studio.
+function goSettings(section) {
+  settingsUi.section = section;
+  setView('settings');
 }
 
 function renderSingleSection(s, body, opts = {}) {
@@ -1589,16 +1715,11 @@ function typeOf(s, id) { return s.types.find((t) => t.id === id); }
 function renderConnectionSection(s, body) {
   const list = settingsUi.data.sections[s.id].connections || [];
   if (!s.types.length) {
-    body.append(el('p', { className: 'muted', textContent: 'No connection types are available yet. Studio has none built in: import a file that describes one, such as examples/brokers/alpaca.json or tradier.json from the project folder. The file can also bring its paper-trading account.' }));
-    if (settingsUi.data.editable) {
-      const pick = el('button', { type: 'button', className: 'btn primary', textContent: 'Import a file…' });
-      pick.addEventListener('click', () => $('set-import-file').click());
-      body.append(el('div', { className: 'row' }, pick));
-    }
+    if (settingsUi.data.editable) serviceButtons(s, body);
+    else body.append(el('p', { className: 'muted', textContent: 'No connections yet.' }));
     return;
   }
   const ul = el('ul', { className: 'conn-list' });
-  if (!list.length) ul.append(el('li', { className: 'muted', textContent: 'No connections yet.' }));
   for (const c of list) {
     const t = typeOf(s, c.type);
     const li = el('li');
@@ -1614,6 +1735,13 @@ function renderConnectionSection(s, body) {
         });
         head.append(test);
       }
+      const way = t && t.fields.find(isSignIn);
+      if (way) {
+        const done = (c.values[way.key] || {}).set;
+        const go = el('button', { type: 'button', className: done ? 'btn' : 'btn primary', textContent: done ? 'Sign in again' : 'Sign in', title: `Opens ${t.label}'s own sign-in page in a new tab` });
+        go.addEventListener('click', () => brokerSignIn(c.name, steps, go));
+        head.append(go);
+      }
       const edit = el('button', { type: 'button', className: 'btn', textContent: 'Edit' });
       edit.addEventListener('click', () => openConnection(s, c));
       const remove = el('button', { type: 'button', className: 'btn danger', textContent: 'Remove' });
@@ -1624,7 +1752,8 @@ function renderConnectionSection(s, body) {
     for (const f of (t ? t.fields : [])) {
       const v = c.values[f.key];
       if (!v) continue;
-      if (f.kind === 'secret') summary.push(`${f.label}: ${v.set ? (v.env ? 'from ${' + v.env + '}' : 'set') : 'not set'}`);
+      if (isSignIn(f)) summary.push(v.set ? 'Signed in' : 'Not signed in yet');
+      else if (f.kind === 'secret') summary.push(`${f.label}: ${v.set ? (v.env ? 'from ${' + v.env + '}' : 'set') : 'not set'}`);
       else if (['url', 'address', 'text', 'select', 'path'].includes(f.kind) && v.value != null && v.value !== '') summary.push(`${f.label}: ${v.value}`);
     }
     li.append(head);
@@ -1634,38 +1763,110 @@ function renderConnectionSection(s, body) {
   }
   body.append(ul);
   const full = s.max_connections != null && list.length >= s.max_connections;
-  if (settingsUi.data.editable && !full) {
-    const add = el('button', { type: 'button', className: 'btn primary', textContent: s.max_connections === 1 ? 'Set up' : 'Add connection' });
-    add.addEventListener('click', () => openConnection(s, null));
-    body.append(el('div', { className: 'row' }, add));
+  if (settingsUi.data.editable && !full) serviceButtons(s, body);
+}
+
+// A credential that a sign-in at the brokerage gives, and nobody types.
+function isSignIn(f) {
+  return f.key === 'sign_in' && f.kind === 'secret';
+}
+
+// Opens the brokerage's own sign-in page in a new tab. The page it comes back to
+// (/broker-sign-in) finishes the sign-in and tells this one.
+async function brokerSignIn(name, steps, button) {
+  const tell = (cls, ...what) => { steps.textContent = ''; steps.append(el('li', { className: cls }, ...what)); };
+  // Opened now, while the click counts, or the browser blocks it.
+  const tab = window.open('', '_blank');
+  if (tab) tab.opener = null;
+  button.disabled = true;
+  tell('muted', 'Asking the brokerage where to sign in…');
+  try {
+    const { open } = await api('POST', `/api/brokers/connections/${encodeURIComponent(name)}/sign-in`, {});
+    if (!/^https?:\/\//.test(open)) throw new Error('the brokerage gave no page to open');
+    if (tab) tab.location.replace(open);
+    tell('muted', tab ? 'Finish the sign-in in the new tab. ' : 'Your browser blocked the new tab. ', el('a', { href: open, target: '_blank', rel: 'noopener noreferrer', textContent: 'Open the sign-in page' }));
+  } catch (e) {
+    if (tab) tab.close();
+    tell('no', e.message);
+  } finally { button.disabled = false; }
+}
+
+// Back from a sign-in in another tab: show the connection as it is now.
+async function brokerSignedIn(told) {
+  if (told.connection) say(`Signed in to ${told.connection}. Press Test to check it.`, 'ok');
+  else say('The brokerage sign-in did not work: ' + told.error, 'err');
+  refreshBrokers().catch(() => {});
+  if (told.connection && !$('settings-view').hidden && $('conn-modal').hidden && settingsUi.section === 'brokers') await openSettings('brokers');
+}
+if (typeof BroadcastChannel === 'function') new BroadcastChannel('eztrading-broker-sign-in').addEventListener('message', (ev) => brokerSignedIn(ev.data || {}));
+
+// The one-click services of a section, and the two other ways to add a connection.
+function serviceButtons(s, body) {
+  const group = { brokers: 'broker', database: 'database' }[s.id];
+  const list = settingsUi.data.sections[s.id].connections || [];
+  const known = !!group && gallery.entries.length > 0;
+  if (known) {
+    body.append(el('h3', { textContent: list.length ? 'Add another' : group === 'broker' ? 'Pick your broker' : 'Pick your database' }), galleryButtons(group));
+    if (group === 'broker') body.append(el('p', { className: 'hint', textContent: 'Tradier and Alpaca connect with an API key and offer practice money. Robinhood has no practice mode: it opens with a sign-in in your browser and trades real money only.' }));
   }
+  const row = el('div', { className: 'row other-ways' });
+  if (known) row.append(el('span', { className: 'muted', textContent: 'Something else?' }));
+  if (s.types.length) {
+    const add = el('button', { type: 'button', className: known ? 'btn' : 'btn primary', textContent: known ? 'Fill in a form' : 'Add connection' });
+    add.addEventListener('click', () => openConnection(s, null));
+    row.append(add);
+  }
+  const pick = el('button', { type: 'button', className: 'btn', textContent: 'Import a file…' });
+  pick.addEventListener('click', () => $('set-import-file').click());
+  row.append(pick);
+  body.append(row);
 }
 
 function renderConnectionFields() {
-  const { section: s, existing } = settingsUi.conn;
+  const { section: s, existing, start } = settingsUi.conn;
   const t = typeOf(s, $('cn-type').value);
   $('cn-desc').textContent = t.description || '';
   const box = $('cn-fields');
-  box.textContent = '';
+  const more = $('cn-more-fields');
+  box.textContent = more.textContent = '';
   const same = existing && existing.type === t.id;
-  settingsUi.conn.inputs = t.fields.map((f) => settingsInput(f, same ? existing.values[f.key] : undefined, { always: !same }));
-  settingsUi.conn.inputs.forEach((i) => box.append(i.row));
+  // What a one-click service fills in.
+  const filled = (f) => (start && !existing && start.type === t.id && f.key in start.values ? { value: start.values[f.key] } : undefined);
+  settingsUi.conn.inputs = t.fields.map((f) => settingsInput(f, same ? existing.values[f.key] : filled(f), { always: !same }));
+  // Its form shows the few fields it needs; the rest have working defaults.
+  const main = (start && start.entry.fields) || t.fields.map((f) => f.key);
+  const row = (key) => settingsUi.conn.inputs.find((i) => i.key === key);
+  main.map(row).filter(Boolean).forEach((i) => box.append(i.row));
+  settingsUi.conn.inputs.filter((i) => !main.includes(i.key)).forEach((i) => more.append(i.row));
+  $('cn-more').hidden = !more.childElementCount;
+  $('cn-more').open = false;
+  databaseNote();
   $('cn-test').hidden = !t.testable;
   $('cn-steps').textContent = '';
 }
 
-function openConnection(s, existing) {
-  settingsUi.conn = { section: s, existing, inputs: [] };
-  $('cn-title').textContent = existing ? `Edit ${existing.name}` : `Add to ${s.title}`;
+// A database is used from the next start on, so its form says how to start Studio with it.
+function databaseNote() {
+  const { section: s, inputs } = settingsUi.conn;
+  $('cn-use').hidden = s.id !== 'database';
+  if (s.id === 'database') $('cn-command').textContent = databaseCommand($('cn-type').value, Object.fromEntries(inputs.map((i) => [i.key, i.key === 'password' ? null : i.now()])));
+}
+
+function openConnection(s, existing, start) {
+  settingsUi.conn = { section: s, existing, start, inputs: [] };
+  $('cn-title').textContent = start ? `Connect ${start.entry.name}` : existing ? `Edit ${existing.name}` : `Add to ${s.title}`;
+  renderGuide($('cn-guide'), start);
+  $('cn-type-wrap').hidden = $('cn-desc').hidden = !!start;
   const sel = $('cn-type');
   sel.textContent = '';
   for (const t of s.types) sel.append(el('option', { value: t.id, textContent: t.label }));
-  sel.value = existing ? existing.type : s.types[0].id;
-  $('cn-name').value = existing ? existing.name : '';
+  sel.value = existing ? existing.type : start ? start.type : s.types[0].id;
+  $('cn-name').value = existing ? existing.name : start ? start.name : '';
   $('cn-error').hidden = true;
   renderConnectionFields();
   $('conn-modal').hidden = false;
-  $('cn-name').focus();
+  $('conn-modal').scrollTop = $('conn-form').scrollTop = 0;
+  ((start && $('cn-fields').querySelector('input')) || $('cn-name')).focus({ preventScroll: true });
 }
 
 async function saveConnection(ev) {
@@ -1761,18 +1962,23 @@ async function removeConnection(s, c) {
 // are write-only and are only ever sent to the host they were entered for.
 
 const AI_SECTION = '@ai';
-const aiUi = { schema: null, providers: [], errors: [], connections: [], storage: '', loadError: '', edit: null, provEdit: null };
+const DATA_SECTION = '@data';
+const NOTIFY_SECTION = '@notify';
+const PAGE_SECTIONS = [AI_SECTION, DATA_SECTION, NOTIFY_SECTION, SAVED_SECRETS];
+const aiUi = { schema: null, providers: [], errors: [], connections: [], apps: null, storage: '', loadError: '', edit: null, provEdit: null };
 
 function hostOf(url) {
   try { return new URL(url).host.toLowerCase(); } catch { return ''; }
 }
 
 async function loadAi() {
-  const [schema, prov, conns] = await Promise.all([
+  const [schema, prov, conns, apps] = await Promise.all([
     api('GET', '/api/inference/schema'),
     api('GET', '/api/inference/providers'),
     api('GET', '/api/inference/connections'),
+    api('GET', '/api/connect/apps'),
   ]);
+  aiUi.apps = apps;
   aiUi.schema = schema;
   aiUi.providers = prov.providers || [];
   aiUi.errors = prov.errors || [];
@@ -1801,17 +2007,69 @@ function aiResult(ul, r) {
   ul.append(li);
 }
 
+// Which folded parts of the AI page are open; kept while the page is drawn again.
+const aiOpen = { apps: false, assistant: false, providers: false };
+
+/** How to let an AI app write and test strategies here, and the apps that may. */
+function renderAiApps(page) {
+  const { address, sign_in: signIn, apps } = aiUi.apps;
+  const own = ['localhost', '127.0.0.1', '[::1]'].includes(new URL(address).hostname);
+  const body = el('details', { className: 'more', id: 'ai-apps', open: aiOpen.apps }, el('summary', { textContent: 'Use EZTrading from Claude or ChatGPT' + (apps.length ? ` (${apps.length} connected)` : '') }));
+  body.addEventListener('toggle', (ev) => { aiOpen.apps = ev.target.open; });
+  page.append(body);
+  body.append(el('p', { className: 'hint', textContent: 'Ask the AI app you already use to write a strategy, test it and run it as a practice bot here. It uses your subscription there, not a key. It cannot trade real money or see your keys.' }));
+
+  const box = el('input', { type: 'text', id: 'ai-app-address', readOnly: true, value: address });
+  box.setAttribute('aria-label', 'Address to give the app');
+  box.addEventListener('focus', () => box.select());
+  const copy = el('button', { type: 'button', className: 'btn', textContent: 'Copy' });
+  copy.addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText(address); copy.textContent = 'Copied'; } catch { box.select(); copy.textContent = 'Press Ctrl+C or ⌘C'; }
+    setTimeout(() => { copy.textContent = 'Copy'; }, 2000);
+  });
+  const guide = el('div', { className: 'guide' });
+  guide.append(el('div', { className: 'ai-app-address' }, box, copy));
+  const site = (href, text) => el('a', { href, target: '_blank', rel: 'noopener noreferrer', textContent: text });
+  if (own) {
+    guide.append(el('p', { className: 'hint', textContent: 'This Studio is on your own computer, so only apps on this computer reach it. Claude and ChatGPT in the browser need a Studio with a public https address.' }));
+  } else {
+    guide.append(el('ul', {},
+      el('li', {}, el('b', { textContent: 'Claude: ' }), 'open ', site('https://claude.ai/customize/connectors', 'Connectors'), ', choose Add, then Add custom connector, and paste the address.'),
+      el('li', {}, el('b', { textContent: 'ChatGPT: ' }), 'open ', site('https://chatgpt.com/plugins', 'Plugins'), ', choose +, then Add custom MCP server, paste the address and pick OAuth.')),
+      el('p', { textContent: 'It then opens this site: sign in and allow it.' }));
+  }
+  guide.append(el('p', { className: 'hint', textContent: 'Claude Code, in a terminal:' }), el('code', { className: 'ai-app-command', textContent: `claude mcp add --transport http eztrading ${address}` }));
+  if (!signIn) guide.append(el('p', { className: 'hint', textContent: 'This Studio runs without sign-in, so any program on this computer can use this address.' }));
+  body.append(guide);
+
+  if (!apps.length) return;
+  const ul = el('ul', { className: 'conn-list' });
+  for (const a of apps) {
+    const remove = el('button', { type: 'button', className: 'btn danger', textContent: 'Disconnect' });
+    remove.addEventListener('click', async () => {
+      const ok = await choose({ title: `Disconnect ${a.name}?`, text: 'It can no longer use your Studio. Bots it started keep running.', options: [{ id: 'yes', label: 'Disconnect', cls: 'danger' }] });
+      if (!ok) return;
+      try { await api('DELETE', `/api/connect/apps/${encodeURIComponent(a.id)}`); say(`Disconnected ${a.name}.`, 'ok'); await openSettings(AI_SECTION); } catch (e) { say(e.message, 'err'); }
+    });
+    const when = (secs) => new Date(secs * 1000).toLocaleString();
+    ul.append(el('li', {},
+      el('div', { className: 'cn' }, el('span', { textContent: a.name }), el('span', { className: 'badge', textContent: a.site }), el('span', { className: 'grow' }), remove),
+      el('div', { className: 'cd', textContent: [a.bots ? 'Strategies and practice bots' : 'Strategies only', `connected ${when(a.created)}`, a.last_used ? `last used ${when(a.last_used)}` : 'not used yet'].join(' · ') })));
+  }
+  body.append(ul);
+}
+
 function renderAi(body) {
   const editable = settingsUi.data.editable;
   body.append(el('h2', { textContent: 'AI' }),
-    el('p', { className: 'hint', textContent: 'The AI models that strategies (AI.ask, AI.choose, ...) and the strategy assistant use. Each connection picks a provider, a model and its limits. A provider is a JSON mapping that says how to call one kind of API; nothing is built in. Keys are kept encrypted on this server, never shown again, and sent only to the address they were entered for.' }));
+    el('p', { className: 'hint', textContent: 'Connect an AI service with your own key. The strategy assistant uses it, and strategies can ask it questions while they run.' }));
   if (aiUi.loadError) { body.append(el('div', { className: 'error-box', textContent: 'Cannot load the AI connections: ' + aiUi.loadError })); return; }
-  if (aiUi.storage) body.append(el('p', { className: 'hint', textContent: 'Kept in ' + aiUi.storage + '.' }));
 
   // Connections
-  body.append(el('h3', { textContent: 'Connections' }));
+  const known = editable && gallery.entries.length > 0;
   const ul = el('ul', { className: 'conn-list' });
-  if (!aiUi.connections.length) ul.append(el('li', { className: 'muted', textContent: aiUi.providers.length ? 'No AI connections yet.' : 'No AI connections yet. Add a provider first (below).' }));
+  if (aiUi.connections.length) body.append(el('h3', { textContent: 'Connections' }));
+  else if (!known) ul.append(el('li', { className: 'muted', textContent: 'No AI connection yet.' }));
   for (const v of aiUi.connections) {
     const c = v.config;
     const li = el('li');
@@ -1845,14 +2103,27 @@ function renderAi(body) {
   }
   body.append(ul);
   if (editable) {
-    const add = el('button', { type: 'button', className: 'btn primary', textContent: 'Add connection', disabled: !aiUi.providers.length });
-    add.addEventListener('click', () => openAiConnection(null));
-    body.append(el('div', { className: 'row' }, add));
+    if (known) body.append(el('h3', { textContent: aiUi.connections.length ? 'Add another' : 'Pick a service' }), galleryButtons('ai'));
+    const row = el('div', { className: 'row other-ways' });
+    if (known) row.append(el('span', { className: 'muted', textContent: 'Something else?' }));
+    if (aiUi.providers.length) {
+      const add = el('button', { type: 'button', className: known ? 'btn' : 'btn primary', textContent: known ? 'Fill in a form' : 'Add connection' });
+      add.addEventListener('click', () => openAiConnection(null));
+      row.append(add);
+    }
+    const imp = el('button', { type: 'button', className: 'btn', textContent: 'Import a file…' });
+    imp.addEventListener('click', () => $('set-import-file').click());
+    row.append(imp);
+    body.append(row);
   }
+  if (aiUi.apps) renderAiApps(body);
   // The strategy assistant: which connection it uses and how it works.
   const assistant = settingsSection('assistant');
-  if (assistant) {
-    body.append(el('h3', { textContent: 'Strategy assistant' }));
+  if (assistant && aiUi.connections.length) {
+    const page = body;
+    body = el('details', { className: 'more', open: aiOpen.assistant }, el('summary', { textContent: 'Strategy assistant' }));
+    body.addEventListener('toggle', (ev) => { aiOpen.assistant = ev.target.open; });
+    page.append(body);
     if (assistant.description) body.append(el('p', { className: 'hint', textContent: assistant.description }));
     const names = aiUi.connections.map((v) => v.config.name);
     renderSingleSection(assistant, body, {
@@ -1866,12 +2137,17 @@ function renderAi(body) {
         return { ...f, kind: 'select', options, emptyLabel: '(the default connection)' };
       },
     });
+    body = page;
   }
 
-  // Providers
-  body.append(el('h3', { textContent: 'Providers' }));
+  // Providers: how to call each service. Few people need to look here.
+  const advanced = el('details', { className: 'more', open: aiOpen.providers }, el('summary', { textContent: `Advanced: providers (${aiUi.providers.length})` }),
+    el('p', { className: 'hint', textContent: 'A provider is a JSON file that says how to call one kind of AI service. A connection adds your key, a model and limits to it. Keys are encrypted, never shown again, and sent only to the address they were entered for.' + (aiUi.storage ? ` Kept in ${aiUi.storage}.` : '') }));
+  advanced.addEventListener('toggle', (ev) => { aiOpen.providers = ev.target.open; });
+  body.append(advanced);
+  body = advanced;
   const pl = el('ul', { className: 'conn-list' });
-  if (!aiUi.providers.length) pl.append(el('li', { className: 'muted', textContent: 'No providers yet. Add one here, or import a provider file such as examples/inference-providers/openai-chat.json from the project folder with Import JSON.' }));
+  if (!aiUi.providers.length) pl.append(el('li', { className: 'muted', textContent: 'No providers yet. Import a file such as examples/inference-providers/openai-chat.json from the project folder, or add one here.' }));
   for (const p of aiUi.providers) {
     const users = aiUi.connections.filter((v) => v.config.provider === p.name).map((v) => v.config.name);
     const li = el('li');
@@ -1897,9 +2173,7 @@ function renderAi(body) {
   if (editable) {
     const add = el('button', { type: 'button', className: 'btn primary', textContent: 'Add provider' });
     add.addEventListener('click', () => openAiProvider(aiUi.providers.length ? aiUi.providers[0].name : '', true));
-    const imp = el('button', { type: 'button', className: 'btn', textContent: 'Import JSON…' });
-    imp.addEventListener('click', () => $('set-import-file').click());
-    body.append(el('div', { className: 'row' }, add, imp));
+    body.append(el('div', { className: 'row' }, add));
   }
 }
 
@@ -1947,8 +2221,8 @@ function aiKeyHelp() {
 }
 
 function renderAiConnectionFields() {
-  const { existing } = aiUi.edit;
-  const c = existing ? existing.config : {};
+  const { existing, start } = aiUi.edit;
+  const c = existing ? existing.config : start ? start.values : {};
   const p = aiProvider($('aic-provider').value);
   $('aic-provider-desc').textContent = p ? `${p.description ? p.description + '. ' : ''}Server: ${p.base_url}` : '';
   // Fields the provider's mapping declares (its "fields"); they change with the provider.
@@ -1956,29 +2230,33 @@ function renderAiConnectionFields() {
   if (aiUi.edit.paramsFor !== pname) {
     const pbox = $('aic-params');
     pbox.textContent = '';
-    const given = existing && existing.config.provider === pname ? (existing.config.params || {}) : {};
+    const given = (existing ? existing.config.provider === pname : start && start.type === pname) ? (c.params || {}) : {};
     aiUi.edit.params = ((p && p.fields) || []).map((f) => settingsInput(f, f.key in given ? { value: given[f.key] } : undefined, { always: true }));
     aiUi.edit.params.forEach((i) => pbox.append(i.row));
     aiUi.edit.paramsFor = pname;
   }
   if (aiUi.edit.inputs.length) return; // the fields don't depend on the provider; keep what was typed
-  const box = $('aic-fields');
-  box.textContent = '';
-  aiUi.edit.inputs = (aiUi.schema.common || []).map((f) => settingsInput(f, existing ? { value: c[f.key] } : undefined, { always: true }));
-  aiUi.edit.inputs.forEach((i) => box.append(i.row));
+  $('aic-main').textContent = $('aic-fields').textContent = '';
+  aiUi.edit.inputs = (aiUi.schema.common || []).map((f) => settingsInput(f, existing || start ? { value: c[f.key] } : undefined, { always: true }));
+  // The model is what everyone sets; the rest has working defaults.
+  aiUi.edit.inputs.forEach((i) => $(i.key === 'model' ? 'aic-main' : 'aic-fields').append(i.row));
+  $('aic-more').open = false;
   const base = aiUi.edit.inputs.find((i) => i.key === 'base_url');
   if (base) base.row.addEventListener('input', aiKeyHelp);
 }
 
-function openAiConnection(existing, provider) {
-  aiUi.edit = { existing, inputs: [], params: [], paramsFor: null };
-  $('aic-title').textContent = existing ? `Edit ${existing.config.name}` : 'Add an AI connection';
+function openAiConnection(existing, provider, start) {
+  aiUi.edit = { existing, start, inputs: [], params: [], paramsFor: null };
+  $('aic-title').textContent = start ? `Connect ${start.entry.name}` : existing ? `Edit ${existing.config.name}` : 'Add an AI connection';
+  renderGuide($('aic-guide'), start);
+  // A one-click service needs only the key; its name and provider are filled in.
+  $('aic-who').hidden = $('aic-provider-desc').hidden = !!start;
   const sel = $('aic-provider');
   sel.textContent = '';
   for (const p of aiUi.providers) sel.append(el('option', { value: p.name, textContent: p.name }));
   if (existing && !aiProvider(existing.config.provider)) sel.append(el('option', { value: existing.config.provider, textContent: existing.config.provider + ' (missing)' }));
   sel.value = existing ? existing.config.provider : (provider || (aiUi.providers[0] && aiUi.providers[0].name) || '');
-  $('aic-name').value = existing ? existing.config.name : '';
+  $('aic-name').value = existing ? existing.config.name : start ? start.name : '';
   $('aic-name').readOnly = !!existing;
   $('aic-key').value = '';
   $('aic-key').placeholder = existing && existing.key_source === 'saved' ? 'saved: leave empty to keep' : 'not set';
@@ -1988,8 +2266,11 @@ function openAiConnection(existing, provider) {
   $('aic-error').hidden = true;
   renderAiConnectionFields();
   aiKeyHelp();
+  const p = aiProvider(sel.value);
+  $('aic-key-row').hidden = !!start && !!p && !p.key_required;
   $('ai-conn-modal').hidden = false;
-  (existing ? $('aic-key') : $('aic-name')).focus();
+  $('ai-conn-form').scrollTop = 0;
+  (existing || start ? $('aic-key') : $('aic-name')).focus({ preventScroll: true });
 }
 
 async function saveAiConnection(ev) {
@@ -2558,7 +2839,7 @@ function renderBrokers() {
     if (c.missing_env && c.missing_env.length) li.append(el('div', { className: 'bw', textContent: 'Set in the server\'s environment: ' + c.missing_env.join(', ') }));
     ul.append(li);
   }
-  if (!b.list.length) ul.append(el('li', { className: 'muted', textContent: 'None yet. Import a brokerage file such as examples/brokers/tradier.json (Settings → Import JSON), then add or edit accounts under Settings → Brokerage accounts; see docs/brokers.md.' }));
+  if (!b.list.length) ul.append(el('li', { className: 'muted', textContent: 'None connected. Strategies can still run with practice money.' }));
 }
 
 async function toggleKill() {
@@ -2774,7 +3055,7 @@ function renderData() {
     }
     ul.append(li);
   }
-  if (!(live.data || []).length) ul.append(el('li', { className: 'muted', textContent: 'None yet. Add or import a provider to use live prices.' }));
+  if (!(live.data || []).length) ul.append(el('li', { className: 'muted', textContent: 'No market data yet. Import a connection file to start, then paste your key.' }));
 }
 
 const NEW_MAPPING = {
@@ -3248,7 +3529,7 @@ function fillExecOptions() {
   const sel = $('dp-exec');
   const prev = sel.value;
   sel.textContent = '';
-  sel.append(el('option', { value: '', textContent: 'Simulated account (paper)' }));
+  sel.append(el('option', { value: '', textContent: 'Practice account (no real money)' }));
   for (const c of live.brokers.list) {
     const o = el('option', { value: c.name, textContent: `${c.name} (${c.environment || 'invalid'})${c.ready ? '' : ' - not ready'}` });
     o.disabled = !c.ready;
@@ -3299,9 +3580,9 @@ function updateDeployFields() {
   if (kind === 'broker') {
     $('dp-symbols-wrap').hidden = false;
     $('dp-interval-wrap').hidden = false;
-    note.textContent = 'Samples the last price from the brokerage connection chosen under Execution (or the first ready one) at each interval; every sample is one bar. Orders always go to the connection under Execution.';
-  } else if (kind === 'simulated') note.textContent = 'An endless synthetic price stream, one bar per interval. Deterministic for a seed, so it can be resumed exactly after a restart.';
-  else if (kind === 'replay') note.textContent = 'Plays a price history back one bar per interval and finishes when it ends. A quick way to watch a strategy run through a past market.';
+    note.textContent = 'Reads the latest price from the brokerage account above (or the first ready one) every few seconds. Each reading is one bar.';
+  } else if (kind === 'simulated') note.textContent = 'An endless stream of made-up prices, one bar every second. Good for watching how a strategy behaves.';
+  else if (kind === 'replay') note.textContent = 'Plays a past or made-up market at speed and stops at the end. To replay your own history, paste it under More options.';
   else updateDataFields();
 }
 
@@ -3329,8 +3610,8 @@ function updateDataFields() {
   $('dp-minstep-wrap').hidden = !streaming;
   $('dp-reconnect-wrap').hidden = !streaming;
   const note = $('dp-feed-note');
-  if (!p) note.textContent = 'No market-data provider is set up. Add one under Market data in the Live view.';
-  else if (!p.ready) note.textContent = `${p.name} is not ready: ${p.error || 'enter its key under Market data'}. The deployment will be refused.`;
+  if (!p) note.textContent = 'Real prices need a market-data connection. Add one in Settings, Market data.';
+  else if (!p.ready) note.textContent = `${p.name} is not ready: ${p.error || 'enter its key in Settings, Market data'}. The deployment will be refused.`;
   else if (streaming) note.textContent = `Keeps a connection open to ${p.name} and runs the strategy on each price as it arrives. Processes that listen wake on every price; \`every 50 ms\` means 50 ms of real time.`;
   else if (size.value) note.textContent = `Asks ${p.name} once per interval and applies each ${size.value} bar once it has finished. Other sizes can be typed into the mapping or built from smaller ones.`;
   else note.textContent = `Polls the latest price from ${p.name} once per interval. Bars are the polled prices.`;
@@ -3451,10 +3732,8 @@ function wire() {
   });
   $('data-kind').addEventListener('change', (ev) => showDataFields(ev.target.value));
   $('hist-provider').addEventListener('change', loadHistoryProviders);
-  $('hist-mode').addEventListener('change', (ev) => {
-    document.querySelectorAll('.hist-range').forEach((n) => { n.hidden = ev.target.value !== 'range'; });
-    document.querySelectorAll('.hist-recent').forEach((n) => { n.hidden = ev.target.value !== 'recent'; });
-  });
+  $('hist-mode').addEventListener('change', () => showDataFields($('data-kind').value));
+  showDataFields($('data-kind').value);
   $('csv-file').addEventListener('change', async (ev) => {
     const file = ev.target.files[0];
     if (file) $('csv-text').value = await file.text();
@@ -3471,6 +3750,7 @@ function wire() {
   $('set-import-file').addEventListener('change', (e) => { importSettings(e.target.files[0]); e.target.value = ''; });
   $('conn-form').addEventListener('submit', saveConnection);
   $('cn-type').addEventListener('change', renderConnectionFields);
+  $('conn-form').addEventListener('input', databaseNote);
   $('cn-test').addEventListener('click', testConnection);
   $('cn-cancel').addEventListener('click', () => { $('conn-modal').hidden = true; });
   $('ai-conn-form').addEventListener('submit', saveAiConnection);
@@ -3497,6 +3777,19 @@ function wire() {
   $('dp-feed').addEventListener('change', updateDeployFields);
   $('dp-provider').addEventListener('change', updateDataFields);
   $('dp-datasize').addEventListener('change', updateDataFields);
+  document.querySelectorAll('details.menu').forEach((m) => {
+    m.addEventListener('toggle', () => { if (m.open) closeMenus(m); });
+    m.querySelector('.menu-items').addEventListener('click', () => { m.open = false; });
+  });
+  document.addEventListener('click', (ev) => { if (!ev.target.closest('details.menu')) closeMenus(); });
+  // A wrong value inside a folded part must be visible, or the form seems to do nothing.
+  document.addEventListener('invalid', (ev) => { for (let n = ev.target.closest('details'); n; n = n.parentElement.closest('details')) n.open = true; }, true);
+  $('ai-connect').addEventListener('click', () => goSettings(AI_SECTION));
+  $('hist-connect').addEventListener('click', () => goSettings(DATA_SECTION));
+  $('pp-connect').addEventListener('click', () => goSettings(DATA_SECTION));
+  $('live-connections').addEventListener('click', () => goSettings(settingsUi.data && settingsSection('brokers') ? 'brokers' : DATA_SECTION));
+  $('show-start').addEventListener('click', () => { startUi.hidden = false; saveStart(); setView('editor'); refreshStart(); switchTab('start'); });
+  $('start-hide').addEventListener('click', () => { startUi.hidden = true; saveStart(); renderStart(); switchTab('backtest'); });
   $('data-add').addEventListener('click', () => openMapping(null));
   $('data-import').addEventListener('click', openImport);
   $('data-where').addEventListener('change', () => {
@@ -3547,6 +3840,7 @@ function wire() {
   document.addEventListener('keydown', (ev) => {
     if ((ev.ctrlKey || ev.metaKey) && ev.key === 's') { ev.preventDefault(); saveFile(); }
     if (ev.key === 'Escape') {
+      closeMenus();
       if (!$('modal').hidden) $('modal-cancel').click();
       if (!$('deploy-modal').hidden) $('dp-cancel').click();
       if (!$('limits-modal').hidden) $('lm-cancel').click();
@@ -3587,11 +3881,14 @@ async function main() {
   await bootEditor();
   await loadFiles();
   loadAiStatus();
+  refreshStart();
+  if (!startUi.hidden && !startUi.done.backtest) switchTab('start', false);
   loadSettings().catch(() => {});
   refreshList().catch(() => {});
   initCluster().then(() => { if (cluster.configured) refreshCluster().catch(() => {}); });
   setInterval(() => { if (live.view !== 'live' && !document.hidden) refreshList().catch(() => {}); }, 5000);
-  const first = state.files.find((f) => f.name === 'threshold.sm') || state.files.find((f) => f.kind === 'strategy');
+  // An example that trades on the default prices, so a first backtest shows something.
+  const first = state.files.find((f) => f.name === 'momentum.sm') || state.files.find((f) => f.kind === 'strategy');
   if (first) await openFile(first.name);
   else say('Create a strategy with “New”.');
 }

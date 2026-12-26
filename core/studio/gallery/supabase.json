@@ -1,0 +1,26 @@
+{
+  "id": "supabase",
+  "group": "database",
+  "name": "Supabase",
+  "about": "Hosted PostgreSQL",
+  "logo": "supabase.png",
+  "page": {
+    "label": "Open Supabase",
+    "url": "https://supabase.com/dashboard"
+  },
+  "steps": [
+    "In your Supabase project, press Connect and find the Session pooler.",
+    "Copy its host and user below. The user looks like postgres. and your project's id. Keep port 5432.",
+    "In Database Settings, download the SSL certificate. Start Studio with SSL_CERT_FILE set to that file.",
+    "Enter the database password, press Test, then Save."
+  ],
+  "fields": [
+    "host",
+    "port",
+    "database",
+    "user",
+    "password",
+    "tls",
+    "init_schema"
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "id": "claude",
+  "group": "ai",
+  "name": "Claude",
+  "about": "By Anthropic",
+  "page": {
+    "label": "Open Anthropic's keys page",
+    "url": "https://platform.claude.com/keys/api-keys"
+  },
+  "steps": [
+    "Open the keys page and sign in, or make an account. Add credit under Billing if it has none.",
+    "Press Create key. If you are asked where it is for, pick \"Somewhere else\"; as its scope, pick one workspace.",
+    "Copy the key now: it is shown only once.",
+    "Paste the key below, press Test, then Save."
+  ],
+  "note": "API use is paid by use. A Claude subscription doesn't include it."
+}

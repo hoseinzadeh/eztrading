@@ -274,7 +274,9 @@ values and the secrets, and `describe()` says where they are kept, for the Setti
 With a database, Studio keeps its accounts there too (see [studio.md](studio.md#accounts-and-sign-in)):
 a record of kind `studio_account` per account, named after it (salted scrypt password hash, passkeys'
 public halves, email address, owner, waiting for approval); `studio_session` per sign-in session and
-`studio_reset` per unused password-reset link, each named by the SHA-256 of its token. Only the
+`studio_reset` per unused password-reset link, each named by the SHA-256 of its token. An AI app
+someone connected ([ai-apps.md](ai-apps.md)) is a `studio_app`, with hashes of its tokens, and an app
+that registered to ask is a `studio_app_client`. Only the
 records that change are written. The first time Studio opens a database with no accounts, it moves
 the ones in `<workspace>/.auth/` into it.
 

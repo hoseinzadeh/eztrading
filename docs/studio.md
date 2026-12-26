@@ -9,7 +9,7 @@ machine as a single Rust binary (`ezt-studio`) and gives you, next to the code:
   and a trade list;
 * **strategy tests**: declare a price path and the behaviour you expect, run
   them in one click, or capture a backtest as a regression test;
-* an **AI tab** that writes, fixes and explains strategies (the same agent as
+* an **Assistant** that writes, fixes and explains strategies (the same agent as
   [`ezt-agent`](agent.md));
 * **deployment**: press **⬆ Deploy** to run a strategy continuously on the server
   against a price feed, then monitor, manage and audit it in the **Live** tab
@@ -17,10 +17,20 @@ machine as a single Rust binary (`ezt-studio`) and gives you, next to the code:
 
 ![The editor with the state-machine diagram](img/studio-diagram.png)
 
+The first time you open it, a **Get started** panel lists the first steps: run a
+backtest on made-up prices (nothing to set up), connect an AI, connect market
+data, start a paper run. Steps already done are ticked. Hide it when you no
+longer need it; **More → Get started** brings it back.
+
+The header holds what you use most: **Editor**, **Paper**, **Live** and
+**Settings**, with **Compare**, **Options** and **Cluster** under **More**. Next
+to **Backtest** and **Deploy**, the **⋯** button holds **Run tests**,
+**Compile** and, with a cluster, **Deploy to the cluster**.
+
 ## Run it
 
 ```sh
-cargo build --workspace          # builds the SML compiler that the Compile button uses
+cargo build --workspace          # builds the SML compiler that ⋯ → Compile uses
 cargo run -p studio              # then open http://127.0.0.1:8787
 ```
 
@@ -40,9 +50,9 @@ saved there, and an environment variable is used when nothing is saved.
 | `--allow-host` | | | Extra `Host` name to accept (behind a reverse proxy). Repeatable. |
 | `--compiler` | `EZT_COMPILER` | `compile` next to `ezt-studio`, then `PATH` | SML compiler binary |
 | `--stdlib` | `EZT_STDLIB` | `package/libs` | Standard library folder |
-| `--assistant-connection` | | the one chosen in Settings | AI connection for the AI tab |
-| `--model`, `--effort` | | the ones chosen in Settings | Model and reasoning effort for the AI tab |
-| `--no-ai` | | | Disable the AI tab even if an AI connection is set up |
+| `--assistant-connection` | | the one chosen in Settings | AI connection for the assistant |
+| `--model`, `--effort` | | the ones chosen in Settings | Model and reasoning effort for the assistant |
+| `--no-ai` | | | Disable the assistant even if an AI connection is set up |
 | `--srvman` | `EZT_SRVMAN` | | Address of the server cluster's srvman: adds the Cluster tab and deploy button ([cluster.md](cluster.md)) |
 | `--allow-live` | | | Allow brokerage connections that trade real money ([brokers.md](brokers.md)) |
 | | `EZT_SETTINGS_TOKEN` | | Lets the Settings page make changes when Studio listens beyond loopback ([settings.md](settings.md#who-can-change-settings)) |
@@ -63,7 +73,7 @@ squiggles in the editor:
 | --- | --- | --- |
 | Parser | as you type | `syntax error: unexpected `of`, expected …` with line and column |
 | Analysis | as you type | `goto` to a state that does not exist; `launch` of an unknown process; unreachable states; a process that is never launched; unused parameters; orders in a state whose transitions are all guarded (they repeat on every wake-up) |
-| Compiler | **Compile** button | whatever the real `compile` binary rejects |
+| Compiler | **⋯ → Compile** | whatever the real `compile` binary rejects |
 | Simulator | after a failed backtest | the line of a construct it cannot run |
 
 The real compiler checks only syntax and a few names; it accepts a `goto` to a
@@ -81,13 +91,17 @@ diagram stays visible, dimmed.
 
 The **Backtest** tab runs the strategy on price data and shows the result.
 
-* **Data**: a synthetic series (random walk, oscillating, uptrend, downtrend,
-  crash; deterministic for a given seed), pasted/uploaded **CSV** (`close`,
-  `date,close` or `date,open,high,low,close,volume`; header optional), or
-  history from a **data provider** you set up (below).
-* **Account**: starting cash and a fee in basis points per fill.
-* **Parameters**: a form generated from the machine's `param`s. Leave a field
-  empty for the default; values such as `5 min` are parsed as SML expressions.
+* **Prices**: **made-up prices** (random walk, up and down, rising, falling,
+  crash; the same seed gives the same prices), **real history** from a market-data
+  provider you set up (below), or **your CSV file** (`close`, `date,close` or
+  `date,open,high,low,close,volume`; header optional).
+* **Starting cash**.
+* **Strategy settings** (folded): a form generated from the machine's `param`s.
+  Leave a field empty for the default; values such as `5 min` are parsed as SML
+  expressions.
+* **More options** (folded): the bar size, the number of bars, seed, start price
+  and volatility of made-up prices, fee and slippage in basis points per fill,
+  news, AI calls and, for real history, the provider and how much history.
 * **Results**: return vs buy-and-hold, final equity, max drawdown, fills, win
   rate, realised P&L, time invested; charts of price with buy/sell markers, a
   **state timeline** (the state each process was in on each bar, aligned with the
@@ -96,12 +110,12 @@ The **Backtest** tab runs the strategy on price data and shows the result.
 
 ### History from a data provider
 
-Choose **Data provider** as the source to backtest on a provider's real bars:
-any provider you added under Live > **Market data** (Twelve Data, Tradier or a
+Choose **Real history** as the prices to backtest on a provider's real bars:
+any provider you added under **Settings → Market data** (Twelve Data, Tradier or a
 mapping of your own, see [data-providers.md](data-providers.md)), with the keys
 you set for it there. Nothing is built in.
 
-* **Provider**, **Symbol** and **Bar size**: any size the provider serves or can
+* **Data from** (under More options), **Symbols** and **Bar size**: any size the provider serves or can
   build from one it serves (`1day`, `1h`, `15min`, `3min` from `1min`...). The
   bar size of the backtest is the provider's bar size.
 * **History**: a **date range** (From, and To or nothing for up to now) or the
@@ -247,7 +261,7 @@ symbols as `SPY 2025-02-21 500 call` rather than their OCC code.
 to try it with; its backtests are in
 [strategies/trend_spreads.md](strategies/trend_spreads.md).
 
-## AI tab
+## Assistant
 
 Once an [AI connection](inference.md) is set up (any provider whose mapping
 has a `chat` section), the tab can **generate** a strategy from a description,
@@ -285,12 +299,14 @@ sets their folder aside; nothing is deleted.
   `http://127.0.0.1:8787`. The password keeps working.
 * A session ends after 7 days without use, or 30 days after signing in. The
   account window lists where you are signed in and can sign those out.
-  Changing your password signs out your other sessions.
+  Changing your password signs out your other sessions and disconnects your
+  [AI apps](ai-apps.md).
 * After 5 wrong passwords in a row an account waits a minute.
 * Accounts, sessions and reset links are kept in the platform database when Studio
   has one (`--db-url` or `EZTRADING_DB_URL`, as on a server set up with
   `deploy/setup-server.sh`): one record per account (kind `studio_account`), per
-  session (`studio_session`) and per reset link (`studio_reset`). Without a
+  session (`studio_session`), per reset link (`studio_reset`), and per connected AI app
+  (`studio_app`, `studio_app_client`; see [ai-apps.md](ai-apps.md)). Without a
   database they are owner-only files in `<workspace>/.auth/`. Passwords are stored
   as salted scrypt hashes, and sessions and reset links only as the SHA-256 of their
   token, so what is stored cannot be used to sign in.
@@ -374,6 +390,34 @@ no password reset.
   (`--host 0.0.0.0` prints a warning). The compiler is only ever asked to
   translate SML to C++; nothing is built or executed.
 
+## One-click services
+
+**Settings** has a button for each well-known service: AI services under **AI**,
+brokers under **Brokerage**, and databases under **Database** (the owner only). A
+press opens the ordinary form, filled in from a setup file, with short steps
+beside it and a link to the page where the service gives out keys. The press
+alone connects nothing: you paste your own key, press **Test**, then **Save**, and
+the records are yours like any others.
+
+* The setup files are in `examples/` (`connections/`, `brokers/` and
+  `deepseek-connection.json`), in the same format as an import file, and hold no
+  keys. The steps are in `core/studio/gallery/<id>.json`.
+* If you already have a provider or broker mapping with the same name and
+  different contents, yours is kept and the new one is saved as `name-2`.
+* Pressing the button of a service you already connected opens your connection,
+  with its saved key left alone.
+* A service shows its logo only where its owner's brand rules allow this use
+  (`core/studio/gallery/logos/README.md`); the others show their name.
+
+To add a service, write its setup file and its steps, and list both in `ENTRIES`
+in `core/studio/src/gallery.rs`. The tests there check every entry.
+
+## From Claude, ChatGPT and other AI apps
+
+Studio is also an MCP server: an AI app you already use can write, test and
+backtest strategies here and run them as practice bots, never with real money.
+See [ai-apps.md](ai-apps.md).
+
 ## HTTP API
 
 The page is a thin client over a JSON API you can script (the deployment
@@ -390,6 +434,8 @@ endpoints are in [live.md](live.md#http-api)):
 | `GET /api/options/sources` | Where a chain can come from: `simulated`, the brokerage connections and the data providers |
 | `POST /api/options/chain` `{source, symbol, expiry?, spot?, volatility?, provider?, strikes_around?}` | One expiry's chain with greeks; `source` is `simulated` or a connection name. Read-only |
 | `GET /api/options/positions?source=` | Option positions of every deployment, and of the named connection's account |
+| `GET /api/gallery` | The one-click services: steps, links and setup files (no keys) |
+| `POST /mcp` | The same for AI apps, as MCP tools ([ai-apps.md](ai-apps.md)) |
 | `GET /api/settings` and the routes in [settings.md](settings.md#http-api) | Settings |
 
 Domain errors (a strategy that cannot be simulated) come back as HTTP 200 with
@@ -401,6 +447,9 @@ Domain errors (a strategy that cannot be simulated) come back as HTTP 200 with
 `model.rs` (strategy structure), `analyze.rs`, `diagram.rs`, `market.rs` (CSV and
 generators), `sim.rs` (interpreter, the incremental `Engine`, backtest), `testing.rs`,
 `feed.rs` and `live.rs` (price feeds and the deployment manager), `options_view.rs`
-(option chains and positions for the Options tab), `server.rs` (API); the UI is
-`core/studio/assets/` (`index.html`, `app.js`, `options.js`, `app.css`,
+(option chains and positions for the Options tab), `gallery.rs` (the one-click
+services), `server.rs` (API) and `server/mcp.rs` (the same as tools for AI apps),
+`auth.rs` and `accounts.rs` (sign-in) and `auth/connect.rs` and `accounts/apps.rs`
+(sign-in for AI apps); the UI is
+`core/studio/assets/` (`index.html`, `app.js`, `gallery.js`, `options.js`, `app.css`,
 `sml-language.js`), embedded in the binary.

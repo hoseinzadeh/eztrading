@@ -108,7 +108,7 @@ cargo run -p studio --release --example sweep -- examples/regime_switch.sm \
 
 In Studio: copy `examples/regime_switch.sm` into your workspace folder and open
 it, leave Equities empty (it then trades every symbol in the data), choose
-Source Synthetic, Pattern Oscillating, seed 7, and press Run backtest.
+Prices *Made-up prices*, Pattern *Up and down* (seed 7, the default), and press Run backtest.
 
 `core/studio/examples/sweep.rs` runs any strategy this way; its options are
 listed at the top of the file.

@@ -1,0 +1,15 @@
+{
+  "id": "grok",
+  "group": "ai",
+  "name": "Grok",
+  "about": "By xAI",
+  "page": {
+    "label": "Open xAI's keys page",
+    "url": "https://console.x.ai/team/default/api-keys"
+  },
+  "steps": [
+    "Open the xAI console and sign in, or make an account. Add credit if it has none.",
+    "Create an API key and copy it.",
+    "Paste the key below, press Test, then Save."
+  ]
+}

@@ -6,7 +6,7 @@ use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use postgres::{
     config::SslMode,
     types::{ToSql, Type},
-    Client, Config,
+    Client, Config, Statement,
 };
 use postgres_native_tls::MakeTlsConnector;
 
@@ -40,8 +40,28 @@ fn pg_err(e: postgres::Error) -> Status {
     }
 }
 
+/// The `postgres` crate drives its connection by blocking the thread it is called on, and tokio
+/// refuses that (with a panic) on a thread that belongs to a runtime. Studio and the servers open
+/// and use their database from such threads, so there the call is made on a thread of its own
+/// while this one waits. Outside a runtime it is made directly.
+fn off_runtime<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return f();
+    }
+    std::thread::scope(|s| s.spawn(f).join()).unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
 pub struct Postgres {
-    client: Client,
+    /// `None` only while the value is dropped.
+    client: Option<Client>,
+}
+
+impl Drop for Postgres {
+    /// Closing the connection blocks too.
+    fn drop(&mut self) {
+        let client = self.client.take();
+        off_runtime(move || drop(client));
+    }
 }
 
 /// Connect as the config says. `tls` sets the SSL mode (default `prefer`); `options.application_name`
@@ -74,10 +94,9 @@ pub fn connect(cfg: &DbConfig) -> DbResult<Postgres> {
         _ => SslMode::Prefer,
     });
     let tls = native_tls::TlsConnector::new().map_err(err)?;
-    let client = c
-        .connect(MakeTlsConnector::new(tls))
+    let client = off_runtime(|| c.connect(MakeTlsConnector::new(tls)))
         .map_err(|e| err(format!("could not connect to PostgreSQL at {cfg}: {}", pg_err(e))))?;
-    Ok(Postgres { client })
+    Ok(Postgres { client: Some(client) })
 }
 
 pub fn open(cfg: &DbConfig) -> DbResult<Box<dyn Store>> {
@@ -179,43 +198,51 @@ fn from_pg(row: &postgres::Row, i: usize) -> DbResult<Value> {
     .unwrap_or(Value::Null))
 }
 
+/// Prepare a statement and convert the named parameters to the types it asks for.
+fn prepare(client: &mut Client, sql: &str, params: &Params) -> DbResult<(Statement, Vec<Box<dyn ToSql + Sync>>)> {
+    let (sql, names) = named_to_numbered(sql);
+    let stmt = client.prepare(&sql).map_err(pg_err)?;
+    let args = names
+        .iter()
+        .zip(stmt.params())
+        .map(|(n, ty)| to_pg(n, ty, param(params, n)))
+        .collect::<DbResult<_>>()?;
+    Ok((stmt, args))
+}
+
+fn refs(args: &[Box<dyn ToSql + Sync>]) -> Vec<&(dyn ToSql + Sync)> {
+    args.iter().map(|b| b.as_ref()).collect()
+}
+
 impl Postgres {
-    fn run(&mut self, sql: &str, params: &Params) -> DbResult<Vec<postgres::Row>> {
-        let (sql, names) = named_to_numbered(sql);
-        let stmt = self.client.prepare(&sql).map_err(pg_err)?;
-        let args: Vec<Box<dyn ToSql + Sync>> = names
-            .iter()
-            .zip(stmt.params())
-            .map(|(n, ty)| to_pg(n, ty, param(params, n)))
-            .collect::<DbResult<_>>()?;
-        let refs: Vec<&(dyn ToSql + Sync)> = args.iter().map(|b| b.as_ref()).collect();
-        self.client.query(&stmt, &refs).map_err(pg_err)
+    /// Use the connection where blocking is allowed.
+    fn with<T: Send>(&mut self, f: impl FnOnce(&mut Client) -> DbResult<T> + Send) -> DbResult<T> {
+        let client = self.client.as_mut().ok_or_else(|| err("the PostgreSQL connection is closed"))?;
+        off_runtime(move || f(client))
     }
 }
 
 impl SqlDriver for Postgres {
     fn execute(&mut self, sql: &str, params: &Params) -> DbResult<u64> {
-        let (sql, names) = named_to_numbered(sql);
-        let stmt = self.client.prepare(&sql).map_err(pg_err)?;
-        let args: Vec<Box<dyn ToSql + Sync>> = names
-            .iter()
-            .zip(stmt.params())
-            .map(|(n, ty)| to_pg(n, ty, param(params, n)))
-            .collect::<DbResult<_>>()?;
-        let refs: Vec<&(dyn ToSql + Sync)> = args.iter().map(|b| b.as_ref()).collect();
-        self.client.execute(&stmt, &refs).map_err(pg_err)
+        self.with(|c| {
+            let (stmt, args) = prepare(c, sql, params)?;
+            c.execute(&stmt, &refs(&args)).map_err(pg_err)
+        })
     }
 
     fn query(&mut self, sql: &str, params: &Params) -> DbResult<Vec<Row>> {
-        self.run(sql, params)?
-            .iter()
-            .map(|r| {
-                Ok(Row::new(
-                    r.columns().iter().map(|c| c.name().to_owned()).collect(),
-                    (0..r.len()).map(|i| from_pg(r, i)).collect::<DbResult<_>>()?,
-                ))
-            })
-            .collect()
+        self.with(|c| {
+            let (stmt, args) = prepare(c, sql, params)?;
+            c.query(&stmt, &refs(&args)).map_err(pg_err)
+        })?
+        .iter()
+        .map(|r| {
+            Ok(Row::new(
+                r.columns().iter().map(|c| c.name().to_owned()).collect(),
+                (0..r.len()).map(|i| from_pg(r, i)).collect::<DbResult<_>>()?,
+            ))
+        })
+        .collect()
     }
 
     fn insert(&mut self, sql: &str, params: &Params) -> DbResult<i64> {
@@ -227,6 +254,30 @@ impl SqlDriver for Postgres {
     }
 
     fn batch(&mut self, sql: &str) -> DbResult<()> {
-        self.client.batch_execute(sql).map_err(pg_err)
+        self.with(|c| c.batch_execute(sql).map_err(pg_err))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Connecting blocks; on a runtime's thread that must come back as an answer, not a panic.
+    #[test]
+    fn connecting_from_a_runtime_thread_answers_instead_of_panicking() {
+        // A port that was free a moment ago, so nothing answers there.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let cfg = DbConfig { host: Some("127.0.0.1".into()), port: Some(port), connect_timeout: Some(5), ..Default::default() };
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let got = rt.block_on(async { connect(&cfg).map(|_| ()) });
+        assert!(got.unwrap_err().to_string().contains("could not connect to PostgreSQL"));
+        assert!(connect(&cfg).is_err()); // and the same outside a runtime
+    }
+
+    #[test]
+    fn a_panic_on_the_other_thread_is_passed_on() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let got = std::panic::catch_unwind(|| rt.block_on(async { off_runtime(|| -> u8 { panic!("boom") }) }));
+        assert_eq!(got.unwrap_err().downcast_ref::<&str>(), Some(&"boom"));
     }
 }

@@ -1,0 +1,17 @@
+{
+  "id": "openai",
+  "group": "ai",
+  "name": "OpenAI",
+  "about": "GPT models",
+  "page": {
+    "label": "Open OpenAI's keys page",
+    "url": "https://platform.openai.com/api-keys"
+  },
+  "steps": [
+    "Open the keys page and sign in, or make an account. Add credit under Billing if it has none.",
+    "Press Create new secret key and give it a name.",
+    "Copy the key now: it is shown only once.",
+    "Paste the key below, press Test, then Save."
+  ],
+  "note": "API use is paid by use. A ChatGPT subscription doesn't include it."
+}
