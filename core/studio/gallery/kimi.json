@@ -1,0 +1,15 @@
+{
+  "id": "kimi",
+  "group": "ai",
+  "name": "Kimi",
+  "about": "By Moonshot AI",
+  "page": {
+    "label": "Open Kimi's keys page",
+    "url": "https://platform.kimi.ai/console/api-keys"
+  },
+  "steps": [
+    "Open the keys page and sign in, or make an account. Add credit if it has none.",
+    "Create a key and copy it.",
+    "Paste the key below, press Test, then Save."
+  ]
+}

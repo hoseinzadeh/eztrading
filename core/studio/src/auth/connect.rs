@@ -95,10 +95,22 @@ fn loopback(u: &Url) -> bool {
     matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
 }
 
+/// Cursor's own address, which opens the app on the person's computer. Any program can claim an
+/// address of this kind, so each one allowed is written out here.
+const APP_LINKS: &[&str] = &["cursor://anysphere.cursor-mcp/oauth/callback"];
+
+/// Whether the answer goes to an app on the person's own computer.
+fn this_computer(u: &Url) -> bool {
+    loopback(u) || APP_LINKS.contains(&u.as_str())
+}
+
 /// An address the browser may be sent back to: a web site over HTTPS, or an app on the person's
 /// own computer.
 fn redirect(text: &str) -> Option<Url> {
     let u = Url::parse(text).ok()?;
+    if APP_LINKS.contains(&text) {
+        return Some(u);
+    }
     let ok = u.host_str().is_some() && u.username().is_empty() && u.password().is_none() && u.fragment().is_none() && (u.scheme() == "https" || (u.scheme() == "http" && loopback(&u)));
     ok.then_some(u)
 }
@@ -126,16 +138,19 @@ async fn register(auth: web::Data<Arc<Auth>>, body: web::Bytes) -> HttpResponse 
         Ok(r) => r,
         Err(e) => return oauth_error(StatusCode::BAD_REQUEST, "invalid_client_metadata", &e.to_string()),
     };
-    if r.redirect_uris.iter().any(|u| redirect(u).is_none()) {
+    // Some apps list every address they might use. The ones Studio will not send anyone to are
+    // left out, and the reply says which were kept.
+    let redirects: Vec<String> = r.redirect_uris.into_iter().filter(|u| redirect(u).is_some()).collect();
+    if redirects.is_empty() {
         return oauth_error(StatusCode::BAD_REQUEST, "invalid_redirect_uri", "redirect addresses must be https, or http on localhost");
     }
     let at = now();
-    match auth.accounts.register_app(&r.client_name, r.redirect_uris.clone(), at) {
+    match auth.accounts.register_app(&r.client_name, redirects.clone(), at) {
         Ok(id) => HttpResponse::Created().insert_header((header::CACHE_CONTROL, "no-store")).json(json!({
             "client_id": id,
             "client_id_issued_at": at,
             "client_name": r.client_name,
-            "redirect_uris": r.redirect_uris,
+            "redirect_uris": redirects,
             "grant_types": ["authorization_code", "refresh_token"],
             "response_types": ["code"],
             "token_endpoint_auth_method": "none",
@@ -185,8 +200,11 @@ fn check(auth: &Auth, req: &HttpRequest, a: &Ask) -> Result<(Client, Url), Strin
     Ok((client, back))
 }
 
+/// Whether the person is offered practice bots. An app that names no permission of ours (some
+/// send a word of their own, such as `mcp`) leaves the choice to the person.
 fn wants_bots(a: &Ask) -> bool {
-    a.scope.as_deref().is_none_or(|s| s.trim().is_empty() || s.split_whitespace().any(|x| x == BOTS))
+    let asked: Vec<&str> = a.scope.as_deref().unwrap_or_default().split_whitespace().collect();
+    asked.contains(&BOTS) || !asked.contains(&STRATEGIES)
 }
 
 /// What the consent page shows.
@@ -196,7 +214,7 @@ async fn asked(auth: web::Data<Arc<Auth>>, req: HttpRequest, a: web::Json<Ask>) 
         Ok((client, back)) => HttpResponse::Ok().json(json!({
             "app": client.name,
             "site": back.host_str(),
-            "this_computer": loopback(&back),
+            "this_computer": this_computer(&back),
             "account": who.name,
             "bots": wants_bots(&a),
         })),
@@ -417,7 +435,7 @@ mod tests {
         assert_eq!(doc["code_challenge_methods_supported"], json!(["S256"]));
 
         // It registers. An address that would leak the code is refused.
-        for bad in ["http://app.example/callback", "javascript:alert(1)", "https://a@app.example/", "myapp://x"] {
+        for bad in ["http://app.example/callback", "javascript:alert(1)", "https://a@app.example/", "myapp://x", "cursor://anysphere.cursor-mcp/other", "cursor://evil/oauth/callback"] {
             assert_eq!(post!("/connect/register", None, json!({ "client_name": "Bad", "redirect_uris": [bad] })).0, StatusCode::BAD_REQUEST, "{bad}");
         }
         let (status, client, ..) = post!("/connect/register", None, json!({ "client_name": "Helper", "redirect_uris": [BACK], "token_endpoint_auth_method": "none" }));
@@ -497,8 +515,25 @@ mod tests {
         assert!(few.contains(&"backtest".to_owned()) && !few.contains(&"start_bot".to_owned()) && !few.contains(&"control_bot".to_owned()), "{few:?}");
         assert!(tool!(less_token, "start_bot", json!({ "name": "x", "source": example })).1);
         // The app cannot ask for more than it asked at the start.
-        let small = changed("scope", json!("strategies"));
-        assert_eq!(post!("/api/connect/ask", Some(&ann), &small).1["bots"], json!(false));
+        for (scope, bots) in [("strategies", false), ("strategies openid", false), ("mcp", true), ("", true)] {
+            assert_eq!(post!("/api/connect/ask", Some(&ann), changed("scope", json!(scope))).1["bots"], json!(bots), "{scope}");
+        }
+
+        // Cursor lists every address it might use; one that is unusable is left out, not all.
+        let cursor = ["cursor://anysphere.cursor-mcp/oauth/callback", "https://www.cursor.com/agents/mcp/oauth/callback", "http://localhost:8787/callback"];
+        let mut listed = cursor.to_vec();
+        listed.push("javascript:alert(1)");
+        let (status, reg, ..) = post!("/connect/register", None, json!({ "client_name": "Cursor", "redirect_uris": listed, "token_endpoint_auth_method": "none" }));
+        assert_eq!((status, &reg["redirect_uris"]), (StatusCode::CREATED, &json!(cursor)));
+        for (back, here) in cursor.iter().zip([true, false, true]) {
+            let mut a = changed("client_id", reg["client_id"].clone());
+            a["redirect_uri"] = json!(back);
+            assert_eq!(post!("/api/connect/ask", Some(&ann), &a).1["this_computer"], json!(here), "{back}");
+            a["allow"] = json!(true);
+            let go = post!("/api/connect/answer", Some(&ann), a).1;
+            assert!(go["go"].as_str().unwrap().starts_with(&format!("{back}?code=")), "{go}");
+        }
+        assert_eq!(post!("/api/connect/ask", Some(&ann), json!({ "response_type": "code", "client_id": reg["client_id"], "redirect_uri": "javascript:alert(1)", "code_challenge": challenge(), "code_challenge_method": "S256" })).0, StatusCode::BAD_REQUEST);
 
         // Renewing gives new tokens; everyone sees and ends only their own connections.
         let renew = |token: String| json!({ "grant_type": "refresh_token", "refresh_token": token, "client_id": client });

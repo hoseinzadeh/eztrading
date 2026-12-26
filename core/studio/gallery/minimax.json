@@ -1,0 +1,15 @@
+{
+  "id": "minimax",
+  "group": "ai",
+  "name": "MiniMax",
+  "about": "By MiniMax",
+  "page": {
+    "label": "Open MiniMax's keys page",
+    "url": "https://platform.minimax.io/user-center/basic-information/interface-key"
+  },
+  "steps": [
+    "Open the keys page and sign in, or make an account. Add credit if it has none.",
+    "Create a key and copy it.",
+    "Paste the key below, press Test, then Save."
+  ]
+}

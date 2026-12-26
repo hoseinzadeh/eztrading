@@ -1,0 +1,15 @@
+{
+  "id": "glm",
+  "group": "ai",
+  "name": "GLM",
+  "about": "By Z.ai",
+  "page": {
+    "label": "Open Z.ai's keys page",
+    "url": "https://z.ai/manage-apikey/apikey-list"
+  },
+  "steps": [
+    "Open the keys page and sign in, or make an account. Add credit if it has none.",
+    "Create a key and copy it.",
+    "Paste the key below, press Test, then Save."
+  ]
+}

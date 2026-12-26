@@ -1,0 +1,16 @@
+{
+  "id": "huggingface",
+  "group": "ai",
+  "name": "Hugging Face",
+  "about": "One key, many open models",
+  "page": {
+    "label": "Open the page for a new token",
+    "url": "https://huggingface.co/settings/tokens/new?ownUserPermissions=inference.serverless.write&tokenType=fineGrained"
+  },
+  "steps": [
+    "Open the page and sign in, or make an account.",
+    "Name the token and keep the permission that is ticked, Make calls to Inference Providers. Create it and copy it now: it is shown only once.",
+    "Paste the key below, press Test, then Save."
+  ],
+  "note": "Hugging Face passes your questions to the company named after the colon in the model, here Together AI. If you change the model, change its costs under More options too."
+}

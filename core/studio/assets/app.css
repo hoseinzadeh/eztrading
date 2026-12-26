@@ -572,6 +572,7 @@ td[colspan] { text-align: left; }
 /* ---- one-click services ---- */
 .svc-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 10px; margin: 10px 0; }
 .svc { display: flex; align-items: center; gap: 12px; min-height: 60px; padding: 9px 12px; text-align: left; font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); cursor: pointer; }
+.svc[hidden] { display: none; }
 .svc:hover, .svc:focus-visible { border-color: var(--accent); background: var(--panel-2); }
 .svc:disabled { opacity: .6; cursor: progress; }
 .svc-logo { flex: none; display: grid; place-items: center; min-width: 40px; height: 40px; padding: 6px; border-radius: 8px; background: #fff; }

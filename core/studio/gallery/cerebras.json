@@ -1,0 +1,15 @@
+{
+  "id": "cerebras",
+  "group": "ai",
+  "name": "Cerebras",
+  "about": "Very fast open models",
+  "page": {
+    "label": "Open Cerebras Cloud",
+    "url": "https://cloud.cerebras.ai"
+  },
+  "steps": [
+    "Open Cerebras Cloud and sign in, or make an account.",
+    "Open API Keys, create a key and copy it.",
+    "Paste the key below, press Test, then Save."
+  ]
+}

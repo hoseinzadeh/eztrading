@@ -20,15 +20,24 @@ macro_rules! entry {
 
 /// In the order the buttons are shown, by group.
 const ENTRIES: &[Entry] = &[
+    // The first eight AI services show at once; the rest wait behind "Show all".
     entry!("claude", "connections/claude.json"),
     entry!("openai", "connections/openai.json"),
     entry!("gemini", "connections/gemini.json"),
+    entry!("muse", "connections/muse.json"),
+    entry!("grok", "connections/grok.json"),
     entry!("deepseek", "deepseek-connection.json"),
     entry!("mistral", "connections/mistral.json"),
-    entry!("grok", "connections/grok.json"),
-    entry!("groq", "connections/groq.json"),
     entry!("openrouter", "connections/openrouter.json"),
+    entry!("qwen", "connections/qwen.json"),
+    entry!("kimi", "connections/kimi.json"),
+    entry!("glm", "connections/glm.json"),
+    entry!("minimax", "connections/minimax.json"),
+    entry!("groq", "connections/groq.json"),
+    entry!("cerebras", "connections/cerebras.json"),
     entry!("together", "connections/together.json"),
+    entry!("fireworks", "connections/fireworks.json"),
+    entry!("huggingface", "connections/huggingface.json"),
     entry!("ollama", "connections/ollama.json"),
     entry!("tradier", "brokers/tradier.json"),
     entry!("alpaca", "brokers/alpaca.json"),
@@ -140,7 +149,7 @@ mod tests {
             assert_eq!(mapping.key.required, e["id"] != "ollama", "{}", e["id"]);
             n += 1;
         }
-        assert_eq!((n, reg.connections().len()), (10, 10));
+        assert_eq!((n, reg.connections().len()), (18, 18));
     }
 
     #[test]

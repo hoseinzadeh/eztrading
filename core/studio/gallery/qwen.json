@@ -1,0 +1,16 @@
+{
+  "id": "qwen",
+  "group": "ai",
+  "name": "Qwen",
+  "about": "By Alibaba",
+  "page": {
+    "label": "Open Model Studio's keys page",
+    "url": "https://modelstudio.console.alibabacloud.com/ap-southeast-1/settings/api-key"
+  },
+  "steps": [
+    "Open the keys page and sign in, or make an account. Check that the region at the top is Singapore.",
+    "Press Create API Key and keep the suggested choices. Copy the key now: it is shown only once.",
+    "Paste the key below, press Test, then Save."
+  ],
+  "note": "A key works only in the region it was made in, and this button is set up for Singapore. For another region, change the server address under More options."
+}
