@@ -24,7 +24,7 @@ use crate::feed::{self, Feed, FeedSpec, Opened, Poll};
 use crate::market::Bar;
 use crate::model::{self, Severity};
 use crate::paper::{self, PaperResults};
-use crate::sim::{Clock, Config, Engine, PositionInfo, ProcessInfo, Risk, SimError, Stats, StepReport, Timeline, Trade};
+use crate::sim::{Clock, Config, Costs, Engine, PositionInfo, ProcessInfo, Risk, SimError, Stats, StepReport, Timeline, Trade};
 use ezt_broker as bk;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
@@ -74,6 +74,14 @@ impl Default for LiveLimits {
             max_source_bytes: MAX_SOURCE_BYTES,
         }
     }
+}
+
+/// The fee and slippage of simulated accounts (basis points) where a request names none. They come
+/// from Settings.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize)]
+pub struct SimulatedCosts {
+    pub fee_bps: f64,
+    pub slippage_bps: f64,
 }
 
 type SharedLimits = Arc<std::sync::RwLock<LiveLimits>>;
@@ -179,8 +187,13 @@ pub struct DeployRequest {
     pub bar_seconds: Option<f64>,
     #[serde(default = "default_cash")]
     pub initial_cash: f64,
+    /// The simulated account's fee and slippage, in hundredths of a percent of each trade. Left out,
+    /// they are those of Settings (see [`SimulatedCosts`]). At a brokerage neither is used: it
+    /// charges its own fees and its fills are taken as reported.
     #[serde(default)]
-    pub fee_bps: f64,
+    pub fee_bps: Option<f64>,
+    #[serde(default)]
+    pub slippage_bps: Option<f64>,
     #[serde(default)]
     pub max_position_value: Option<f64>,
     /// How options are listed, priced and settled when the deployment trades on a
@@ -232,11 +245,12 @@ fn yes() -> bool {
 }
 
 fn engine_config(stored: &Stored) -> Config {
-    Config { slippage_bps: 0.0, detail: Default::default(), news: None, financials: None,
+    Config { detail: Default::default(), news: None, financials: None,
         machine: stored.machine.clone(),
         params: stored.params.clone(),
         initial_cash: stored.initial_cash,
         fee_bps: stored.fee_bps,
+        slippage_bps: stored.slippage_bps,
         risk: stored.initial_risk.clone(),
         options: stored.options.clone(),
         client_prefix: Some(stored.id.clone()),
@@ -336,6 +350,9 @@ struct Stored {
     bar_seconds: f64,
     initial_cash: f64,
     fee_bps: f64,
+    /// Deployments saved before there was slippage have none, and replay without it.
+    #[serde(default)]
+    slippage_bps: f64,
     /// The risk guards the engine was created with (later changes are in the log).
     initial_risk: Risk,
     max_drawdown_pct: Option<f64>,
@@ -456,6 +473,7 @@ pub struct Summary {
     pub max_drawdown_pct: f64,
     pub fills: usize,
     pub realized_pnl: f64,
+    pub costs: Costs,
     pub last_price: Option<f64>,
     pub last_label: Option<String>,
     pub processes: Vec<ProcessBrief>,
@@ -553,6 +571,7 @@ pub struct Manager {
     limits: SharedLimits,
     /// The account's notification channels.
     notifier: Arc<crate::notify::Notifier>,
+    simulated_costs: std::sync::RwLock<SimulatedCosts>,
     results: Results,
     /// Every new deployment is a paper run (`ezt-studio --paper-only`).
     paper_only: AtomicBool,
@@ -642,6 +661,7 @@ impl Manager {
             data,
             inference,
             limits: Arc::new(std::sync::RwLock::new(limits)),
+            simulated_costs: std::sync::RwLock::default(),
             results: Arc::new(OnceLock::new()),
             paper_only: AtomicBool::new(false),
         });
@@ -690,6 +710,16 @@ impl Manager {
 
     pub fn limits(&self) -> LiveLimits {
         read_limits(&self.limits)
+    }
+
+    /// The costs of simulated accounts where a request names none.
+    pub fn simulated_costs(&self) -> SimulatedCosts {
+        *self.simulated_costs.read().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Applies to new deployments and backtests. A deployment keeps the costs it started with.
+    pub fn set_simulated_costs(&self, costs: SimulatedCosts) {
+        *self.simulated_costs.write().unwrap_or_else(|p| p.into_inner()) = costs;
     }
 
     /// Where paper runs save their results. Set once; paper runs restored before it was set save
@@ -810,7 +840,9 @@ impl Manager {
         let dir = self.root.join(&id);
 
         let mut initial_cash = req.initial_cash;
-        let mut fee_bps = req.fee_bps;
+        let costs = self.simulated_costs();
+        let mut fee_bps = req.fee_bps.unwrap_or(costs.fee_bps);
+        let mut slippage_bps = req.slippage_bps.unwrap_or(costs.slippage_bps);
         let mut trading: Option<Box<dyn bk::Broker>> = None;
         let mut warning = None;
         if let Execution::Broker { broker, limits, confirm } = &req.execution {
@@ -830,12 +862,14 @@ impl Manager {
                 warning = Some(format!("the account already holds {} position(s); this strategy only manages what it buys itself", held.len()));
             }
             initial_cash = account.equity;
+            // The brokerage charges its own fees, and its fills are taken as it reports them.
             fee_bps = 0.0;
+            slippage_bps = 0.0;
             std::fs::create_dir_all(&dir).map_err(|e| LiveError::Internal(format!("cannot create the deployment folder: {e}")))?;
             let sink = call_sink(&dir).map_err(LiveError::Internal)?;
             trading = Some(self.brokers.trading(broker, effective, sink, vec![], bk::ReplayGate::opened()).map_err(LiveError::Invalid)?);
         }
-        let cfg = Config { slippage_bps: 0.0, detail: Default::default(), news: None, financials: None, machine: req.machine.clone(), params: req.params.clone(), initial_cash, fee_bps, risk: risk.clone(), options: req.options.clone(), client_prefix: Some(id.clone()) };
+        let cfg = Config { detail: Default::default(), news: None, financials: None, machine: req.machine.clone(), params: req.params.clone(), initial_cash, fee_bps, slippage_bps, risk: risk.clone(), options: req.options.clone(), client_prefix: Some(id.clone()) };
         let strategy = Arc::new(strategy);
         let engine = match trading {
             Some(b) => Engine::with_broker(strategy, &req.feed.symbols(), bar_seconds, &cfg, b),
@@ -868,6 +902,7 @@ impl Manager {
             bar_seconds,
             initial_cash,
             fee_bps,
+            slippage_bps,
             initial_risk: risk,
             max_drawdown_pct: req.max_drawdown_pct,
             options: req.options,
@@ -1140,6 +1175,7 @@ impl Inner {
             feed: s.feed.describe(),
             initial_cash: s.initial_cash,
             created_ms: s.created_ms,
+            rates: matches!(s.execution, Execution::Simulated).then_some((s.fee_bps, s.slippage_bps)),
             warmup_bars: self.engine.warmup_bars(),
             status,
             reason: s.reason.clone(),
@@ -1322,6 +1358,7 @@ impl Inner {
             max_drawdown_pct: stats.max_drawdown_pct,
             fills: stats.fills,
             realized_pnl: stats.realized_pnl,
+            costs: stats.costs,
             last_price: bars.last().map(|b| b.close),
             last_label: bars.last().map(|b| b.label.clone()),
             processes: self.engine.processes().into_iter().map(|p| ProcessBrief { name: p.name, state: p.state }).collect(),
@@ -1661,7 +1698,8 @@ mod tests {
             feed,
             bar_seconds: None,
             initial_cash: 100_000.0,
-            fee_bps: 0.0,
+            fee_bps: None,
+            slippage_bps: None,
             max_position_value: None,
             options: Default::default(),
             max_drawdown_pct: None,
@@ -1764,6 +1802,93 @@ mod tests {
         }
         stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
         assert!(got.contains("test deployment"), "{got}");
+        m.shutdown();
+    }
+
+    /// Goes in at 90, out at 110, and again: four fills.
+    const SWINGS: [f64; 12] = [100.0, 92.0, 90.0, 97.0, 108.0, 110.0, 101.0, 93.0, 91.0, 104.0, 107.0, 100.0];
+
+    fn finished(m: &Arc<Manager>, r: DeployRequest) -> (String, Detail) {
+        let id = m.deploy(r).unwrap().id;
+        let dep = m.get(&id).unwrap();
+        wait_until("the end", || dep.summary().status == Status::Finished);
+        (id, dep.detail(&Cursor::default()))
+    }
+
+    /// The same prices with quiet ones after them, paused once the trades are done.
+    fn paused(m: &Arc<Manager>, r: DeployRequest) -> (String, Detail) {
+        let prices: Vec<f64> = SWINGS.iter().copied().chain(std::iter::repeat_n(100.0, 1000)).collect();
+        let id = m.deploy(DeployRequest { feed: csv_feed(&prices, 20), ..r }).unwrap().id;
+        let dep = m.get(&id).unwrap();
+        wait_until("the trades", || bars(&dep) >= SWINGS.len());
+        dep.pause().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let d = dep.detail(&Cursor::default());
+        assert!(d.trades.len() >= 3, "{:?}", d.trades);
+        (id, d)
+    }
+
+    #[test]
+    fn a_bot_fills_like_a_backtest_with_the_same_prices_and_costs() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = Manager::open(dir.path()).unwrap();
+        for (fee, slippage) in [(0.0, 0.0), (2.0, 0.0), (0.0, 5.0), (3.0, 7.5)] {
+            let r = DeployRequest { fee_bps: Some(fee), slippage_bps: Some(slippage), ..request(THRESHOLD, csv_feed(&SWINGS, 20)) };
+            let machine = crate::model::parse(THRESHOLD).unwrap();
+            let market = crate::sim::market_from_closes("TEST", &SWINGS, 86_400.0);
+            let cfg = Config { params: r.params.clone(), initial_cash: r.initial_cash, fee_bps: fee, slippage_bps: slippage, ..Default::default() };
+            let back = crate::sim::backtest(&machine, &market, &cfg).unwrap();
+            let (_, bot) = finished(&m, r);
+            assert!(back.trades.len() >= 3, "{:?}", back.trades);
+            let fills = |t: &[Trade]| t.iter().map(|t| (t.bar, t.side, t.shares, t.price, t.fee, t.slippage)).collect::<Vec<_>>();
+            assert_eq!(fills(&bot.trades), fills(&back.trades));
+            assert_eq!(bot.stats.costs, back.stats.costs);
+            assert_eq!(bot.stats.costs.slippage_paid > 0.0, slippage > 0.0);
+            assert_eq!(bot.summary.costs, bot.stats.costs);
+        }
+        m.shutdown();
+    }
+
+    #[test]
+    fn slippage_is_saved_with_the_bot_and_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = Manager::open(dir.path()).unwrap();
+        m.set_simulated_costs(SimulatedCosts { fee_bps: 1.0, slippage_bps: 20.0 });
+        let (own, before) = paused(&m, DeployRequest { slippage_bps: Some(4.0), ..request(THRESHOLD, csv_feed(&SWINGS, 20)) });
+        assert_eq!((before.stats.costs.fee_bps, before.stats.costs.slippage_bps), (Some(1.0), Some(4.0)), "what the request leaves out comes from Settings");
+        let (default, _) = paused(&m, request(THRESHOLD, csv_feed(&SWINGS, 20)));
+        m.shutdown();
+        drop(m);
+        // Other defaults later change nothing for bots that exist.
+        let m = Manager::open(dir.path()).unwrap();
+        let after = m.get(&own).unwrap().detail(&Cursor::default());
+        assert_eq!(after.trades, before.trades);
+        assert_eq!(after.stats.costs, before.stats.costs);
+        assert_eq!(m.get(&default).unwrap().summary().costs.slippage_bps, Some(20.0));
+        let report = replay_report(dir.path(), Arc::new(|_: &str| None));
+        let r = report.iter().find(|r| r["id"] == own.as_str()).unwrap();
+        assert_eq!(r["equity"], serde_json::json!(before.summary.equity));
+        m.shutdown();
+    }
+
+    #[test]
+    fn bots_saved_before_there_was_slippage_replay_as_they_were() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = Manager::open(dir.path()).unwrap();
+        let (id, before) = paused(&m, DeployRequest { fee_bps: Some(2.0), ..request(THRESHOLD, csv_feed(&SWINGS, 20)) });
+        m.shutdown();
+        drop(m);
+        let file = dir.path().join(".live").join(&id).join("deployment.json");
+        let mut old: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert!(old.as_object_mut().unwrap().remove("slippage_bps").is_some());
+        std::fs::write(&file, old.to_string()).unwrap();
+        let report = replay_report(dir.path(), Arc::new(|_: &str| None));
+        assert_eq!(report[0]["equity"], serde_json::json!(before.summary.equity));
+        let m = Manager::open(dir.path()).unwrap();
+        // The new default is for new bots only.
+        m.set_simulated_costs(SimulatedCosts { fee_bps: 9.0, slippage_bps: 9.0 });
+        let after = m.get(&id).unwrap().detail(&Cursor::default());
+        assert_eq!((after.trades, after.stats.costs.slippage_bps), (before.trades, Some(0.0)));
         m.shutdown();
     }
 
@@ -2172,7 +2297,8 @@ mod tests {
         #[test]
         fn a_strategy_trades_through_the_brokerage_and_the_account_is_the_source_of_truth() {
             let (fake, _dir, m) = setup();
-            let s = m.deploy(broker_request(THRESHOLD, bk::Limits::default())).unwrap();
+            m.set_simulated_costs(SimulatedCosts { fee_bps: 10.0, slippage_bps: 50.0 });
+            let s = m.deploy(DeployRequest { slippage_bps: Some(50.0), ..broker_request(THRESHOLD, bk::Limits::default()) }).unwrap();
             assert_eq!((s.execution.as_str(), s.environment), ("alpaca-paper", Some(bk::Environment::Paper)));
             assert_eq!(s.initial_cash, 50_000.0, "returns are measured against the real account");
             let dep = m.get(&s.id).unwrap();
@@ -2181,6 +2307,7 @@ mod tests {
             fake.price("ACME", 90.0);
             wait_until("the buy to reach the brokerage", || held(&fake) > 0.0);
             assert!((held(&fake) - 500.0 / 90.0).abs() < 1e-6, "{}", held(&fake));
+            assert_eq!(dep.summary().costs.slippage_bps, None, "a brokerage's fills are taken as reported");
             wait_until("the position to show up in the deployment", || !dep.detail(&Cursor::default()).positions.is_empty());
             let d = dep.detail(&Cursor::default());
             assert_eq!(d.orders[0].state, bk::OrderState::Filled);
@@ -2192,6 +2319,9 @@ mod tests {
             wait_until("the sale", || held(&fake) == 0.0);
             wait_until("the profit to show", || dep.detail(&Cursor::default()).stats.realized_pnl > 0.0);
             assert!(fake.cash() > 50_000.0);
+            let t = dep.detail(&Cursor::default());
+            assert!(t.trades.iter().all(|t| t.slippage == 0.0 && (t.price == 90.0 || t.price == 110.0)), "{:?}", t.trades);
+            assert_eq!(t.stats.costs.slippage_paid, 0.0);
             m.shutdown();
         }
 

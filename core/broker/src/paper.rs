@@ -185,9 +185,9 @@ impl PaperBroker {
 
     /// Execute up to `want` shares of order `idx` at `price`.
     fn execute(&mut self, idx: usize, price: f64) {
-        let (symbol, side, want, price) = {
+        let (symbol, side, want, unslipped, price) = {
             let o = &self.orders[idx];
-            (o.symbol.clone(), o.side, o.qty - o.filled_qty, self.slipped(o.kind, o.side, price))
+            (o.symbol.clone(), o.side, o.qty - o.filled_qty, price, self.slipped(o.kind, o.side, price))
         };
         let mult = self.mult(&symbol);
         let held = self.positions.get(&symbol).map_or(0.0, |p| p.0);
@@ -213,6 +213,7 @@ impl PaperBroker {
         o.avg_price = if o.filled_qty <= 0.0 { price } else { (o.avg_price * o.filled_qty + price * qty) / (o.filled_qty + qty) };
         o.filled_qty += qty;
         o.fees += fee;
+        o.slippage += (price - unslipped).abs() * qty * mult;
         if o.filled_qty >= o.qty - EPS {
             o.state = OrderState::Filled;
         } else {
@@ -310,6 +311,7 @@ impl PaperBroker {
             filled_qty: 0.0,
             avg_price: 0.0,
             fees: 0.0,
+            slippage: 0.0,
             message: String::new(),
             legs,
         });
@@ -449,12 +451,14 @@ impl Broker for PaperBroker {
             o.message = "the short positions already equal the account's equity".into();
             return Ok(o.clone());
         }
-        let price = self.slipped(Kind::Market, Side::Sell, price);
+        let unslipped = price;
+        let price = self.slipped(Kind::Market, Side::Sell, unslipped);
         let fee = self.book(&req.symbol, -qty, price);
         let o = &mut self.orders[idx];
         o.avg_price = price;
         o.filled_qty = qty;
         o.fees = fee;
+        o.slippage = (unslipped - price) * qty;
         if qty >= req.qty - EPS {
             o.state = OrderState::Filled;
         } else {
@@ -669,6 +673,18 @@ mod tests {
         let mut b = PaperBroker::new(1000.0, 0.0);
         b.set_price("X", 10.0);
         b
+    }
+
+    #[test]
+    fn slippage_is_told_apart_from_the_price() {
+        let mut b = PaperBroker::new(100_000.0, 0.0).with_slippage(10.0);
+        b.set_price("X", 100.0);
+        let o = b.place_order(&req(Side::Buy, 50.0, Kind::Market, "1")).unwrap();
+        assert!((o.avg_price - 100.1).abs() < 1e-9 && (o.slippage - 5.0).abs() < 1e-9, "{o:?}");
+        let o = b.place_order(&req(Side::Sell, 50.0, Kind::Market, "2")).unwrap();
+        assert!((o.avg_price - 99.9).abs() < 1e-9 && (o.slippage - 5.0).abs() < 1e-9, "{o:?}");
+        let limit = req(Side::Buy, 50.0, Kind::Limit { limit: 101.0 }, "3");
+        assert_eq!(b.place_order(&limit).unwrap().slippage, 0.0, "a limit order never fills beyond its limit");
     }
 
     #[test]

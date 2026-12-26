@@ -853,6 +853,7 @@ impl RestBroker {
             filled_qty: n(&m.filled_qty).unwrap_or(0.0),
             avg_price: n(&m.avg_price).unwrap_or(0.0),
             fees: n(&m.fees).unwrap_or(0.0),
+            slippage: 0.0,
             message,
             legs,
         })

@@ -201,6 +201,10 @@ pub struct Trade {
     pub state: String,
     /// Realised profit of a sell (after fees), against the average cost.
     pub pnl: Option<f64>,
+    /// The fee of this fill, in money.
+    pub fee: f64,
+    /// What slippage cost on this fill, in money (it is in `price` already).
+    pub slippage: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -224,6 +228,49 @@ pub struct Stats {
     pub win_rate_pct: Option<f64>,
     pub realized_pnl: f64,
     pub exposure_pct: f64,
+    /// What trading cost. `total_return_pct` is after these costs.
+    pub costs: Costs,
+}
+
+/// What trading cost in a run, and the rates it was charged at.
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct Costs {
+    /// The simulated account's rates; none when a brokerage filled the orders.
+    pub fee_bps: Option<f64>,
+    pub slippage_bps: Option<f64>,
+    pub fees_paid: f64,
+    pub slippage_paid: f64,
+    pub total_paid: f64,
+    /// The return of the same fills with the costs given back.
+    pub return_before_costs_pct: f64,
+    pub return_after_costs_pct: f64,
+    /// The same in words, for whoever reads the results.
+    pub note: String,
+}
+
+impl Costs {
+    /// `rates` are a simulated account's fee and slippage in basis points; none at a brokerage.
+    pub fn new(rates: Option<(f64, f64)>, fees_paid: f64, slippage_paid: f64, initial_cash: f64, equity: f64) -> Costs {
+        let total_paid = fees_paid + slippage_paid;
+        let pct = |v: f64| if initial_cash > 0.0 { (v / initial_cash - 1.0) * 100.0 } else { 0.0 };
+        let note = match rates {
+            Some((fee, slip)) if fee == 0.0 && slip == 0.0 => {
+                "No trading costs were counted: the fee and the slippage are both zero. With real costs the result would be worse.".to_owned()
+            }
+            Some((fee, slip)) => format!("Each trade paid a fee of {fee} bps, and market and stop orders filled {slip} bps worse than the price (100 bps is 1%)."),
+            None => "The fees are those the brokerage reported. Slippage is not counted apart: it is in the prices the orders filled at.".to_owned(),
+        };
+        Costs {
+            fee_bps: rates.map(|r| r.0),
+            slippage_bps: rates.map(|r| r.1),
+            fees_paid,
+            slippage_paid,
+            total_paid,
+            return_before_costs_pct: pct(equity + total_paid),
+            return_after_costs_pct: pct(equity),
+            note,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -314,6 +361,11 @@ struct State {
     /// Orders sent during the current step, described for the activity feed.
     placed: Vec<String>,
     realized: f64,
+    /// Fees and slippage paid so far, in money.
+    fees_paid: f64,
+    slippage_paid: f64,
+    /// The simulated account's fee and slippage (basis points); none at a brokerage.
+    rates: Option<(f64, f64)>,
     closes: usize,
     wins: usize,
     trades: Vec<Trade>,
@@ -931,6 +983,7 @@ impl<'a> Interp<'a> {
                 qty: held.abs(),
                 price: value,
                 fee: 0.0,
+                slippage: 0.0,
             });
             let how = if value > 0.0 { "in the money" } else { "worthless" };
             self.st.notes.push(format!("`{sym}` expired {how}: {} contract(s) settled in cash at {value:.2} per share", held.abs()));
@@ -1052,6 +1105,7 @@ impl<'a> Interp<'a> {
                     filled_qty: 0.0,
                     avg_price: 0.0,
                     fees: 0.0,
+                    slippage: 0.0,
                     message: e.message,
                     legs: req.legs,
                 };
@@ -1153,7 +1207,7 @@ impl<'a> Interp<'a> {
         let n = parts.len() as f64;
         for (symbol, side, qty, price) in parts {
             let fee = if notional > 0.0 { f.fee * qty * price / notional } else { f.fee / n };
-            self.apply_fill(bk::Fill { order_id: f.order_id.clone(), symbol, side, qty, price, fee });
+            self.apply_fill(bk::Fill { order_id: f.order_id.clone(), symbol, side, qty, price, fee, slippage: f.slippage / n });
         }
     }
 
@@ -1201,7 +1255,11 @@ impl<'a> Interp<'a> {
             process: self.st.cur_process.clone(),
             state: self.st.cur_state.clone(),
             pnl,
+            fee: f.fee,
+            slippage: f.slippage,
         });
+        self.st.fees_paid += f.fee;
+        self.st.slippage_paid += f.slippage;
     }
 
     /// Sends an order. A refusal by the broker or by a safety limit is not an
@@ -1248,6 +1306,7 @@ impl<'a> Interp<'a> {
                     filled_qty: 0.0,
                     avg_price: 0.0,
                     fees: 0.0,
+                    slippage: 0.0,
                     message: e.message,
                     legs: Vec::new(),
                 };
@@ -1392,6 +1451,7 @@ impl<'a> Interp<'a> {
                 filled_qty: 0.0,
                 avg_price: 0.0,
                 fees: 0.0,
+                slippage: 0.0,
                 message: why.to_owned(),
                 legs: Vec::new(),
         };
@@ -1858,7 +1918,7 @@ fn fail_to_err(f: Fail, bar: usize) -> SimError {
 impl Engine {
     /// Sets the strategy up (parameters, launches) without consuming any bars yet.
     pub fn new(strategy: Arc<Strategy>, symbols: &[String], bar_secs: f64, cfg: &Config) -> Result<Engine, SimError> {
-        let broker = bk::PaperBroker::new(cfg.initial_cash, cfg.fee_bps).with_options(cfg.options.clone());
+        let broker = paper_account(cfg);
         Self::with_broker(strategy, symbols, bar_secs, cfg, Box::new(broker))
     }
 
@@ -1910,7 +1970,7 @@ impl Engine {
             let events: HashMap<&str, &EventDef> = strategy.events.iter().chain(&machine.events).chain(&strategy.functions).chain(&machine.functions).map(|e| (e.name.as_str(), e)).collect();
             let simulated = broker.environment() == bk::Environment::Simulated;
             let prefix = cfg.client_prefix.clone().unwrap_or_else(|| "sim".into());
-            let st = State { fee: if simulated { (cfg.fee_bps + cfg.slippage_bps) / 10_000.0 } else { 0.0 }, news: cfg.news.clone(), financials: cfg.financials.clone(), risk: cfg.risk.clone(), opts: cfg.options.clone(), broker: Some(broker), prefix, ai, ..Default::default() };
+            let st = State { rates: simulated.then_some((cfg.fee_bps, cfg.slippage_bps)), fee: if simulated { (cfg.fee_bps + cfg.slippage_bps) / 10_000.0 } else { 0.0 }, news: cfg.news.clone(), financials: cfg.financials.clone(), risk: cfg.risk.clone(), opts: cfg.options.clone(), broker: Some(broker), prefix, ai, ..Default::default() };
             let mut it = Interp { machine, market: &market, events, st };
             it.init_machine(&cfg.params).map_err(|f| fail_to_err(f, 0))?;
             let instances = it.launch_all().map_err(|f| fail_to_err(f, 0))?;
@@ -2247,6 +2307,7 @@ impl Engine {
             win_rate_pct: (self.st.closes > 0).then(|| self.st.wins as f64 / self.st.closes as f64 * 100.0),
             realized_pnl: self.st.realized,
             exposure_pct: self.rec.invested_bars as f64 / n as f64 * 100.0,
+            costs: Costs::new(self.st.rates, self.st.fees_paid, self.st.slippage_paid, self.initial_cash, equity),
         }
     }
 
@@ -2437,10 +2498,16 @@ pub fn backtest(strat: &Strategy, market: &Market, cfg: &Config) -> Result<Backt
     backtest_with_ai(strat, market, cfg, None)
 }
 
+/// The simulated account of `cfg`, the same for backtests, tests and practice bots, so that the
+/// same prices and costs give the same fills.
+fn paper_account(cfg: &Config) -> bk::PaperBroker {
+    bk::PaperBroker::new(cfg.initial_cash, cfg.fee_bps).with_slippage(cfg.slippage_bps).with_options(cfg.options.clone())
+}
+
 /// A backtest whose AI calls are answered by `ai` (see `AiMode`).
 pub fn backtest_with_ai(strat: &Strategy, market: &Market, cfg: &Config, ai: Option<Box<dyn ezt_inference::Inference>>) -> Result<Backtest, SimError> {
     market.validate().map_err(plain)?;
-    let broker = bk::PaperBroker::new(cfg.initial_cash, cfg.fee_bps).with_slippage(cfg.slippage_bps).with_options(cfg.options.clone());
+    let broker = paper_account(cfg);
     let mut engine = Engine::with_broker_and_ai(Arc::new(strat.clone()), &market.symbols(), market.bar_secs, cfg, Box::new(broker), ai)?;
     engine.note_intervals();
     for i in 0..market.len() {

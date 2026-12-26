@@ -143,8 +143,8 @@
                 <option value="3600">1 hour</option><option value="300">5 minutes</option>
               </select>
             </label>
-            <label title="Charged on every buy and sell. 100 bps is 1%.">Fee (bps, 100 = 1%) <input id="fee" type="number" min="0" max="1000" step="any" value="0"></label>
-            <label title="How much worse than the price market and stop orders fill. 100 bps is 1%.">Slippage (bps, 100 = 1%) <input id="slippage" type="number" min="0" max="1000" step="any" value="0"></label>
+            <label title="Charged on every buy and sell. 100 bps is 1%.">Fee (bps, 100 = 1%) <input id="fee" type="number" min="0" max="1000" step="any" placeholder="from Settings"></label>
+            <label title="How much worse than the price market and stop orders fill. 100 bps is 1%.">Slippage (bps, 100 = 1%) <input id="slippage" type="number" min="0" max="1000" step="any" placeholder="from Settings"></label>
             <label title="Where news() and sentiment() get headlines. Needs price data with real dates.">News <select id="bt-news"><option value="">None</option></select></label>
             <label title="Whether the strategy's AI calls are really made. Answers are remembered, so a rerun asks nothing again.">AI calls <select id="bt-ai"><option value="off">Off (use fallbacks)</option><option value="cache">On (remember answers)</option></select></label>
           </div>
@@ -154,6 +154,7 @@
       <div id="bt-error" class="error-box" hidden></div>
       <div id="bt-results" hidden>
         <div id="stats" class="stats"></div>
+        <p id="bt-costs" class="hint"></p>
         <div id="warnings" class="warn-box" hidden></div>
         <div id="bt-charts" class="chart-group">
         <div class="chart-box"><canvas id="chart-price"></canvas></div>
@@ -650,7 +651,8 @@
       <div class="grid">
         <label>Start <select id="dp-start"><option value="1">right away</option><option value="0">paused</option></select></label>
         <label title="A buy that would go over this is reduced">Max position value <input id="dp-maxpos" type="number" min="1" step="any" placeholder="none"></label>
-        <label id="dp-fee-wrap" title="Charged on every buy and sell. 100 bps is 1%.">Fee (bps, 100 = 1%) <input id="dp-fee" type="number" min="0" max="1000" step="any" value="0"></label>
+        <label id="dp-fee-wrap" title="Charged on every buy and sell. 100 bps is 1%.">Fee (bps, 100 = 1%) <input id="dp-fee" type="number" min="0" max="1000" step="any" placeholder="from Settings"></label>
+        <label id="dp-slippage-wrap" title="How much worse than the price market and stop orders fill. 100 bps is 1%.">Slippage (bps, 100 = 1%) <input id="dp-slippage" type="number" min="0" max="1000" step="any" placeholder="from Settings"></label>
         <label id="dp-tick-wrap">Seconds per bar <input id="dp-tick" type="number" min="0.02" step="any" value="1"></label>
         <label id="dp-interval-wrap" hidden>Check prices every (seconds) <input id="dp-interval" type="number" min="5" step="1" value="60"></label>
         <label id="dp-minstep-wrap" hidden>At most one step per (ms, 0 = every price) <input id="dp-minstep" type="number" min="0" max="3600000" step="1" value="0"></label>

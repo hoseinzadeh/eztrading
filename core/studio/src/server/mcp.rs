@@ -89,7 +89,8 @@ fn run_input() -> Value {
                 },
             },
             "initial_cash": { "type": "number", "description": "Simulated money to start with (default 100000)." },
-            "fee_bps": { "type": "number", "description": "Fee per trade in hundredths of a percent (default 0)." },
+            "fee_bps": { "type": "number", "minimum": 0, "description": "Fee per trade in hundredths of a percent (default: the person's own setting, which starts at 0)." },
+            "slippage_bps": { "type": "number", "minimum": 0, "description": "How much worse than the price market and stop orders fill, in hundredths of a percent (default: the person's own setting, which starts at 0). Real trading always has some, so try a result with 1 to 10 before believing it." },
         }),
     )
 }
@@ -152,7 +153,6 @@ const TOOLS: &[Tool] = &[
                     "bars": { "type": "integer", "minimum": 1, "description": "How many of the most recent bars to load from the provider (default 500). Leave it out when `start` is given." },
                     "start": { "type": "string", "description": "First day to load from the provider, such as 2024-01-01." },
                     "end": { "type": "string", "description": "Last day to load from the provider." },
-                    "slippage_bps": { "type": "number", "description": "How much worse than the price each trade fills, in hundredths of a percent (default 0)." },
                 }),
             )
         },
@@ -399,11 +399,11 @@ struct Run {
     generated_prices: Option<Value>,
     initial_cash: Option<f64>,
     fee_bps: Option<f64>,
+    slippage_bps: Option<f64>,
     // backtest
     bars: Option<usize>,
     start: Option<String>,
     end: Option<String>,
-    slippage_bps: Option<f64>,
     // start_bot
     name: Option<String>,
     warmup_bars: Option<usize>,
@@ -605,6 +605,7 @@ fn brief(s: &live::Summary) -> Value {
         "bars": s.bars,
         "equity": s.equity,
         "return_pct": s.return_pct,
+        "costs": s.costs,
         "buy_and_hold_pct": s.buy_hold_pct,
         "drawdown_pct": s.drawdown_pct,
         "trades": s.fills,
@@ -630,7 +631,7 @@ fn asks_ai(strategy: &model::Strategy) -> bool {
 }
 
 async fn start(state: &web::Data<AppState>, r: Run) -> Answer {
-    unused(&[("bars", r.bars.is_some()), ("start", r.start.is_some()), ("end", r.end.is_some()), ("slippage_bps", r.slippage_bps.is_some())])?;
+    unused(&[("bars", r.bars.is_some()), ("start", r.start.is_some()), ("end", r.end.is_some())])?;
     let (source, file) = source_of(state, r.strategy, r.source).await?;
     let strategy = model::parse(&source).map_err(|d| format!("the strategy has a syntax error on line {}: {}", d.line, d.message))?;
     if asks_ai(&strategy) {
@@ -651,6 +652,7 @@ async fn start(state: &web::Data<AppState>, r: Run) -> Answer {
         "feed": feed,
         "initial_cash": r.initial_cash,
         "fee_bps": r.fee_bps,
+        "slippage_bps": r.slippage_bps,
         "warmup_bars": r.warmup_bars,
         "max_drawdown_pct": r.max_drawdown_pct,
         "max_position_value": r.max_position_value,
@@ -747,17 +749,20 @@ mod tests {
 
         // Trying it.
         let (v, failed) = tool!("backtest", json!({ "strategy": "mine.sm", "symbols": ["ABC"], "generated_prices": { "kind": "sine", "bars": 300 } }));
+        assert_eq!((&v["stats"]["costs"]["fee_bps"], &v["stats"]["costs"]["slippage_bps"]), (&json!(0.0), &json!(0.0)));
+        assert!(v["stats"]["costs"]["note"].as_str().unwrap().contains("both zero"), "{v}");
         assert!(!failed && v["prices"] == "generated, not real" && v["stats"].is_object() && v["trades"]["count"].is_u64(), "{v}");
         assert!(tool!("backtest", json!({ "strategy": "mine.sm", "provider": "none" })).1);
         assert!(tool!("run_tests", json!({ "strategy": "mine.sm" })).0.as_str().unwrap().contains("no saved tests"));
         assert_eq!(tool!("list_data_providers", json!({})).0["providers"], json!([]));
 
         // A bot trades simulated money, and can be paused and stopped again.
-        let (bot, failed) = tool!("start_bot", json!({ "name": "Try", "strategy": "mine.sm", "generated_prices": { "kind": "sine" }, "max_drawdown_pct": 20 }));
+        let (bot, failed) = tool!("start_bot", json!({ "name": "Try", "strategy": "mine.sm", "generated_prices": { "kind": "sine" }, "max_drawdown_pct": 20, "slippage_bps": 3 }));
         assert!(!failed && bot["money"] == "simulated", "{bot}");
         let id = bot["id"].as_str().unwrap();
         assert_eq!(tool!("list_bots", json!({})).0["bots"][0]["id"], id);
         let (v, failed) = tool!("get_bot", json!({ "id": id }));
+        assert_eq!(v["costs"]["slippage_bps"], 3.0, "{v}");
         assert!(!failed && v["limits"].is_object() && v["positions"].is_array(), "{v}");
         assert_eq!(tool!("control_bot", json!({ "id": id, "action": "pause" })).0["status"], "paused");
         assert!(tool!("control_bot", json!({ "id": id, "action": "delete" })).1);

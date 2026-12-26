@@ -547,6 +547,18 @@ async function loadNewsProviders() {
   if ([...sel.options].some((o) => o.value === keep)) sel.value = keep;
 }
 
+// What a field holds, or null when it is empty (then the server uses the value in Settings).
+function optionalNumber(id) {
+  const v = $(id).value.trim();
+  return v === '' ? null : Number(v);
+}
+
+// Shows, in the empty fee and slippage fields, the values that Settings gives them.
+function showDefaultCosts(costs) {
+  if (!costs) return;
+  for (const [id, v] of [['fee', costs.fee_bps], ['dp-fee', costs.fee_bps], ['slippage', costs.slippage_bps], ['dp-slippage', costs.slippage_bps]]) $(id).placeholder = `${v} (from Settings)`;
+}
+
 function backtestRequest() {
   const kind = $('data-kind').value;
   const symbol = $('data-symbol').value.trim() || 'TEST';
@@ -557,8 +569,8 @@ function backtestRequest() {
       params: readParams(),
       data: providerHistoryRequest($('data-symbol').value.trim()),
       initial_cash: Number($('cash').value),
-      fee_bps: Number($('fee').value),
-      slippage_bps: Number($('slippage').value),
+      fee_bps: optionalNumber('fee'),
+      slippage_bps: optionalNumber('slippage'),
       ...newsAndAi(),
     };
   }
@@ -582,8 +594,8 @@ function backtestRequest() {
     data,
     bar_seconds: Number($('bar-seconds').value),
     initial_cash: Number($('cash').value),
-    fee_bps: Number($('fee').value),
-    slippage_bps: Number($('slippage').value),
+    fee_bps: optionalNumber('fee'),
+    slippage_bps: optionalNumber('slippage'),
     ...newsAndAi(),
   };
 }
@@ -644,6 +656,12 @@ function statCard(label, value, cls, sub) {
   return card;
 }
 
+// "costs 120.50, before costs +2.9%": what the return would have been without them.
+function costsText(c) {
+  if (c.total_paid === 0) return c.fee_bps === 0 && c.slippage_bps === 0 ? 'no trading costs counted' : 'no costs paid';
+  return `costs ${fmtNum(c.total_paid)}, before them ${fmtNum(c.return_before_costs_pct)}%`;
+}
+
 function renderBacktest(b) {
   $('bt-results').hidden = false;
   const s = b.stats;
@@ -651,7 +669,7 @@ function renderBacktest(b) {
   const stats = $('stats');
   stats.textContent = '';
   stats.append(
-    statCard('Strategy return', fmtNum(s.total_return_pct) + '%', sign(s.total_return_pct)),
+    statCard('Strategy return', fmtNum(s.total_return_pct) + '%', sign(s.total_return_pct), costsText(s.costs)),
     statCard('Buy & hold', fmtNum(s.buy_hold_return_pct) + '%', sign(s.buy_hold_return_pct), b.symbols && b.symbols.length > 1 ? 'equal mix of ' + b.symbols.join(', ') : b.symbol),
     statCard('Final equity', fmtNum(s.final_equity), '', 'from ' + fmtNum(s.initial_cash, 0)),
     statCard('Max drawdown', fmtNum(s.max_drawdown_pct) + '%', s.max_drawdown_pct > 0 ? 'bad' : ''),
@@ -660,6 +678,7 @@ function renderBacktest(b) {
     statCard('Realized P&L', fmtNum(s.realized_pnl), sign(s.realized_pnl)),
     statCard('Time invested', fmtNum(s.exposure_pct, 0) + '%'),
   );
+  $('bt-costs').textContent = s.costs.note;
 
   const warn = $('warnings');
   const notes = [...b.warnings];
@@ -3161,6 +3180,7 @@ async function refreshList() {
   const r = await api('GET', '/api/live');
   live.list = r.deployments;
   live.meta = r;
+  showDefaultCosts(r.simulated_costs);
   if (live.brokerTick++ % 5 === 0 || live.brokers.kill !== r.kill_switch) refreshBrokers().catch(() => {});
   if (!live.data) refreshData().catch(() => {});
   if (live.selected && !live.list.some((d) => d.id === live.selected)) {
@@ -3322,6 +3342,7 @@ function renderDetail(d, change) {
   kp.append(
     kpi('Equity', fmtMoney(s.equity), '', 'from ' + fmtMoney(s.initial_cash)),
     kpi('Return', (s.return_pct >= 0 ? '+' : '') + fmtNum(s.return_pct) + '%', sign(s.return_pct), 'buy & hold ' + fmtNum(s.buy_hold_pct) + '%'),
+    kpi('Trading costs', fmtMoney(st.costs.total_paid), '', st.costs.total_paid === 0 ? costsText(st.costs) : 'return before them ' + fmtNum(st.costs.return_before_costs_pct) + '%'),
     kpi('Drawdown', fmtNum(s.drawdown_pct) + '%', s.drawdown_pct > 0 ? 'bad' : '', 'max ' + fmtNum(s.max_drawdown_pct) + '%' + (d.limits.max_drawdown_pct ? ` · limit ${d.limits.max_drawdown_pct}%` : '')),
     kpi('Realised P&L', fmtNum(st.realized_pnl), sign(st.realized_pnl)),
     kpi('Unrealised P&L', fmtNum(unreal), sign(unreal), d.positions.length + ' open'),
@@ -3563,7 +3584,7 @@ function updateExecFields() {
   const c = selectedConnection();
   $('dp-exec-broker').hidden = !c;
   $('dp-cash-wrap').hidden = !!c;
-  $('dp-fee-wrap').hidden = !!c;
+  $('dp-fee-wrap').hidden = $('dp-slippage-wrap').hidden = !!c;
   const conf = $('dp-confirm-wrap');
   conf.hidden = !(c && c.environment === 'live');
   if (c) {
@@ -3697,7 +3718,8 @@ async function submitDeploy(ev) {
     params: readParams('dp-params'),
     feed,
     initial_cash: Number($('dp-cash').value),
-    fee_bps: Number($('dp-fee').value),
+    fee_bps: optionalNumber('dp-fee'),
+    slippage_bps: optionalNumber('dp-slippage'),
     max_position_value: num('dp-maxpos'),
     max_drawdown_pct: num('dp-maxdd'),
     start: $('dp-start').value === '1',

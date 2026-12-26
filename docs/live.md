@@ -27,7 +27,7 @@ Open a strategy in the editor and press **⬆ Deploy**. The dialog asks for:
 | Orders go to | A practice account (no real money), or a brokerage account you connected |
 | Starting cash, stop at drop | The practice account's cash, and the **max drawdown %** at which everything is sold and the deployment pauses |
 | Strategy settings (folded) | The strategy's `param`s |
-| More options (folded) | Whether it starts running or waits paused, **max position value**, fee, speed, market time per bar, and the shape of made-up prices |
+| More options (folded) | Whether it starts running or waits paused, **max position value**, fee and slippage (left empty, those of **Settings → Simulated trading costs**), speed, market time per bar, and the shape of made-up prices |
 | Market time per bar (More options) | What one bar means to the strategy, so `every 5 min` / `every 1 day` map to a number of bars exactly as in a backtest (live quotes use the poll interval; streams use real time) |
 
 The deployment gets a snapshot of the editor's current text (unsaved changes
@@ -115,6 +115,15 @@ of each process at a glance). The detail view shows:
   restored after a restart).
 * **Trades**: every fill with its P&L.
 
+### Trading costs
+
+A bot on a practice account pays the fee and slippage it was started with, on every fill, exactly
+like a backtest with the same prices and costs. They are saved with the bot, so a restart gives the
+same fills, and changing the default in Settings changes only bots started later. The page of a bot
+shows what trading has cost and the return before those costs. Bots started before slippage could be
+set have none and stay as they were. At a brokerage nothing is added: its fills and fees are taken as
+it reports them.
+
 ## Manage
 
 | Action | Effect |
@@ -187,8 +196,8 @@ memory.
 
 | Endpoint | Purpose |
 | --- | --- |
-| `GET /api/live` | All deployments (summaries) and the server's limits |
-| `POST /api/live` | Deploy (`name`, `source`, `strategy_file?`, `machine?`, `params`, `feed`, `bar_seconds?`, `initial_cash`, `fee_bps`, `max_position_value?`, `max_drawdown_pct?`, `start`) |
+| `GET /api/live` | All deployments (summaries, each with its trading `costs`), the server's limits and the default costs (`simulated_costs`) |
+| `POST /api/live` | Deploy (`name`, `source`, `strategy_file?`, `machine?`, `params`, `feed`, `bar_seconds?`, `initial_cash`, `fee_bps?`, `slippage_bps?`, `max_position_value?`, `max_drawdown_pct?`, `start`) |
 | `GET /api/live/{id}?bars_from=&trades_from=&after_seq=&tail=` | Detail. The cursors return only what is new, which is how the UI polls once a second. |
 | `POST /api/live/{id}/{pause,resume,stop,flatten,cancel-orders}` | Control (`stop` takes `{"flatten": true}`) |
 | `POST /api/live` with `execution` | Trade through a brokerage connection instead of the simulated account ([brokers.md](brokers.md#api)) |
