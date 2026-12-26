@@ -102,7 +102,8 @@ The **Backtest** tab runs the strategy on price data and shows the result.
   Leave a field empty for the default; values such as `5 min` are parsed as SML
   expressions.
 * **More options** (folded): the bar size, the number of bars, seed, start price
-  and volatility of made-up prices, fee and slippage in basis points per fill
+  and volatility of made-up prices, fee and slippage in basis points per fill,
+  and whether orders fill at the same close or the next open
   (left empty, they are those of **Settings → Simulated trading costs**),
   news, AI calls and, for real history, the provider and how much history.
 * **Results**: return vs buy-and-hold, what trading cost and the return before
@@ -166,11 +167,31 @@ then tries the `goto`s in order, and the new state runs on the next wake-up.
 | --- | --- |
 | Time | One step per bar. `every 3 days` on daily bars wakes every 3rd bar; a process that `listen`s wakes every bar. A time of day (`at 09:30`) is ignored, with a warning in the editor; use [`session`](sml-language.md#the-trading-session) instead. |
 | Trading day | `session` reads the [trading calendar](settings.md#trading-calendars) of the first symbol, or the one named in `calendar` of the request. Prices without real dates stop the run with an error. |
-| Orders | `account.buy/sell(sym, shares)` fill at the bar's **close**, against a simulated cash balance (a buy is reduced, with a warning, if cash runs out), minus the fee. With slippage set, market and stop orders fill that much worse than the price (buys higher, sells lower); limit orders do not. Limit and stop orders (`buy_limit`, `sell_stop`, ...) rest and fill when a later bar's high/low range reaches them. The gap between buying and selling prices, and how much can be traded at a price, are not simulated beyond that. See [brokers.md](brokers.md#orders-in-sml). |
+| Orders | `account.buy/sell(sym, shares)` fill at the bar's **close**, or at the next bar's **open** if the run asks for it ([when orders fill](#when-orders-fill)), against a simulated cash balance (a buy is reduced, with a warning, if cash runs out), minus the fee. With slippage set, market and stop orders fill that much worse than the price (buys higher, sells lower); limit orders do not. Limit and stop orders (`buy_limit`, `sell_stop`, ...) rest and fill when a later bar's high/low range reaches them. The gap between buying and selling prices, and how much can be traded at a price, are not simulated beyond that. See [brokers.md](brokers.md#orders-in-sml). |
 | History | `ticker[-1 day]` looks back by `duration / bar size` bars. Until enough history exists the process simply does not act. Looking into the future is an error. |
 | `SandBox` | The runtime's `SandBox` only counts shares; the cash and P&L here exist only in the simulator. |
 | Events, `for`, `while`, `loop`, `if`, `static`, `printf` | Supported (`while` and `loop` stop with an error after 10,000 iterations, since SML has no `break`). |
 | Not simulated | Inline C++ (`{% %}`), `Ticker.history()`, `record`, `emit`, generic types. These **stop the run with an error naming the line**; nothing is skipped silently. `fn` and `class` are not modelled at all: calling one fails as an unknown function. |
+
+### When orders fill
+
+A strategy reads a bar's close and then sends its order, so filling that order at
+the same close is a little too kind. A backtest can use either rule:
+
+| | `same_close` (the default) | `next_open` |
+| --- | --- | --- |
+| Market orders | fill at the close the strategy has just read | wait, and fill at the open of the next bar |
+| Limit and stop orders, spreads | can fill from the next bar on; at once if the close already allows it | can fill from the next bar on |
+| Slippage and fee | added to that price | added to that price |
+| What `account.buy` returns | the position after the fill | the position there will be once the waiting orders fill; `account.position(sym)` is what is held now |
+| Size limits | cash and shares at that moment | checked when ordering, counting the orders that wait, and again at the open: if the price jumped, fewer shares are bought and a warning says so |
+| Orders of the last bar | fill | are listed as unfilled, with a warning |
+
+The results say which rule was used. The default is a setting, **Settings →
+Simulated trading costs**. Prices that come as closes only have no real opens:
+each bar opens at the close before it, so `next_open` then gives the same prices
+one bar later. Tests use `same_close` unless they say otherwise. Practice bots act on the latest price and
+fill at it, whichever rule Settings name.
 
 It is a preview, not the C++ engine: treat a good backtest as "the logic does
 what I meant", not as evidence of future performance.
@@ -220,6 +241,7 @@ The **Tests** tab edits `name.test.json`, the tests of `name.sm`:
 | `bars` | Whole bars in place of `prices`: `{ "time", "open", "high", "low", "close" }` and optionally `volume` ([more](sml-guide.md#prices-or-whole-bars)) |
 | `bar_size` | Length of a bar, such as `1min` (a day when left out) |
 | `fee_bps`, `slippage_bps` | Trading costs in basis points of an order's value (0 when left out) |
+| `fill` | When market orders fill: `same_close` (when left out) or `next_open` ([when orders fill](#when-orders-fill)) |
 | `params`, `machine` | Parameter overrides; which machine when the file has several |
 | `expect.trades` | The exact sequence of fills; only the fields you give (`bar`, `side`, `shares`, `price`) are compared |
 | `expect.min_trades`, `max_trades` | Bounds on the number of fills |
@@ -441,7 +463,7 @@ endpoints are in [live.md](live.md#http-api)):
 | `GET /api/files`, `GET`/`PUT /api/files/{name}` | List, read, write workspace files |
 | `POST /api/analyze` `{source, machine?}` | Diagnostics, diagram (JSON + Mermaid), parameters |
 | `POST /api/compile` `{source}` | Run the real compiler |
-| `POST /api/backtest` `{source, params, data, bar_seconds, initial_cash, fee_bps?, slippage_bps?}` | Simulate; returns the backtest and a captured test. Without `fee_bps` or `slippage_bps`, those of Settings are used; `backtest.stats.costs` says which rates were used, what was paid and the return before costs. `data` is `{"kind": "generate", symbol, generator}`, `{"kind": "csv", symbol, csv}` or `{"kind": "provider", provider, symbol, bar_size, start, end?, time_zone?, refresh?}` (or `bars: N` in place of `start`); provider history also returns `data` with the range loaded and how many bars were saved (`from_cache`) or fetched |
+| `POST /api/backtest` `{source, params, data, bar_seconds, initial_cash, fee_bps?, slippage_bps?, fill?}` | Simulate; returns the backtest and a captured test. Without `fee_bps`, `slippage_bps` or `fill` (`same_close`, `next_open`), those of Settings are used; `backtest.stats.fill` says when orders filled and `backtest.unfilled` lists those of the last bar that did not; `backtest.stats.costs` says which rates were used, what was paid and the return before costs. `data` is `{"kind": "generate", symbol, generator}`, `{"kind": "csv", symbol, csv}` or `{"kind": "provider", provider, symbol, bar_size, start, end?, time_zone?, refresh?}` (or `bars: N` in place of `start`); provider history also returns `data` with the range loaded and how many bars were saved (`from_cache`) or fetched |
 | `POST /api/test` `{source, tests}` | Run a `.test.json` document against a strategy |
 | `GET /api/ai/status`, `POST /api/ai/{generate,fix,explain}` | AI features |
 | `GET /api/options/sources` | Where a chain can come from: `simulated`, the brokerage connections and the data providers |

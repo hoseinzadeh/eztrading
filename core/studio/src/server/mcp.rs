@@ -91,6 +91,7 @@ fn run_input() -> Value {
             "initial_cash": { "type": "number", "description": "Simulated money to start with (default 100000)." },
             "fee_bps": { "type": "number", "minimum": 0, "description": "Fee per trade in hundredths of a percent (default: the person's own setting, which starts at 0)." },
             "slippage_bps": { "type": "number", "minimum": 0, "description": "How much worse than the price market and stop orders fill, in hundredths of a percent (default: the person's own setting, which starts at 0). Real trading always has some, so try a result with 1 to 10 before believing it." },
+            "fill": { "type": "string", "enum": ezt_broker::FillRule::NAMES, "description": "backtest only: when market orders fill. `same_close`: at the close the strategy just read. `next_open`: at the open of the next bar, which is closer to real trading (default: the person's own setting, which starts at same_close). The results say which was used." },
             "calendar": { "type": "string", "description": "Name of the trading calendar behind `session`, from Studio's Settings (default: the one set up for the symbol)." },
         }),
     )
@@ -138,7 +139,7 @@ const TOOLS: &[Tool] = &[
         about: "Runs the tests of a strategy. The guide says how to write them.",
         effect: Effect::Reads,
         bots: false,
-        input: || with(strategy_input(), json!({ "tests": { "type": "string", "description": "The text of a .test.json file. A test has `prices` (closes) or `bars` (time, open, high, low, close), and can set `fee_bps`, `slippage_bps` and, for `session`, a `calendar`. Leave it out to use the tests saved beside `strategy`." } })),
+        input: || with(strategy_input(), json!({ "tests": { "type": "string", "description": "The text of a .test.json file. A test has `prices` (closes) or `bars` (time, open, high, low, close), and can set `fee_bps`, `slippage_bps`, `fill` (`same_close` or `next_open`) and, for `session`, a `calendar`. Leave it out to use the tests saved beside `strategy`." } })),
         required: &[],
     },
     Tool {
@@ -401,6 +402,7 @@ struct Run {
     initial_cash: Option<f64>,
     fee_bps: Option<f64>,
     slippage_bps: Option<f64>,
+    fill: Option<String>,
     calendar: Option<String>,
     // backtest
     bars: Option<usize>,
@@ -565,7 +567,7 @@ async fn backtest(state: &web::Data<AppState>, r: Run) -> Answer {
         }
         None => json!({ "kind": "generate", "symbol": symbol, "generator": r.generated_prices.unwrap_or_else(|| json!({})) }),
     };
-    let request = given(json!({ "source": source, "machine": r.machine, "params": r.params, "data": data, "initial_cash": r.initial_cash, "fee_bps": r.fee_bps, "slippage_bps": r.slippage_bps, "calendar": r.calendar }));
+    let request = given(json!({ "source": source, "machine": r.machine, "params": r.params, "data": data, "initial_cash": r.initial_cash, "fee_bps": r.fee_bps, "slippage_bps": r.slippage_bps, "fill": r.fill, "calendar": r.calendar }));
     let v = json_of(run_backtest(state.clone(), web::Json(args(request)?)).await).await?;
     if v["ok"] != json!(true) {
         return Err(text(&v["error"])?);
@@ -581,6 +583,7 @@ async fn backtest(state: &web::Data<AppState>, r: Run) -> Answer {
         "calendar": v["calendar"],
         "stats": b["stats"],
         "trades": ends(&b["trades"]),
+        "unfilled_orders": b["unfilled"].as_array().cloned().unwrap_or_default(),
         "final_states": b["final_states"],
         "warnings": last(&b["warnings"]),
         "log": last(&b["logs"]),
@@ -634,7 +637,7 @@ fn asks_ai(strategy: &model::Strategy) -> bool {
 }
 
 async fn start(state: &web::Data<AppState>, r: Run) -> Answer {
-    unused(&[("bars", r.bars.is_some()), ("start", r.start.is_some()), ("end", r.end.is_some())])?;
+    unused(&[("fill", r.fill.is_some()), ("bars", r.bars.is_some()), ("start", r.start.is_some()), ("end", r.end.is_some())])?;
     let (source, file) = source_of(state, r.strategy, r.source).await?;
     let strategy = model::parse(&source).map_err(|d| format!("the strategy has a syntax error on line {}: {}", d.line, d.message))?;
     if asks_ai(&strategy) {
@@ -756,6 +759,9 @@ mod tests {
         assert_eq!((&v["stats"]["costs"]["fee_bps"], &v["stats"]["costs"]["slippage_bps"]), (&json!(0.0), &json!(0.0)));
         assert!(v["stats"]["costs"]["note"].as_str().unwrap().contains("both zero"), "{v}");
         assert!(!failed && v["prices"] == "generated, not real" && v["stats"].is_object() && v["trades"]["count"].is_u64(), "{v}");
+        let (v, _) = tool!("backtest", json!({ "strategy": "mine.sm", "symbols": ["ABC"], "fill": "next_open", "generated_prices": { "kind": "sine", "bars": 300 } }));
+        assert_eq!((&v["stats"]["fill"], v["unfilled_orders"].is_array()), (&json!("next_open"), true), "{v}");
+        assert!(tool!("backtest", json!({ "strategy": "mine.sm", "fill": "tomorrow" })).1);
         assert!(tool!("backtest", json!({ "strategy": "mine.sm", "provider": "none" })).1);
         assert!(tool!("run_tests", json!({ "strategy": "mine.sm" })).0.as_str().unwrap().contains("no saved tests"));
         assert_eq!(tool!("list_data_providers", json!({})).0["providers"], json!([]));

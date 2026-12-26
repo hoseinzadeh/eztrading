@@ -145,6 +145,7 @@
             </label>
             <label title="Charged on every buy and sell. 100 bps is 1%.">Fee (bps, 100 = 1%) <input id="fee" type="number" min="0" max="1000" step="any" placeholder="from Settings"></label>
             <label title="How much worse than the price market and stop orders fill. 100 bps is 1%.">Slippage (bps, 100 = 1%) <input id="slippage" type="number" min="0" max="1000" step="any" placeholder="from Settings"></label>
+            <label title="When market orders fill. The next bar's open is closer to real trading, where an order goes out after the price is known.">Orders fill at <select id="bt-fill"><option value="">As in Settings</option><option value="same_close">The same close</option><option value="next_open">The next open</option></select></label>
             <label title="Where news() and sentiment() get headlines. Needs price data with real dates.">News <select id="bt-news"><option value="">None</option></select></label>
             <label title="Whether the strategy's AI calls are really made. Answers are remembered, so a rerun asks nothing again.">AI calls <select id="bt-ai"><option value="off">Off (use fallbacks)</option><option value="cache">On (remember answers)</option></select></label>
           </div>
@@ -155,6 +156,7 @@
       <div id="bt-results" hidden>
         <div id="stats" class="stats"></div>
         <p id="bt-costs" class="hint"></p>
+        <p id="bt-fill-note" class="hint"></p>
         <div id="warnings" class="warn-box" hidden></div>
         <div id="bt-charts" class="chart-group">
         <div class="chart-box"><canvas id="chart-price"></canvas></div>
@@ -167,7 +169,7 @@
         <div class="table-wrap"><table id="trades"><thead><tr><th>Bar</th><th>Date</th><th>Side</th><th>Shares</th><th>Price</th><th>Process</th><th>State</th><th>P&amp;L</th></tr></thead><tbody></tbody></table></div>
         <div id="logs-wrap" hidden><h3>printf output</h3><pre id="logs"></pre></div>
       </div>
-      <p class="disclaimer">A preview simulation: orders fill at the bar's close, there is no liquidity model, and the real C++ runtime may differ. Not financial advice.</p>
+      <p class="disclaimer">A preview simulation: there is no liquidity model, and the real C++ runtime may differ. Not financial advice.</p>
     </div>
 
     <div id="tab-tests" class="panel">

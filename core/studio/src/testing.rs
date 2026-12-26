@@ -20,6 +20,7 @@ use crate::market::{self, Bar, Market};
 use crate::model::Strategy;
 use crate::session::Sessions;
 use crate::sim::{self, Backtest, Config};
+use ezt_broker::FillRule;
 use ezt_data::{BarSize, Calendar};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -53,6 +54,9 @@ pub struct TestCase {
     pub fee_bps: f64,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub slippage_bps: f64,
+    /// When market orders fill: at the same close (when left out, whatever Settings say) or the next open.
+    #[serde(default, skip_serializing_if = "is_same_close")]
+    pub fill: FillRule,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub params: BTreeMap<String, serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -96,6 +100,10 @@ fn is_default_symbol(s: &String) -> bool {
     s == "TEST"
 }
 
+fn is_same_close(f: &FillRule) -> bool {
+    *f == FillRule::SameClose
+}
+
 fn is_zero(n: &f64) -> bool {
     *n == 0.0
 }
@@ -121,14 +129,14 @@ impl TestCase {
         }
     }
 
-    /// Gives a captured test the real bars and the calendar in place of closes alone, for a
+    /// Gives a captured test the real bars in place of closes alone, and the calendar of a
     /// strategy that reads `session`. False when the bar size has no name in a test.
-    pub fn keep_dates(&mut self, bars: &[Bar], bar_secs: f64, calendar: Calendar) -> bool {
+    pub fn keep_bars(&mut self, bars: &[Bar], bar_secs: f64, calendar: Option<Calendar>) -> bool {
         let Some(size) = BarSize::from_secs(bar_secs) else { return false };
         self.prices = None;
         self.bars = Some(bars.iter().map(|b| TestBar { time: b.label.clone(), open: b.open, high: b.high, low: b.low, close: b.close, volume: b.volume }).collect());
         self.bar_size = Some(size);
-        self.calendar = Some(calendar);
+        self.calendar = calendar;
         true
     }
 }
@@ -189,6 +197,9 @@ pub struct Expect {
     pub min_trades: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_trades: Option<usize>,
+    /// How many orders of the last bar did not fill, in a test that fills at the next open.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unfilled: Option<usize>,
     /// Shares held of the test symbol after the last bar.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub final_shares: Option<f64>,
@@ -222,6 +233,10 @@ pub struct TestResult {
     /// Set when the strategy could not be simulated at all.
     pub error: Option<String>,
     pub trades: usize,
+    /// When the test's market orders filled.
+    pub fill: FillRule,
+    /// Orders placed on the last bar, which had no next open to fill at.
+    pub unfilled: usize,
 }
 
 fn close(a: f64, b: f64) -> bool {
@@ -252,7 +267,7 @@ pub fn run_tests(strategy: &Strategy, file: &TestFile) -> Vec<TestResult> {
 }
 
 fn run_one(strategy: &Strategy, t: &TestCase) -> TestResult {
-    let failed = |error: String| TestResult { name: t.name.clone(), passed: false, failures: vec![], error: Some(error), trades: 0 };
+    let failed = |error: String| TestResult { name: t.name.clone(), passed: false, failures: vec![], error: Some(error), trades: 0, fill: t.fill, unfilled: 0 };
     let market = match t.market() {
         Ok(m) => m,
         Err(e) => return failed(e),
@@ -261,7 +276,7 @@ fn run_one(strategy: &Strategy, t: &TestCase) -> TestResult {
         Ok(s) => s,
         Err(e) => return failed(e),
     };
-    let cfg = Config { session, machine: t.machine.clone(), params: t.params.clone(), fee_bps: t.fee_bps, slippage_bps: t.slippage_bps, options: t.options.clone().unwrap_or_default(), ..Default::default() };
+    let cfg = Config { session, machine: t.machine.clone(), params: t.params.clone(), fee_bps: t.fee_bps, slippage_bps: t.slippage_bps, fill: t.fill, options: t.options.clone().unwrap_or_default(), ..Default::default() };
     let ai: Option<Box<dyn ezt_inference::Inference>> = if t.ai_answers.is_empty() {
         None
     } else {
@@ -271,7 +286,7 @@ fn run_one(strategy: &Strategy, t: &TestCase) -> TestResult {
         Err(e) => failed(e.to_string()),
         Ok(b) => {
             let failures = check(&t.expect, &b);
-            TestResult { name: t.name.clone(), passed: failures.is_empty(), failures, error: None, trades: b.trades.len() }
+            TestResult { name: t.name.clone(), passed: failures.is_empty(), failures, error: None, trades: b.trades.len(), fill: t.fill, unfilled: b.unfilled.len() }
         }
     }
 }
@@ -314,6 +329,11 @@ fn check(e: &Expect, b: &Backtest) -> Vec<String> {
     if let Some(max) = e.max_trades {
         if b.trades.len() > max {
             f.push(format!("expected at most {max} trade(s) but got {}", b.trades.len()));
+        }
+    }
+    if let Some(want) = e.unfilled {
+        if b.unfilled.len() != want {
+            f.push(format!("expected {want} unfilled order(s) at the end but there are {}", b.unfilled.len()));
         }
     }
     if let Some(want) = e.final_shares {
@@ -364,6 +384,7 @@ pub fn golden(name: &str, symbol: &str, prices: Vec<f64>, params: BTreeMap<Strin
         calendar: None,
         fee_bps: 0.0,
         slippage_bps: 0.0,
+        fill: FillRule::default(),
         params,
         machine,
         options: None,
@@ -386,6 +407,22 @@ mod tests {
 
     fn run(json: &str) -> Vec<TestResult> {
         run_tests(&parse(THRESHOLD).unwrap(), &parse_tests(json).unwrap())
+    }
+
+    #[test]
+    fn a_test_can_fill_at_the_next_open() {
+        let test = |extra: &str, expect: &str| {
+            let bars = r#"[{"time":"2026-12-07","open":12,"high":12,"low":12,"close":12},{"time":"2026-12-08","open":10,"high":10,"low":9,"close":9},
+                {"time":"2026-12-09","open":9,"high":9,"low":9,"close":9},{"time":"2026-12-10","open":14,"high":16,"low":14,"close":16},{"time":"2026-12-11","open":15,"high":16,"low":15,"close":16}]"#;
+            run(&format!(r#"{{"tests":[{{"name":"a","bars":{bars},{extra}"expect":{expect}}}]}}"#)).remove(0)
+        };
+        let r = test("", r#"{"trades":[{"bar":2,"side":"buy","price":9},{"bar":4,"side":"sell","price":16}],"unfilled":0}"#);
+        assert!(r.passed && r.fill == FillRule::SameClose, "{r:?}");
+        let r = test(r#""fill":"next_open","#, r#"{"trades":[{"bar":3,"side":"buy","price":14}],"unfilled":1}"#);
+        assert!(r.passed && r.fill == FillRule::NextOpen && r.unfilled == 1, "{r:?}");
+        let r = test(r#""fill":"next_open","#, r#"{"unfilled":0}"#);
+        assert!(!r.passed && r.failures[0].contains("unfilled"), "{r:?}");
+        assert!(parse_tests(r#"{"tests":[{"name":"a","prices":[1],"fill":"tomorrow","expect":{}}]}"#).is_err());
     }
 
     /// The strategy in `docs/sml-guide.md`, which people and agents copy, has no

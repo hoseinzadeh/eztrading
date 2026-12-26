@@ -553,10 +553,11 @@ function optionalNumber(id) {
   return v === '' ? null : Number(v);
 }
 
-// Shows, in the empty fee and slippage fields, the values that Settings gives them.
+// Shows, in the empty fee and slippage fields and the fill choice, the values that Settings gives them.
 function showDefaultCosts(costs) {
   if (!costs) return;
   for (const [id, v] of [['fee', costs.fee_bps], ['dp-fee', costs.fee_bps], ['slippage', costs.slippage_bps], ['dp-slippage', costs.slippage_bps]]) $(id).placeholder = `${v} (from Settings)`;
+  $('bt-fill').options[0].textContent = `As in Settings (${costs.fill === 'next_open' ? 'the next open' : 'the same close'})`;
 }
 
 function backtestRequest() {
@@ -571,6 +572,7 @@ function backtestRequest() {
       initial_cash: Number($('cash').value),
       fee_bps: optionalNumber('fee'),
       slippage_bps: optionalNumber('slippage'),
+      fill: $('bt-fill').value || null,
       ...newsAndAi(),
     };
   }
@@ -596,6 +598,7 @@ function backtestRequest() {
     initial_cash: Number($('cash').value),
     fee_bps: optionalNumber('fee'),
     slippage_bps: optionalNumber('slippage'),
+    fill: $('bt-fill').value || null,
     ...newsAndAi(),
   };
 }
@@ -679,6 +682,7 @@ function renderBacktest(b) {
     statCard('Time invested', fmtNum(s.exposure_pct, 0) + '%'),
   );
   $('bt-costs').textContent = s.costs.note;
+  $('bt-fill-note').textContent = s.fill_note;
 
   const warn = $('warnings');
   const notes = [...b.warnings];

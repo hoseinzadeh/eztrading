@@ -29,6 +29,33 @@ pub enum Kind {
     Stop { stop: f64 },
 }
 
+/// When a simulated account fills a market order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FillRule {
+    /// At the close of the bar it was placed on: the price the strategy just read.
+    #[default]
+    SameClose,
+    /// At the open of the next bar, as an order sent after the price was known. Until then it waits.
+    NextOpen,
+}
+
+impl FillRule {
+    /// Every rule, by the name used in requests, tests and settings.
+    pub const NAMES: [&'static str; 2] = ["same_close", "next_open"];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FillRule::SameClose => Self::NAMES[0],
+            FillRule::NextOpen => Self::NAMES[1],
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<FillRule> {
+        [FillRule::SameClose, FillRule::NextOpen].into_iter().find(|r| r.as_str() == name)
+    }
+}
+
 impl Kind {
     pub fn describe(&self) -> String {
         match self {

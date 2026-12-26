@@ -240,6 +240,10 @@ short bars), give `bars` in place of `prices`:
   close, a time that is not later than the one before) are an error.
 * `fee_bps` and `slippage_bps` charge trading costs, in hundredths of a percent
   of each order's value. Both are 0 if left out. Slippage moves the fill price.
+* `"fill": "next_open"` fills market orders at the open of the next bar instead of
+  the close the strategy has just read (`"same_close"`, used if left out). It needs
+  `bars` to mean much: with `prices` every bar opens at the close before it. An order
+  of the last bar then has nothing to fill at; `"unfilled": 1` in `expect` checks that.
 
 ### Tests of a strategy that reads `session`
 
