@@ -9,7 +9,7 @@ machine as a single Rust binary (`ezt-studio`) and gives you, next to the code:
   and a trade list;
 * **strategy tests**: declare a price path and the behaviour you expect, run
   them in one click, or capture a backtest as a regression test;
-* an **AI tab** that writes, fixes and explains strategies (the same agent as
+* an **Assistant** that writes, fixes and explains strategies (the same agent as
   [`ezt-agent`](agent.md));
 * **deployment**: press **⬆ Deploy** to run a strategy continuously on the server
   against a price feed, then monitor, manage and audit it in the **Live** tab
@@ -17,10 +17,20 @@ machine as a single Rust binary (`ezt-studio`) and gives you, next to the code:
 
 ![The editor with the state-machine diagram](img/studio-diagram.png)
 
+The first time you open it, a **Get started** panel lists the first steps: run a
+backtest on made-up prices (nothing to set up), connect an AI, connect market
+data, start a paper run. Steps already done are ticked. Hide it when you no
+longer need it; **More → Get started** brings it back.
+
+The header holds what you use most: **Editor**, **Paper**, **Live** and
+**Settings**, with **Compare**, **Options** and **Cluster** under **More**. Next
+to **Backtest** and **Deploy**, the **⋯** button holds **Run tests**,
+**Compile** and, with a cluster, **Deploy to the cluster**.
+
 ## Run it
 
 ```sh
-cargo build --workspace          # builds the SML compiler that the Compile button uses
+cargo build --workspace          # builds the SML compiler that ⋯ → Compile uses
 cargo run -p studio              # then open http://127.0.0.1:8787
 ```
 
@@ -40,9 +50,9 @@ saved there, and an environment variable is used when nothing is saved.
 | `--allow-host` | | | Extra `Host` name to accept (behind a reverse proxy). Repeatable. |
 | `--compiler` | `EZT_COMPILER` | `compile` next to `ezt-studio`, then `PATH` | SML compiler binary |
 | `--stdlib` | `EZT_STDLIB` | `package/libs` | Standard library folder |
-| `--assistant-connection` | | the one chosen in Settings | AI connection for the AI tab |
-| `--model`, `--effort` | | the ones chosen in Settings | Model and reasoning effort for the AI tab |
-| `--no-ai` | | | Disable the AI tab even if an AI connection is set up |
+| `--assistant-connection` | | the one chosen in Settings | AI connection for the assistant |
+| `--model`, `--effort` | | the ones chosen in Settings | Model and reasoning effort for the assistant |
+| `--no-ai` | | | Disable the assistant even if an AI connection is set up |
 | `--srvman` | `EZT_SRVMAN` | | Address of the server cluster's srvman: adds the Cluster tab and deploy button ([cluster.md](cluster.md)) |
 | `--allow-live` | | | Allow brokerage connections that trade real money ([brokers.md](brokers.md)) |
 | | `EZT_SETTINGS_TOKEN` | | Lets the Settings page make changes when Studio listens beyond loopback ([settings.md](settings.md#who-can-change-settings)) |
@@ -63,7 +73,7 @@ squiggles in the editor:
 | --- | --- | --- |
 | Parser | as you type | `syntax error: unexpected `of`, expected …` with line and column |
 | Analysis | as you type | `goto` to a state that does not exist; `launch` of an unknown process; unreachable states; a process that is never launched; unused parameters; orders in a state whose transitions are all guarded (they repeat on every wake-up) |
-| Compiler | **Compile** button | whatever the real `compile` binary rejects |
+| Compiler | **⋯ → Compile** | whatever the real `compile` binary rejects |
 | Simulator | after a failed backtest | the line of a construct it cannot run |
 
 The real compiler checks only syntax and a few names; it accepts a `goto` to a
@@ -81,13 +91,17 @@ diagram stays visible, dimmed.
 
 The **Backtest** tab runs the strategy on price data and shows the result.
 
-* **Data**: a synthetic series (random walk, oscillating, uptrend, downtrend,
-  crash; deterministic for a given seed), pasted/uploaded **CSV** (`close`,
-  `date,close` or `date,open,high,low,close,volume`; header optional), or
-  history from a **data provider** you set up (below).
-* **Account**: starting cash and a fee in basis points per fill.
-* **Parameters**: a form generated from the machine's `param`s. Leave a field
-  empty for the default; values such as `5 min` are parsed as SML expressions.
+* **Prices**: **made-up prices** (random walk, up and down, rising, falling,
+  crash; the same seed gives the same prices), **real history** from a market-data
+  provider you set up (below), or **your CSV file** (`close`, `date,close` or
+  `date,open,high,low,close,volume`; header optional).
+* **Starting cash**.
+* **Strategy settings** (folded): a form generated from the machine's `param`s.
+  Leave a field empty for the default; values such as `5 min` are parsed as SML
+  expressions.
+* **More options** (folded): the bar size, the number of bars, seed, start price
+  and volatility of made-up prices, fee and slippage in basis points per fill,
+  news, AI calls and, for real history, the provider and how much history.
 * **Results**: return vs buy-and-hold, final equity, max drawdown, fills, win
   rate, realised P&L, time invested; charts of price with buy/sell markers, a
   **state timeline** (the state each process was in on each bar, aligned with the
@@ -96,12 +110,12 @@ The **Backtest** tab runs the strategy on price data and shows the result.
 
 ### History from a data provider
 
-Choose **Data provider** as the source to backtest on a provider's real bars:
-any provider you added under Live > **Market data** (Twelve Data, Tradier or a
+Choose **Real history** as the prices to backtest on a provider's real bars:
+any provider you added under **Settings → Market data** (Twelve Data, Tradier or a
 mapping of your own, see [data-providers.md](data-providers.md)), with the keys
 you set for it there. Nothing is built in.
 
-* **Provider**, **Symbol** and **Bar size**: any size the provider serves or can
+* **Data from** (under More options), **Symbols** and **Bar size**: any size the provider serves or can
   build from one it serves (`1day`, `1h`, `15min`, `3min` from `1min`...). The
   bar size of the backtest is the provider's bar size.
 * **History**: a **date range** (From, and To or nothing for up to now) or the
@@ -247,7 +261,7 @@ symbols as `SPY 2025-02-21 500 call` rather than their OCC code.
 to try it with; its backtests are in
 [strategies/trend_spreads.md](strategies/trend_spreads.md).
 
-## AI tab
+## Assistant
 
 Once an [AI connection](inference.md) is set up (any provider whose mapping
 has a `chat` section), the tab can **generate** a strategy from a description,

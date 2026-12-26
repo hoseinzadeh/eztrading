@@ -2020,6 +2020,9 @@ impl Engine {
             let Some(ms) = inst.every_ms else { continue };
             let secs = ms / 1000.0;
             let (every, bar_text) = (ast::show_duration(secs), ast::show_duration(bar));
+            if inst.wakes_every_bar && (secs / bar - 1.0).abs() < 1e-3 {
+                continue; // once per bar either way
+            }
             if inst.wakes_every_bar {
                 notes.push(format!("process `{}` has `every {every}` and also `listen`s, so in a backtest it wakes on every bar ({bar_text}) and the interval makes no difference; remove the `listen` for the interval to apply", inst.name));
             } else if secs < bar * 0.999 {

@@ -82,8 +82,8 @@ You do these steps yourself; nothing here needs a password or token in a file.
    Studio open **Settings**:
    * **Brokerage accounts → tradier-sandbox**: type the token and the account number, save,
      then **Test**. The test only reads the account; it never places an order.
-   * **Import JSON** (at the top of Settings): pick `examples/data-providers/tradier.json`.
-     The `tradier` market-data provider then shows under **Live → Market data**; type the same
+   * **Import JSON** (in the Settings sidebar): pick `examples/data-providers/tradier.json`.
+     The `tradier` market-data provider then shows under **Settings → Market data**; type the same
      sandbox token as its key there and **Test** it.
 
 4. **Start a paper run.** Open **Paper**. The defaults are the trend rider on `SPY`, orders to

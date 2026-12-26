@@ -21,6 +21,10 @@ For each field, the first of these that is set wins:
 A field marked **restart** takes effect the next time Studio starts; the page says which
 sections are waiting for a restart. Everything else applies at once.
 
+The page has two groups. **Connections** holds what you connect: AI, market data, brokerage
+accounts, notifications and the database. **Studio** holds how Studio itself works, and rarely
+needs a change.
+
 ## Studio's own sections
 
 | Section | Fields (environment variable) |

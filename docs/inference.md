@@ -163,7 +163,7 @@ somewhere.
 
 ## The strategy-writing assistant
 
-The assistant in Studio's AI tab and the `ezt-agent` command use the same
+The assistant in Studio's Assistant tab and the `ezt-agent` command use the same
 connections. They need a mapping with a `chat` section (all the example ones have
 one), share the connection's key, address and rate and cost limits, and wait up
 to `rate_wait_secs` for a free slot when the per-minute limit is reached. The
@@ -193,7 +193,8 @@ The section lists:
   override, reasoning effort, timeouts, turns per task and size limits, with
   **Save**.
 * **Providers**: the mappings, with **Edit**, **Copy** and **Remove** (a
-  mapping in use can't be removed), **Add provider** and **Import JSON…**. The
+  mapping in use can't be removed) and **Add provider**, folded under
+  *Advanced*. **Import a connection file…** is next to the connections. The
   provider form has the name, address, path, key environment variable and
   description, and the whole mapping as JSON under *Advanced*.
 
@@ -203,7 +204,7 @@ The section lists:
 `DeepSeek` connection (model `deepseek-flash`, with daily limits and prices).
 It has no key in it.
 
-1. Under Providers, press **Import JSON…** and choose the file.
+1. In **Settings → AI**, press **Import a connection file…** and choose the file.
 2. The `DeepSeek` connection shows *not ready*: press **Edit** on it, paste
    your DeepSeek API key, press **Test**, then **Save**. On a server, the
    `DEEPSEEK_API_KEY` environment variable works too.

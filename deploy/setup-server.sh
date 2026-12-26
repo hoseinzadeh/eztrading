@@ -152,7 +152,7 @@ if [ "$CLUSTER" = 1 ]; then
     cat <<DONE
   3. Start the cluster: deploy from GitHub with "cluster" ticked
        (gh workflow run deploy.yml --ref main -f cluster=true)
-  4. In Studio: Live > Market data > Providers on: Cluster. Save the provider's API key, then
+  4. In Studio: Settings > Market data > Providers on: Cluster. Save the provider's API key, then
      "Use for bots" with the symbols to stream, then: sudo systemctl restart eztrading-cluster
   5. For real orders: add the account to /etc/eztrading/accounts.json and its credentials to
      /etc/eztrading/orders.env, then: sudo systemctl restart eztrading-orders (see docs/orders.md)

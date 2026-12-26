@@ -1,4 +1,4 @@
-// Notification channels, shown in the Live view. Uses the helpers of app.js ($, el, api, say,
+// Notification channels, shown in Settings. Uses the helpers of app.js ($, el, api, say,
 // choose).
 'use strict';
 
@@ -102,4 +102,3 @@ function notifyAdd() {
 }
 
 $('notify-add').addEventListener('click', notifyAdd);
-$('view-live').addEventListener('click', refreshNotify);

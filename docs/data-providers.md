@@ -53,8 +53,8 @@ of the cluster.
 
 To add a provider:
 
-* **Dashboard**: the Live view, under **Market data**: *Add* to write a mapping,
-  or *Import JSON* to paste or pick an import file (or one mapping, or a list).
+* **Dashboard**: **Settings → Market data**: *Write one by hand*, or *Import a
+  connection file* to paste or pick an import file (or one mapping, or a list).
 * **API**: `POST /api/data-providers/import` with an import file, one mapping or
   a list, or `PUT /api/data-providers/{name}`.
 * **Command line**: `ezt-db import examples/data-providers/tradier.json`.

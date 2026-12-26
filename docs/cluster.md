@@ -195,7 +195,7 @@ so a restart clears them.
 
 ### Data providers kept on the cluster
 
-With a srvman configured, the Live view's **Market data** list has a **Providers on** choice:
+With a srvman configured, **Settings → Market data** has a **Providers on** choice:
 *This computer* (Studio's own, the default) or *Cluster* (the cluster's database). Without the
 cluster, or if it can't be reached, this computer's are used.
 

@@ -50,7 +50,7 @@ up without it:
    cluster. It enables the cluster but doesn't start it.
 2. Deploy with *cluster* ticked (`gh workflow run deploy.yml --ref main -f cluster=true`). That
    starts the cluster on the release Studio runs.
-3. In Studio, *Live → Market data*, choose *Providers on: Cluster*, save the provider's API key, then
+3. In Studio, *Settings → Market data*, choose *Providers on: Cluster*, save the provider's API key, then
    *Use for bots* with the symbols the bots may trade, and `sudo systemctl restart eztrading-cluster`.
 4. Check: `systemctl status eztrading-cluster` and Studio's *Cluster* tab, which lists the data,
    code and job servers.
@@ -106,7 +106,7 @@ For cluster bots:
 
 ## Notifications
 
-Under *Live → Notifications*, each person adds their own channels: email (Resend, SendGrid), SMS
+Under *Settings → Notifications*, each person adds their own channels: email (Resend, SendGrid), SMS
 (Twilio), phone push (ntfy, Pushover), Slack, or any webhook, then presses **Test**. They are told
 about their own deployments only. Alerts of a few seconds go out as one message, with a limit per
 hour. The services are the presets in `examples/notifiers/`; secrets are encrypted with the master

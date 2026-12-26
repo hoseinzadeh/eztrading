@@ -44,7 +44,7 @@ the dashboard (`POST /api/brokers/import`), and add or edit Tradier accounts und
 Settings → **Brokerage accounts**, where the token can be typed in or given as
 `${TRADIER_TOKEN}`.
 
-Open **Live → Brokerage connections → tradier-sandbox → Test** (or **Test** on the
+Open **Live → Brokerage accounts → tradier-sandbox → Test** (or **Test** on the
 connection in Settings). The test only reads (balances, positions, open orders, a
 quote) and never places an order. Then deploy a strategy with *Orders go to:
 tradier-sandbox* and a broker price feed. The sandbox's market data is delayed, so

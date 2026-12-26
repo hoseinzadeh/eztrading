@@ -33,7 +33,7 @@ port = 2021
 user = "eztrading"
 exec = "/opt/eztrading/cluster-current/bin/datasrv"
 workspace = "/var/lib/eztrading/cluster/data"
-# What the data server streams until you pick a provider and symbols in Studio (Live > Market
+# What the data server streams until you pick a provider and symbols in Studio (Settings > Market
 # data > Providers on: Cluster > Use for bots), which is kept in the database and wins over these.
 # The provider's API key is saved there too, encrypted with the master key.
 symbols = ["AAPL", "MSFT"]

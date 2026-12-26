@@ -45,7 +45,7 @@ The import is saved, so later starts need no `--import`. `alpaca.json` brings th
 Alpaca mapping and an `alpaca-paper` connection; `/tmp/demo.json` adds `demo`,
 pointed at the local stand-in.
 
-Open **Live → Brokerage connections → Test**, deploy a strategy with *Orders go
+Open **Live → Brokerage accounts → Test**, deploy a strategy with *Orders go
 to: demo*, and move the market:
 
 ```sh
