@@ -45,9 +45,17 @@ impl BinOp {
     }
 }
 
+/// A number in the text of a strategy.
+#[derive(Debug, Clone, Copy)]
+pub struct Number {
+    pub value: f64,
+    /// It was written as a whole number: `390`, not `390.0`.
+    pub whole: bool,
+}
+
 #[derive(Debug, Clone)]
 pub enum Expr {
-    Num(f64),
+    Num(Number),
     Str(String),
     Ident(String),
     /// A duration in seconds (`2_days`, or a number followed by a unit).
@@ -226,7 +234,7 @@ pub fn expr(pair: Pair<Rule>) -> Expr {
 pub fn primary(p: Pair<Rule>) -> Expr {
     match p.as_rule() {
         Rule::atom => primary(p.into_inner().next().unwrap()),
-        Rule::num => p.as_str().parse().map(Expr::Num).unwrap_or(Expr::Unsupported("number".into())),
+        Rule::num => p.as_str().parse().map(|value| Expr::Num(Number { value, whole: !p.as_str().contains(['.', 'e', 'E']) })).unwrap_or(Expr::Unsupported("number".into())),
         Rule::duration => parse_duration_literal(p.as_str()),
         Rule::ident => Expr::Ident(p.as_str().trim().to_owned()),
         Rule::parn => expr(p.into_inner().next().unwrap()),
@@ -335,7 +343,7 @@ fn declarations(p: Pair<Rule>) -> Vec<Stmt> {
 /// Renders an expression back to SML-like text for diagrams and messages.
 pub fn show(e: &Expr) -> String {
     match e {
-        Expr::Num(n) => {
+        Expr::Num(Number { value: n, .. }) => {
             if n.fract() == 0.0 && n.abs() < 1e15 { format!("{}", *n as i64) } else { format!("{n}") }
         }
         Expr::Str(s) => format!("\"{s}\""),

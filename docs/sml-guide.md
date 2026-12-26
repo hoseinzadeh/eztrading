@@ -103,6 +103,7 @@ machine TrendWithStops {
 | Change over the last bar, in percent | `T.pct_change(1)` |
 | One line crossing another | `crosses_above(a, b)`, `crosses_below(a, b)` |
 | Buy an amount of money | `pos = account.buy(sym, invest / T.close);` |
+| Whole days in a bar count | `let day = div(bar, bars_per_day);` and `let into_day = bar % bars_per_day;` (`/` keeps the fraction) |
 | Buy whole shares only | `pos = account.buy(sym, floor(invest / T.close));` |
 | Sell everything held | `pos = account.sell(sym, pos.shares);` |
 | Buy with a limit order (Studio only) | `let o = account.buy_limit(sym, 5, T.close * 0.98);` |
@@ -123,6 +124,7 @@ simply false until then, so no extra check is needed.
 | Mistake | What happens | Do this |
 | --- | --- | --- |
 | `account.buy(sym, 1000)` to spend $1,000 | It buys 1,000 **shares** | Divide by the price |
+| `let day = bar / bars_per_day;` for a day number | `/` keeps the fraction, so 389 / 390 is 0.9974 (see below) | `div(bar, bars_per_day)` |
 | An order in a state whose `goto` has an `on` | It orders again on every bar | Give the order its own state |
 | No `every` and no `listen` | It never wakes up on a cluster | Add one |
 | A made-up function, such as `T.macd()` | The compiler **accepts** it, and the run stops with an error | Use only what this page or the reference lists, and run a test |
@@ -130,6 +132,26 @@ simply false until then, so no extra check is needed.
 | The words `and`, `or`, `not` | A syntax error | Use the symbols shown under the cheat sheet |
 | `5%` | A syntax error | `0.05` |
 | A missing `;` | A syntax error, often reported just after the spot | End every statement with `;` |
+
+### Dividing whole numbers
+
+`/` always gives the exact quotient, also when both sides are whole numbers.
+Code that expects whole days goes wrong without an error:
+
+```sml
+let bar_day = bar / bars_per_day;            // 389 / 390 = 0.9974
+let into_day = bar - bar_day * bars_per_day; // always 0
+```
+
+* `div(a, b)` divides whole numbers and drops the rest: `div(389, 390)` is `0`,
+  `div(7, 2)` is `3` and `div(-7, 2)` is `-3` (toward zero).
+* `a % b` is what is left over: `389 % 390` is `389`, `-7 % 2` is `-1`.
+* `floor(a / b)` rounds down: `floor(7 / 2)` is `3`, `floor(-7 / 2)` is `-4`.
+
+So the lines above are `let bar_day = div(bar, bars_per_day);` and
+`let into_day = bar % bars_per_day;`. The checker warns when the result of
+dividing two whole numbers is stored as it is. If you do want the fraction, say
+so: `let share: float = wins / trades;`.
 
 ## Check it, then test it
 

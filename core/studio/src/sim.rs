@@ -479,7 +479,7 @@ impl<'a> Interp<'a> {
             return self.err("step limit exceeded (runaway loop?)");
         }
         Ok(match e {
-            Expr::Num(n) => Value::Num(*n),
+            Expr::Num(n) => Value::Num(n.value),
             Expr::Str(s) => Value::Str(s.clone()),
             Expr::Dur(d) => Value::Dur(*d),
             Expr::Ident(name) => self.lookup(env, name)?,

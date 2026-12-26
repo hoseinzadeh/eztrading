@@ -133,6 +133,8 @@ In Studio, `transient` changes nothing: a restarted live deployment replays its 
 * Operators: `+ - * / % << >> & ^ | == != < <= > >= && ||`, unary `! -`,
   conditional `a ? b : c`, member access `.`, scope `::`, indexing `[ ]`
   (`Tickers[sym]`, `ticker[-1 day]` for history).
+* `/` always keeps the fraction, also between whole numbers: `7 / 2` is `3.5`.
+  See [Division](#division).
 * `let x: float = 1.0;` `let y = 2;` `static n = 0;` `const k = 3;`
 * `if cond { ... } else if other { ... } else { ... }`, `while cond { ... }`, `loop { ... }`,
   `for i in 0..5 { ... }` (`0..=5` includes the end), `for x in list { ... }`.
@@ -140,6 +142,36 @@ In Studio, `transient` changes nothing: a restarted live deployment replays its 
   are errors outside a loop.
 * `return expr;` inside events and functions.
 * List literals use braces: `{1, 2, 3}`, `{"buy", "hold", "sell"}`.
+
+### Division
+
+SML has one kind of number, so `/` never rounds. Pick the one that says what
+you mean:
+
+| | `7, 2` | `-7, 2` | `6, 3` | |
+|---|---|---|---|---|
+| `a / b` | `3.5` | `-3.5` | `2` | the exact quotient, with its fraction |
+| `floor(a / b)` | `3` | `-4` | `2` | rounded down |
+| `div(a, b)` | `3` | `-3` | `2` | whole-number division, rounded toward zero |
+| `a % b` | `1` | `-1` | `0` | what is left over; it has the sign of `a` |
+
+`div` and `%` belong together: `div(a, b) * b + a % b` is always `a`. For
+negative numbers `floor(a / b)` is the one below. All of them stop the run with
+"division by zero" when `b` is 0.
+
+Splitting a bar count into days shows why it matters:
+
+```sml
+let bar_day = bar / bars_per_day;            // wrong: 389 / 390 is 0.9974, not 0
+let into_day = bar - bar_day * bars_per_day; // so this is always 0
+
+let bar_day = div(bar, bars_per_day);        // right: 0 for bars 0 to 389, then 1
+let into_day = bar % bars_per_day;           // 389 on the last bar of the day
+```
+
+The checker gives a warning when two whole numbers are divided and the result
+is stored. Where the fraction is what you want, declare the variable as one:
+`let share: float = wins / trades;`.
 
 ## Functions
 
@@ -183,7 +215,8 @@ Differences that remain in the compiled engine:
   `cash()` and positions are not kept up to date.
 
 **Math:** `abs`, `sign`, `sqrt`, `pow(x, y)`, `exp`, `ln` (also `log`),
-`log10`, `floor`, `ceil`, `round(x)` or `round(x, digits)`, `clamp(x, lo, hi)`,
+`log10`, `floor`, `ceil`, `round(x)` or `round(x, digits)`, `div(a, b)`
+(whole-number [division](#division)), `clamp(x, lo, hi)`,
 `is_nan`, and `min`, `max`, `sum`, `mean` over several numbers or one list.
 
 **Text:** `"a" + "b"` joins, `==` and `<` compare. `str(x)` and `num("1.5")`
