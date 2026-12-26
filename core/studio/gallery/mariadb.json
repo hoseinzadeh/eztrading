@@ -2,6 +2,7 @@
   "id": "mariadb",
   "group": "database",
   "name": "MariaDB",
+  "logo": "mariadb.svg",
   "about": "Your own server",
   "page": {
     "label": "Open MariaDB's download page",

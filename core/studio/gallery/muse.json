@@ -2,6 +2,7 @@
   "id": "muse",
   "group": "ai",
   "name": "Muse",
+  "logo": "meta.svg",
   "about": "By Meta",
   "page": {
     "label": "Open Meta's developer page",

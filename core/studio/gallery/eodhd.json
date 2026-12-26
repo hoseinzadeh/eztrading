@@ -2,6 +2,7 @@
   "id": "eodhd",
   "group": "data",
   "name": "EODHD",
+  "logo": "eodhd.png",
   "about": "Stocks on exchanges worldwide",
   "page": {
     "label": "Open EODHD's dashboard",

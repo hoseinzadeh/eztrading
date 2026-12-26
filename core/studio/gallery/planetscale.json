@@ -2,6 +2,7 @@
   "id": "planetscale",
   "group": "database",
   "name": "PlanetScale",
+  "logo": "planetscale.svg",
   "about": "Hosted MySQL",
   "page": {
     "label": "Open PlanetScale",

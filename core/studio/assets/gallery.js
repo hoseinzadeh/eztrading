@@ -35,6 +35,18 @@ function galleryExisting(entry) {
   return s && s.connections.find((c) => c.name === name);
 }
 
+/** A service's logo in a square tile, or its first letter if there is no logo. */
+function serviceMark(name, logo) {
+  const mark = logo
+    ? el('span', { className: 'svc-logo' }, el('img', { src: '/gallery/' + logo, alt: '' }))
+    : el('span', { className: 'svc-letter', textContent: name[0] });
+  mark.setAttribute('aria-hidden', 'true');
+  return mark;
+}
+
+/** The line that goes with every list of logos. */
+const ownersNote = () => el('p', { className: 'hint svc-owners', textContent: 'Names and logos belong to their owners. EZTrading is not affiliated with them or endorsed by them.' });
+
 /** A button for each service of a group. A long list starts with its first few. */
 function galleryButtons(group) {
   const grid = el('div', { className: 'svc-grid' });
@@ -42,11 +54,7 @@ function galleryButtons(group) {
   // One more button than fits is no longer than the "Show all" that would stand for it.
   const long = entries.length > GALLERY_FIRST + 2;
   entries.forEach((entry, n) => {
-    const mark = entry.logo
-      ? el('span', { className: 'svc-logo' }, el('img', { src: '/gallery/' + entry.logo, alt: '' }))
-      : el('span', { className: 'svc-letter', textContent: entry.name[0] });
-    mark.setAttribute('aria-hidden', 'true');
-    const b = el('button', { type: 'button', className: 'svc' }, mark,
+    const b = el('button', { type: 'button', className: 'svc' }, serviceMark(entry.name, entry.logo),
       el('span', { className: 'svc-name' }, el('b', { textContent: entry.name }), el('small', { textContent: entry.about })));
     const existing = galleryExisting(entry);
     if (existing) b.append(existing.ready === false ? el('span', { className: 'badge', textContent: 'needs a key' }) : el('span', { className: 'badge set', textContent: 'added' }));
@@ -57,7 +65,7 @@ function galleryButtons(group) {
     b.hidden = long && !gallery.all && n >= GALLERY_FIRST;
     grid.append(b);
   });
-  if (!long || gallery.all) return grid;
+  if (!long || gallery.all) return el('div', {}, grid, ownersNote());
   const more = el('button', { type: 'button', className: 'btn svc-all', textContent: `Show all ${entries.length}` });
   more.addEventListener('click', () => {
     gallery.all = true;
@@ -66,7 +74,7 @@ function galleryButtons(group) {
     more.remove();
     hidden[0].focus();
   });
-  return el('div', {}, grid, more);
+  return el('div', {}, grid, more, ownersNote());
 }
 
 function sameJson(a, b) {

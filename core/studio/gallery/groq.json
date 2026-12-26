@@ -2,6 +2,7 @@
   "id": "groq",
   "group": "ai",
   "name": "Groq",
+  "logo": "groq.png",
   "about": "Open models, fast",
   "page": {
     "label": "Open Groq's keys page",

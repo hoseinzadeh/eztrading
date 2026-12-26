@@ -543,7 +543,9 @@ td[colspan] { text-align: left; }
 .menu { position: relative; }
 .menu > summary { list-style: none; cursor: pointer; user-select: none; }
 .menu > summary::-webkit-details-marker { display: none; }
-.menu > summary.view::after { content: ' ▾'; font-size: 10px; }
+/* A button centres its text by itself; a summary has to be told. */
+.menu > summary.view, .menu > summary.btn { display: flex; align-items: center; justify-content: center; }
+.menu > summary.view::after { content: '▾'; margin-left: 4px; font-size: 10px; }
 .menu-items { position: absolute; top: calc(100% + 6px); left: 0; z-index: 30; min-width: 230px; background: var(--panel-2); border: 1px solid #453a32; border-radius: var(--radius); padding: 4px; box-shadow: 0 10px 30px rgba(0, 0, 0, .5); }
 .menu.right .menu-items { left: auto; right: 0; }
 .menu-item { display: block; width: 100%; text-align: left; background: none; border: 0; color: var(--text); font: inherit; padding: 7px 10px; border-radius: 6px; cursor: pointer; }
@@ -575,12 +577,15 @@ td[colspan] { text-align: left; }
 .svc[hidden] { display: none; }
 .svc:hover, .svc:focus-visible { border-color: var(--accent); background: var(--panel-2); }
 .svc:disabled { opacity: .6; cursor: progress; }
-.svc-logo { flex: none; display: grid; place-items: center; min-width: 40px; height: 40px; padding: 6px; border-radius: 8px; background: #fff; }
-.svc-logo img { display: block; height: 28px; width: auto; }
-.svc-letter { flex: none; width: 40px; height: 40px; line-height: 40px; text-align: center; border-radius: 8px; background: var(--panel-2); border: 1px solid var(--line); color: var(--text); font-size: 17px; font-weight: 600; }
+.svc-logo, .svc-letter { flex: none; box-sizing: border-box; width: 40px; height: 40px; }
+.svc-logo { padding: 5px; border-radius: 8px; background: #fff; }
+/* A logo of any shape is shown whole inside the same square, in its own proportions. */
+.svc-logo img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.svc-letter { line-height: 38px; text-align: center; border-radius: 8px; background: var(--panel-2); border: 1px solid var(--line); color: var(--text); font-size: 17px; font-weight: 600; }
 .svc-name { flex: 1; min-width: 0; }
 .svc-name b { display: block; font-size: 14px; }
 .svc-name small { display: block; color: var(--muted); font-size: 11.5px; }
+.svc-owners { margin: 8px 0 12px; }
 .other-ways { align-items: center; margin-top: 4px; }
 .guide { margin: 8px 0 14px; padding: 12px 14px; background: var(--panel-2); border: 1px solid var(--line); border-radius: var(--radius); }
 .guide ol, .guide ul { margin: 0 0 10px; padding-left: 20px; display: grid; gap: 6px; line-height: 1.45; }
@@ -600,6 +605,9 @@ td[colspan] { text-align: left; }
 .guide p { margin: 0 0 10px; }
 .ai-app-address { display: flex; gap: 8px; margin-bottom: 10px; }
 .ai-app-address input { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.guide .ai-app-list { list-style: none; padding: 0; gap: 10px; }
+.ai-app-list li { display: flex; align-items: center; gap: 12px; }
+.ai-app-list li > div { flex: 1; min-width: 0; }
 .ai-app-command { display: block; margin-top: 4px; font-size: 11.5px; overflow-wrap: anywhere; user-select: all; }
 .connect-box { width: min(440px, 92vw); }
 #cn-ask { display: grid; gap: 10px; }

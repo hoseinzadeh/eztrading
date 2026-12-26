@@ -2,6 +2,7 @@
   "id": "alpaca",
   "group": "broker",
   "name": "Alpaca",
+  "logo": "alpaca.png",
   "about": "US stocks",
   "page": {
     "label": "Open Alpaca's dashboard",

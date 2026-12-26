@@ -2,6 +2,7 @@
   "id": "kimi",
   "group": "ai",
   "name": "Kimi",
+  "logo": "kimi.png",
   "about": "By Moonshot AI",
   "page": {
     "label": "Open Kimi's keys page",

@@ -2,6 +2,7 @@
   "id": "openai",
   "group": "ai",
   "name": "OpenAI",
+  "logo": "openai.svg",
   "about": "GPT models",
   "page": {
     "label": "Open OpenAI's keys page",

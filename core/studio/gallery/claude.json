@@ -2,6 +2,7 @@
   "id": "claude",
   "group": "ai",
   "name": "Claude",
+  "logo": "claude.svg",
   "about": "By Anthropic",
   "page": {
     "label": "Open Anthropic's keys page",

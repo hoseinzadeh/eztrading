@@ -2,6 +2,7 @@
   "id": "alpaca-data",
   "group": "data",
   "name": "Alpaca",
+  "logo": "alpaca.png",
   "about": "US stocks, with a live stream",
   "page": {
     "label": "Open Alpaca's dashboard",

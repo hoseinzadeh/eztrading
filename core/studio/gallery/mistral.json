@@ -2,6 +2,7 @@
   "id": "mistral",
   "group": "ai",
   "name": "Mistral",
+  "logo": "mistral.png",
   "about": "By Mistral AI",
   "page": {
     "label": "Open Mistral's keys page",

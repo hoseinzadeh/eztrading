@@ -2,6 +2,7 @@
   "id": "qwen",
   "group": "ai",
   "name": "Qwen",
+  "logo": "qwen.jpg",
   "about": "By Alibaba",
   "page": {
     "label": "Open Model Studio's keys page",

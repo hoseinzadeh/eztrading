@@ -409,8 +409,10 @@ saves the key and tests it, and Coinbase and Binance.US need no key.
 * Pressing the button of a service you already connected opens your connection,
   with its saved key left alone.
 * A long list shows its first eight buttons, and **Show all** the rest.
-* A service shows its logo only where its owner's brand rules allow this use
-  (`core/studio/gallery/logos/README.md`); the others show their name.
+* The logos are the owners' own files, unaltered. Names and logos belong to their
+  owners, and EZTrading is not affiliated with them or endorsed by them.
+  `core/studio/gallery/logos/README.md` says where each came from and what its
+  owner asks. A service without a logo there shows its first letter.
 
 To add a service, write its setup file and its steps, and list both in `ENTRIES`
 in `core/studio/src/gallery.rs`. The tests there check every entry.

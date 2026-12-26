@@ -62,13 +62,50 @@ const ENTRIES: &[Entry] = &[
     entry!("planetscale", "connections/planetscale.json"),
 ];
 
-/// The services' own logo files, where their brand rules allow this use (see
-/// `gallery/logos/README.md`). A service without one is shown by its name.
-const LOGOS: &[(&str, &[u8])] = &[
-    ("neon.png", include_bytes!("../gallery/logos/neon.png")),
-    ("openrouter.png", include_bytes!("../gallery/logos/openrouter.png")),
-    ("supabase.png", include_bytes!("../gallery/logos/supabase.png")),
-    ("tradier.png", include_bytes!("../gallery/logos/tradier.png")),
+macro_rules! logos {
+    ($($file:literal),* $(,)?) => {
+        &[$(($file, include_bytes!(concat!("../gallery/logos/", $file)))),*]
+    };
+}
+
+/// The services' own logo files, unaltered (see `gallery/logos/README.md` for where each comes
+/// from and what its owner asks). A guide names its file as `logo`; one without is shown by its
+/// first letter.
+const LOGOS: &[(&str, &[u8])] = logos![
+    "alpaca.png",
+    "amazon-rds.png",
+    "cerebras.jpg",
+    "claude.svg",
+    "coinbase.svg",
+    "cursor.svg",
+    "deepseek.svg",
+    "digitalocean.svg",
+    "eodhd.png",
+    "fireworks.svg",
+    "gemini.svg",
+    "glm.svg",
+    "google-cloud-sql.svg",
+    "groq.png",
+    "huggingface.svg",
+    "kimi.png",
+    "mariadb.svg",
+    "massive.svg",
+    "meta.svg",
+    "minimax.svg",
+    "mistral.png",
+    "mysql.png",
+    "neon.png",
+    "ollama.svg",
+    "openai.svg",
+    "openrouter.png",
+    "planetscale.svg",
+    "postgresql.png",
+    "qwen.jpg",
+    "sqlite.svg",
+    "supabase.png",
+    "together.svg",
+    "tradier.png",
+    "twelvedata.png",
 ];
 
 /// Every entry: its guide, with its setup file under `setup`.
@@ -85,8 +122,15 @@ pub fn catalog() -> Value {
     json!({ "entries": entries })
 }
 
-pub fn logo(name: &str) -> Option<&'static [u8]> {
-    LOGOS.iter().find(|(n, _)| *n == name).map(|(_, bytes)| *bytes)
+/// A logo file and its content type.
+pub fn logo(name: &str) -> Option<(&'static str, &'static [u8])> {
+    let (name, bytes) = LOGOS.iter().find(|(n, _)| *n == name)?;
+    let kind = match name.rsplit('.').next() {
+        Some("svg") => "image/svg+xml",
+        Some("jpg") => "image/jpeg",
+        _ => "image/png",
+    };
+    Some((kind, bytes))
 }
 
 #[cfg(test)]
@@ -115,11 +159,31 @@ mod tests {
                 assert!(page["url"].as_str().unwrap().starts_with("https://") && !page["label"].as_str().unwrap().is_empty(), "{id}");
             }
             if let Some(l) = e.get("logo") {
-                assert!(logo(l.as_str().unwrap()).unwrap().starts_with(b"\x89PNG"), "{id}");
+                assert!(logo(l.as_str().unwrap()).is_some(), "{id}");
             }
         }
-        for (name, _) in LOGOS {
-            assert!(entries().iter().any(|e| e["logo"] == *name), "{name} is not used");
+    }
+
+    #[test]
+    fn every_logo_is_a_picture_that_is_used() {
+        let app = include_str!("../assets/app.js");
+        let readme = include_str!("../gallery/logos/README.md");
+        for (name, bytes) in LOGOS {
+            let (kind, _) = logo(name).unwrap();
+            let is_kind = match kind {
+                "image/png" => bytes.starts_with(b"\x89PNG"),
+                "image/jpeg" => bytes.starts_with(b"\xff\xd8\xff"),
+                _ => {
+                    let svg = std::str::from_utf8(bytes).unwrap().to_lowercase();
+                    // Nothing that runs, and nothing fetched from elsewhere.
+                    assert!(["<script", "<foreignobject", "onload=", "href=\"http", "url(http", "@import"].iter().all(|s| !svg.contains(s)), "{name}");
+                    svg.contains("<svg") && svg.trim_end().ends_with("</svg>")
+                }
+            };
+            assert!(is_kind, "{name} is not {kind}");
+            // The list of AI apps in Settings names a few that have no button.
+            assert!(entries().iter().any(|e| e["logo"] == *name) || app.contains(&format!("'{name}'")), "{name} is not used");
+            assert!(readme.contains(&format!("`{name}`")), "{name} has no source in the README");
         }
         assert!(logo("../claude.json").is_none());
     }

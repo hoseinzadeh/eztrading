@@ -2,6 +2,7 @@
   "id": "twelvedata",
   "group": "data",
   "name": "Twelve Data",
+  "logo": "twelvedata.png",
   "about": "Stocks, forex and crypto",
   "page": {
     "label": "Open Twelve Data's API keys page",

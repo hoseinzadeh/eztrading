@@ -2,6 +2,7 @@
   "id": "together",
   "group": "ai",
   "name": "Together AI",
+  "logo": "together.svg",
   "about": "Open models",
   "page": {
     "label": "Open Together AI's keys page",

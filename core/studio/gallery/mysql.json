@@ -2,6 +2,7 @@
   "id": "mysql",
   "group": "database",
   "name": "MySQL",
+  "logo": "mysql.png",
   "about": "Your own server",
   "page": {
     "label": "Open MySQL's download page",
