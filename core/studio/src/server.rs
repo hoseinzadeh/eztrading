@@ -893,7 +893,11 @@ fn backtest_value(st: &AppState, req: BacktestReq) -> Value {
                 b.warnings.push(format!("{dropped} bar(s) were left out because not every symbol has a price at that time"));
             }
             // A saved test holds one price series, so there is none to capture from several.
-            let golden = single.then(|| testing::golden("captured from backtest", &symbol, prices, req.params.clone(), req.machine.clone(), &b));
+            let golden = single.then(|| {
+                let mut t = testing::golden("captured from backtest", &symbol, prices, req.params.clone(), req.machine.clone(), &b);
+                (t.fee_bps, t.slippage_bps) = (cfg.fee_bps, cfg.slippage_bps);
+                t
+            });
             let mut out = json!({ "ok": true, "backtest": b, "golden": golden });
             if !data_info.is_null() {
                 out["data"] = data_info;

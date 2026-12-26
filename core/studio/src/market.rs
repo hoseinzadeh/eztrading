@@ -356,6 +356,34 @@ pub fn parse_iso_timestamp(label: &str) -> Option<i64> {
     Some(days * 86_400 + hh * 3600 + mm * 60 + ss)
 }
 
+/// Reads the time of a bar as people write it and gives its Unix time and label: a date
+/// (`2026-12-14`) or a date and time with its zone (`2026-12-14T20:59:00Z`,
+/// `2026-12-14T15:59-05:00`). The label of a time is always in UTC.
+pub fn parse_time(text: &str) -> Result<(i64, String), String> {
+    let t = text.trim();
+    let wrong = || format!("`{text}` is not a time; write a date such as 2026-12-14, or a date and time such as 2026-12-14T20:59:00Z");
+    if t.len() == 10 {
+        let secs = parse_iso_timestamp(&format!("{t}T00:00:00Z")).filter(|s| iso_timestamp(*s).starts_with(t)).ok_or_else(wrong)?;
+        return Ok((secs, t.to_owned()));
+    }
+    let (date, rest) = (t.get(..10).ok_or_else(wrong)?, t.get(11..).ok_or_else(wrong)?);
+    let at = rest.find(['Z', 'z', '+', '-']).ok_or_else(|| format!("`{text}` does not say its time zone; end it with Z for UTC, or with an offset such as -05:00"))?;
+    let (clock, zone) = rest.split_at(at);
+    let clock = if clock.len() == 5 { format!("{clock}:00") } else { clock.to_owned() };
+    let local = format!("{date}T{clock}Z");
+    let secs = parse_iso_timestamp(&local).filter(|s| local.len() == 20 && iso_timestamp(*s) == local).ok_or_else(wrong)?;
+    let offset = match zone {
+        "Z" | "z" => 0,
+        z => {
+            let (h, m) = z[1..].split_once(':').ok_or_else(wrong)?;
+            let n = |s: &str, max: i64| (s.len() == 2).then(|| s.parse::<i64>().ok()).flatten().filter(|n| (0..=max).contains(n)).ok_or_else(wrong);
+            (n(h, 14)? * 3600 + n(m, 59)? * 60) * if z.starts_with('-') { -1 } else { 1 }
+        }
+    };
+    let secs = secs - offset;
+    Ok((secs, iso_timestamp(secs)))
+}
+
 /// Like `iso_timestamp`, with milliseconds (`2026-12-09T07:00:04.123Z`): labels for steps that
 /// run on each price as it arrives.
 pub fn iso_timestamp_ms(unix_ms: i64) -> String {
@@ -366,6 +394,19 @@ pub fn iso_timestamp_ms(unix_ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn times_are_read_with_their_zone() {
+        let label = |t: &str| parse_time(t).unwrap().1;
+        assert_eq!(label("2026-12-14"), "2026-12-14");
+        assert_eq!(label("2026-12-14T20:59:00Z"), "2026-12-14T20:59:00Z");
+        assert_eq!(label("2026-12-14 15:59-05:00"), "2026-12-14T20:59:00Z");
+        assert_eq!(label("2026-12-14T23:30:15+05:30"), "2026-12-14T18:00:15Z");
+        assert!(parse_time("2026-12-14T20:59:00").unwrap_err().contains("time zone"));
+        for bad in ["", "x", "tomorrow at noon", "2026-02-30", "2026-13-01", "2026-12-14T25:00:00Z", "2026-12-14T20:59:00+5", "2026-12-14T20:59:00.5Z", "2026-12-14T20h59Z", "\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}"] {
+            assert!(parse_time(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn iso_labels_read_back_to_the_same_time() {
