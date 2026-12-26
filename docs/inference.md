@@ -168,6 +168,20 @@ and in `chat.body`. A key whose value is a field with no value (optional, no
 default, left empty) is left out of the request. Every field must be used
 somewhere.
 
+### Models that want their thinking back
+
+Some models that think (Kimi, GLM and others) want the text of their thinking
+back with the next request while they work with tools, and may fail or do worse
+without it. In a mapping with `"format": "openai"`, `chat.send_back` names the fields of the
+reply's message to return unchanged:
+
+```json
+"chat": { "format": "openai", "send_back": ["reasoning_content"] }
+```
+
+It is never shown as part of the answer. The other two formats return
+everything already.
+
 ## The strategy-writing assistant
 
 The assistant in Studio's Assistant tab and the `ezt-agent` command use the same
@@ -189,7 +203,7 @@ account kept as files before are moved in when it is opened (the files are
 kept as `*.moved`), and removing an account removes its connections and keys.
 The section lists:
 
-* **Service buttons**: Claude, OpenAI, Gemini, DeepSeek and others. A press
+* **Service buttons**: Claude, OpenAI, Gemini, Muse, DeepSeek and thirteen more. A press
   opens the connection form with that service's setup and short steps; nothing
   is saved until you press **Save**. See
   [One-click services](studio.md#one-click-services).

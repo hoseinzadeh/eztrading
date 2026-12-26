@@ -1,4 +1,4 @@
-# Use EZTrading from Claude, ChatGPT and other AI apps
+# Use EZTrading from Claude, ChatGPT, Muse and other AI apps
 
 An AI app you already use can work in your Studio: you say what you want, and it writes the
 strategy, checks it with the real compiler, tests and backtests it, and runs it as a practice bot.
@@ -7,20 +7,35 @@ with its maker; no API key is involved.
 
 ## Connect an app
 
-1. In Studio, open **Settings**, **AI**, **Use EZTrading from Claude or ChatGPT**, and copy the
-   address. It is Studio's own address with `/mcp` at the end.
+1. In Studio, open **Settings**, **AI**, **Use EZTrading from Claude, ChatGPT, Muse and other
+   AI apps**, and copy the address. It is Studio's own address with `/mcp` at the end.
 2. Give it to the app:
    * **Claude**: open <https://claude.ai/customize/connectors>, choose **Add**, then **Add custom
      connector**, and paste the address.
    * **ChatGPT**: open <https://chatgpt.com/plugins>, choose **+**, then **Add custom MCP server**,
      paste the address and pick **OAuth**.
+   * **Muse** (Meta): open **Settings**, then **Connectors**, add a custom connector and paste the
+     address.
+   * **Gemini**: open <https://gemini.google.com/apps>, find **Custom apps**, choose **Add a custom
+     app** and paste the address.
+   * **Grok**: open <https://grok.com/connectors>, choose **New Connector**, then **Custom**, and paste
+     the address.
+   * **Mistral**: open **Connectors**, choose **Add Connector**, then **Custom MCP Connector**, name it
+     `eztrading` and paste the address.
+   * **Perplexity**: open **Plugins**, choose **Add custom**, then **Add MCP connector**, then
+     **Remote**, and paste the address.
    * **Claude Code**: `claude mcp add --transport http eztrading <address>`, then `/mcp` to sign in.
+   * **Codex**: `codex mcp add eztrading --url <address>`, then `codex mcp login eztrading`.
+   * **Gemini CLI**: `gemini mcp add --transport http eztrading <address>`, then `/mcp auth eztrading`.
+   * **Cursor**: put `{"mcpServers": {"eztrading": {"url": "<address>"}}}` in `~/.cursor/mcp.json`.
+   * **VS Code**: run the command **MCP: Add Server**, choose **HTTP** and paste the address.
    * Any other app that takes a remote MCP server ("Streamable HTTP") with OAuth.
 3. The app opens Studio. Sign in, check which site you will go back to, and allow it.
 
-Claude and ChatGPT in the browser connect from their makers' servers, so they need a Studio with a
-public `https` address ([deploy.md](deploy.md)). A Studio on your own computer works with apps on
-that computer.
+Claude, ChatGPT, Muse and the other apps on the web connect from their makers' servers, so they need
+a Studio with a public `https` address ([deploy.md](deploy.md)). A Studio on your own computer works
+with apps on that computer. Which apps take a connector of your own depends on your plan and country:
+Muse and Gemini, for example, offered it only in some countries in December 2026.
 
 Then ask for something: *"Write an EZTrading strategy that buys SPY when it crosses above its
 50-day average, backtest it over the last two years, and start it as a practice bot."*
@@ -63,7 +78,8 @@ OAuth 2.1 as the MCP authorization specification describes it, for apps without 
   `/.well-known/oauth-protected-resource/mcp`, which names Studio itself as the sign-in server
   (`/.well-known/oauth-authorization-server`).
 * The app registers at `/connect/register`. Its return addresses must be `https`, or `http` on
-  `localhost`, where the port may change.
+  `localhost`, where the port may change. Cursor's own `cursor://` address is the one exception. An
+  app that lists several gets only the usable ones.
 * `/connect` is the page you allow it on. It needs your Studio session, shows the site you go back
   to, and hands the app a code that works once, for five minutes, with the app's PKCE proof (S256).
 * `/connect/token` gives an access token for one hour and a renewal token that changes each time. A
@@ -72,6 +88,7 @@ OAuth 2.1 as the MCP authorization specification describes it, for apps without 
   `/mcp`. Only hashes of the tokens are kept.
 
 Permissions (scopes): `strategies`, and `practice-bots` for `start_bot` and `control_bot`.
+An app that asks for neither by name leaves the choice to you on the page.
 
 A Studio started with `--no-login` has no accounts, so `/mcp` needs no sign-in there: like the rest
 of such a Studio, it is open to every program on the computer.
@@ -79,5 +96,6 @@ of such a Studio, it is open to every program on the computer.
 ## What was tested
 
 The whole sign-in and every tool in automated tests, and end to end against a running Studio with
-the official MCP Python SDK as the app. Claude and ChatGPT themselves have **not** been tried: they
-need a public address.
+the official MCP Python SDK as the app. The way Cursor registers and the permission Muse asks
+for are imitated in the tests. None of the apps above has been tried itself: the steps come from
+their makers' help pages and, for Muse, partly from another company's guide, and they may change.
