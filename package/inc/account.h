@@ -88,6 +88,10 @@ public:
     Position &buy(const Symbol &sym, float shares, Worker *job);
     Position &buy(const Symbol &sym, float shares, float &purchased, Worker *job);
     Position &sell(const Symbol &sym, float shares, Worker *job);
+    // With the reason of the order, `account.sell(sym, n, "stop loss")`: Studio's results add up
+    // the sales by reason; here it changes nothing.
+    Position &buy(const Symbol &sym, float shares, const std::string &, Worker *job) { return buy(sym, shares, job); }
+    Position &sell(const Symbol &sym, float shares, const std::string &, Worker *job) { return sell(sym, shares, job); }
     Position &position(const Symbol &sym);
 };
 

@@ -48,9 +48,17 @@ Then ask for something: *"Write an EZTrading strategy that buys SPY when it cros
 | `list_strategies`, `read_strategy` | Your strategies and their tests |
 | `write_strategy` | Saves one and checks it. Writes over an existing file only when told to replace it |
 | `check_strategy`, `run_tests`, `backtest` | The same checks, tests and backtests as on the page |
+| `read_backtest` | Every trade, log line, day and bar of a backtest the app ran, page by page |
 | `list_data_providers` | The names of the market-data providers you set up |
 | `list_bots`, `get_bot` | How your bots are doing, what they hold and their latest trades |
 | `start_bot`, `control_bot` | Starts, pauses, resumes and stops **practice bots**, if you allowed that |
+
+`backtest` answers with a short summary: the statistics, the best and worst day, the longest time
+something was held, the totals per [reason](sml-guide.md#cheat-sheet) of a sale, and the first and last
+trades. It also gives a `run`, with which `read_backtest` reads the rest. Runs are files in your own
+workspace, so no other account can read them. They are removed after 48 hours, and earlier if there
+are more than 30 or they take more than 50 MiB; change these numbers in **Settings → Limits**. Expired
+runs can't be read; their files go when the next run is made or read, or when Studio starts.
 
 What it cannot do, whatever it asks for:
 

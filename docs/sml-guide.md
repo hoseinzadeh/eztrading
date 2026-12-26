@@ -118,6 +118,7 @@ machine TrendWithStops {
 | Whole days in a bar count | `let day = div(bar, bars_per_day);` and `let into_day = bar % bars_per_day;` (`/` keeps the fraction) |
 | Buy whole shares only | `pos = account.buy(sym, floor(invest / T.close));` |
 | Sell everything held | `pos = account.sell(sym, pos.shares);` |
+| Say why, to see totals per reason | `pos = account.sell(sym, pos.shares, "stop loss");` |
 | Buy with a limit order (Studio only) | `let o = account.buy_limit(sym, 5, T.close * 0.98);` |
 | Sell short (Studio's simulated account only) | `pos = account.short(sym, 5);` |
 | Act once on entering a state | `state LONG: goto SELL on ... { on enter { pos = account.buy(sym, 5); } }` |

@@ -71,6 +71,10 @@ On the account (`account` in the examples, the `SandBox` parameter):
 | `order.status()` | `open`, `partially_filled`, `filled`, `canceled`, `rejected` or `expired`. |
 | `order.is_open()`, `is_filled()`, `filled()`, `price()`, `remaining()`, `cancel()` | Inspect or cancel. |
 
+Every call that places an order also takes a **reason** as its last argument, such as
+`account.sell(sym, shares, "stop loss")`. It changes nothing about the order and is not sent to the
+brokerage. Trades show it, and a backtest adds up the sales [by reason](studio.md#days-holdings-and-reasons).
+
 Order state is refreshed **at the start of each wake-up**, so a strategy sees a
 fill on the next bar after it happens. See [`examples/bracket.sm`](../examples/bracket.sm)
 for a limit entry with a stop-loss and a profit target.

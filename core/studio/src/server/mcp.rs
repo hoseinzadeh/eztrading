@@ -23,6 +23,9 @@ const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-0
 /// Trades, log lines and the like shown from each end of a long list.
 const SHOWN: usize = 15;
 
+/// The lists of a kept run that can be read whole.
+const RUN_PARTS: &[&str] = &["trades", "log", "equity", "days", "warnings"];
+
 const INVALID_REQUEST: i64 = -32600;
 const NO_SUCH_METHOD: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
@@ -145,7 +148,7 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "backtest",
         title: "Backtest a strategy",
-        about: "Runs a strategy over past or generated prices with simulated money and gives its results, beside simply buying and holding. A good result on generated prices says nothing about real markets, and past results do not promise future ones: say so when you report them. A strategy's own AI calls use their fallback answers.",
+        about: "Runs a strategy over past or generated prices with simulated money and gives its results, beside simply buying and holding, with a `run` to read all its trades and log lines with read_backtest. A good result on generated prices says nothing about real markets, and past results do not promise future ones: say so when you report them. A strategy's own AI calls use their fallback answers.",
         effect: Effect::Reads,
         bots: false,
         input: || {
@@ -159,6 +162,22 @@ const TOOLS: &[Tool] = &[
             )
         },
         required: &[],
+    },
+    Tool {
+        name: "read_backtest",
+        title: "Read all of a backtest",
+        about: "Every trade, log line, day or bar of a run that `backtest` made, page by page. `backtest` itself shows only the ends of long lists. Runs are kept for a limited time.",
+        effect: Effect::Reads,
+        bots: false,
+        input: || {
+            json!({
+                "run": { "type": "string", "description": "The `run` that backtest gave." },
+                "part": { "type": "string", "enum": RUN_PARTS, "description": "`trades`; `log`, the lines printed with printf; `equity`, the account's value after each bar; `days`, the profit and loss of each day and what was held at its end; `warnings`." },
+                "from": { "type": "integer", "minimum": 0, "description": "Number of the first item (default 0). Go on with the `next` of the page before, until it is null." },
+                "count": { "type": "integer", "minimum": 1, "maximum": crate::runs::MAX_ITEMS, "description": "Items per page (default 100). A page of long lines may hold fewer." },
+            })
+        },
+        required: &["run", "part"],
     },
     Tool { name: "list_data_providers", title: "List market-data providers", about: "The market-data providers this person set up, for real prices in backtests and practice bots. New ones are added in Studio's Settings, not here.", effect: Effect::Reads, bots: false, input: nothing, required: &[] },
     Tool { name: "list_bots", title: "List bots", about: "The bots in this person's Studio, how each one is doing, and whether it trades simulated money.", effect: Effect::Reads, bots: false, input: nothing, required: &[] },
@@ -424,6 +443,16 @@ struct Control {
     sell_first: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Page {
+    run: String,
+    part: String,
+    #[serde(default)]
+    from: usize,
+    count: Option<usize>,
+}
+
 async fn call(state: &web::Data<AppState>, tool: &str, a: Value) -> Answer {
     match tool {
         "read_guide" => read_guide(args(a)?),
@@ -440,6 +469,7 @@ async fn call(state: &web::Data<AppState>, tool: &str, a: Value) -> Answer {
         }
         "run_tests" => tests(state, args(a)?).await,
         "backtest" => backtest(state, args(a)?).await,
+        "read_backtest" => read_backtest(state, args(a)?).await,
         "list_data_providers" => {
             let None_ {} = args(a)?;
             // Names and abilities only: no addresses, key names or error texts.
@@ -572,9 +602,15 @@ async fn backtest(state: &web::Data<AppState>, r: Run) -> Answer {
     if v["ok"] != json!(true) {
         return Err(text(&v["error"])?);
     }
-    let b = &v["backtest"];
+    let (b, sums) = (&v["backtest"], &v["results"]);
     let bars = b["bars"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let equity: Vec<Value> = bars.iter().zip(b["equity"].as_array().into_iter().flatten()).enumerate().map(|(i, (bar, e))| json!({ "bar": i, "time": bar["label"], "equity": e })).collect();
+    let run = json!({ "trades": b["trades"], "log": b["logs"], "equity": equity, "days": sums["days"], "warnings": b["warnings"] });
+    let runs = state.runs();
+    let kept = web::block(move || runs.keep(&run)).await.map_err(|e| e.to_string())?;
     text(&json!({
+        "run": kept.as_ref().ok(),
+        "run_note": kept.as_ref().map_or_else(|e| format!("All of this run cannot be read later: {e}"), |_| "Read every trade, log line, day and bar with read_backtest.".to_owned()),
         "prices": if r.provider.is_some() { "real past prices" } else { "generated, not real" },
         "from": bars.first().map(|x| &x["label"]),
         "to": bars.last().map(|x| &x["label"]),
@@ -582,6 +618,9 @@ async fn backtest(state: &web::Data<AppState>, r: Run) -> Answer {
         "machine": b["machine"],
         "calendar": v["calendar"],
         "stats": b["stats"],
+        "days": days(sums),
+        "longest_holding": sums["longest_holding"],
+        "sales_by_reason": sums["by_reason"],
         "trades": ends(&b["trades"]),
         "unfilled_orders": b["unfilled"].as_array().cloned().unwrap_or_default(),
         "final_states": b["final_states"],
@@ -589,6 +628,27 @@ async fn backtest(state: &web::Data<AppState>, r: Run) -> Answer {
         "log": last(&b["logs"]),
         "ai_calls_answered_with_fallbacks": b["ai_fallbacks"],
     }))
+}
+
+/// The days of a run in short.
+fn days(results: &Value) -> Value {
+    let all = results["days"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let pnl = |d: &&Value| d["pnl"].as_f64().unwrap_or(0.0);
+    json!({
+        "count": all.len(),
+        "a_day_is_a_date_in": results["days_by"],
+        "best": all.iter().max_by(|a, b| pnl(a).total_cmp(&pnl(b))),
+        "worst": all.iter().min_by(|a, b| pnl(a).total_cmp(&pnl(b))),
+        "ended_holding_a_position": all.iter().filter(|d| d["held_at_end"].as_object().is_some_and(|h| !h.is_empty())).count(),
+    })
+}
+
+async fn read_backtest(state: &web::Data<AppState>, p: Page) -> Answer {
+    if !RUN_PARTS.contains(&p.part.as_str()) {
+        return Err(format!("`part` is one of {}", RUN_PARTS.join(", ")));
+    }
+    let runs = state.runs();
+    text(&web::block(move || runs.page(&p.run, &p.part, p.from, p.count.unwrap_or(100))).await.map_err(|e| e.to_string())??)
 }
 
 /// Whether a bot trades simulated money inside Studio. A brokerage connection may be called
@@ -762,6 +822,35 @@ mod tests {
         let (v, _) = tool!("backtest", json!({ "strategy": "mine.sm", "symbols": ["ABC"], "fill": "next_open", "generated_prices": { "kind": "sine", "bars": 300 } }));
         assert_eq!((&v["stats"]["fill"], v["unfilled_orders"].is_array()), (&json!("next_open"), true), "{v}");
         assert!(tool!("backtest", json!({ "strategy": "mine.sm", "fill": "tomorrow" })).1);
+
+        // All of a run, page by page.
+        let trades = "machine T { param sym: Symbol; param account: Account = SandBox; init { launch (p, IN); } process p { listen Tickers[sym]; \
+            state IN: goto OUT { account.buy(sym, 1); printf(\"in\"); } state OUT: goto IN { account.sell(sym, 1, \"next bar\"); printf(\"out\"); } } }";
+        let (v, failed) = tool!("backtest", json!({ "source": trades, "generated_prices": { "kind": "sine", "bars": 301 } }));
+        assert!(!failed && v["trades"]["count"] == 301 && v["days"]["count"] == 301, "{v}");
+        assert_eq!((&v["longest_holding"]["bars"], &v["longest_holding"]["time"]), (&json!(1), &json!("1 day")));
+        assert_eq!((&v["sales_by_reason"][0]["reason"], &v["sales_by_reason"][0]["sales"]), (&json!("next bar"), &json!(150)));
+        let run = v["run"].as_str().unwrap();
+        for part in ["trades", "log", "equity", "days"] {
+            let (mut from, mut seen) = (json!(0), 0);
+            while !from.is_null() {
+                let (p, failed) = tool!("read_backtest", json!({ "run": run, "part": part, "from": from }));
+                assert!(!failed && p["total"] == 301, "{p}");
+                seen += p["items"].as_array().unwrap().len();
+                from = p["next"].clone();
+            }
+            assert_eq!(seen, 301, "{part}");
+        }
+        assert_eq!(tool!("read_backtest", json!({ "run": run, "part": "trades", "from": 1, "count": 1 })).0["items"][0]["reason"], "next bar");
+        assert!(tool!("read_backtest", json!({ "run": run, "part": "source" })).1);
+        // It is in this person's workspace: another one does not find it.
+        let other = tempfile::tempdir().unwrap();
+        assert!(super::super::tests::state(other.path()).runs().page(run, "trades", 0, 1).unwrap_err().contains("no run"));
+        // Its limits are settings.
+        state.settings.update(config::LIMITS, json!({ "runs_kept": 0 }).as_object().unwrap()).unwrap();
+        assert!(tool!("read_backtest", json!({ "run": run, "part": "log" })).1);
+        let (v, failed) = tool!("backtest", json!({ "source": trades }));
+        assert!(!failed && v["run"].is_null() && v["run_note"].as_str().unwrap().contains("Settings"), "{v}");
         assert!(tool!("backtest", json!({ "strategy": "mine.sm", "provider": "none" })).1);
         assert!(tool!("run_tests", json!({ "strategy": "mine.sm" })).0.as_str().unwrap().contains("no saved tests"));
         assert_eq!(tool!("list_data_providers", json!({})).0["providers"], json!([]));

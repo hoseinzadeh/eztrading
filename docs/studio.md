@@ -193,6 +193,16 @@ each bar opens at the close before it, so `next_open` then gives the same prices
 one bar later. Tests use `same_close` unless they say otherwise. Practice bots act on the latest price and
 fill at it, whichever rule Settings name.
 
+### Days, holdings and reasons
+
+Beside the statistics and the trades, a backtest shows:
+
+| | |
+| --- | --- |
+| Profit and loss per day | What the account's value changed by, positions still held included; the part that came from sales; and what was held after the day's last bar, so a position kept overnight is easy to see. A day is a date of the symbol's [trading calendar](settings.md#trading-calendars), or a UTC date without one. Prices without dates count as `day 1`, `day 2`... |
+| Longest holding | The position that was held longest, from its first buy until it was closed, in time and in bars. |
+| Sales by reason | How many sales each reason had, how many made a profit, and their profit and loss together, for strategies that [give one](brokers.md#orders-in-sml): `account.sell(sym, n, "stop loss")`. A buy that closes a short counts as well. |
+
 It is a preview, not the C++ engine: treat a good backtest as "the logic does
 what I meant", not as evidence of future performance.
 
@@ -243,7 +253,7 @@ The **Tests** tab edits `name.test.json`, the tests of `name.sm`:
 | `fee_bps`, `slippage_bps` | Trading costs in basis points of an order's value (0 when left out) |
 | `fill` | When market orders fill: `same_close` (when left out) or `next_open` ([when orders fill](#when-orders-fill)) |
 | `params`, `machine` | Parameter overrides; which machine when the file has several |
-| `expect.trades` | The exact sequence of fills; only the fields you give (`bar`, `side`, `shares`, `price`) are compared |
+| `expect.trades` | The exact sequence of fills; only the fields you give (`bar`, `side`, `shares`, `price`, `reason`) are compared |
 | `expect.min_trades`, `max_trades` | Bounds on the number of fills |
 | `expect.final_shares` | Shares held of the symbol after the last bar |
 | `expect.final_state` | State of each process instance at the end, e.g. `"watch(TEST)": "WAIT"` |
@@ -463,7 +473,7 @@ endpoints are in [live.md](live.md#http-api)):
 | `GET /api/files`, `GET`/`PUT /api/files/{name}` | List, read, write workspace files |
 | `POST /api/analyze` `{source, machine?}` | Diagnostics, diagram (JSON + Mermaid), parameters |
 | `POST /api/compile` `{source}` | Run the real compiler |
-| `POST /api/backtest` `{source, params, data, bar_seconds, initial_cash, fee_bps?, slippage_bps?, fill?}` | Simulate; returns the backtest and a captured test. Without `fee_bps`, `slippage_bps` or `fill` (`same_close`, `next_open`), those of Settings are used; `backtest.stats.fill` says when orders filled and `backtest.unfilled` lists those of the last bar that did not; `backtest.stats.costs` says which rates were used, what was paid and the return before costs. `data` is `{"kind": "generate", symbol, generator}`, `{"kind": "csv", symbol, csv}` or `{"kind": "provider", provider, symbol, bar_size, start, end?, time_zone?, refresh?}` (or `bars: N` in place of `start`); provider history also returns `data` with the range loaded and how many bars were saved (`from_cache`) or fetched |
+| `POST /api/backtest` `{source, params, data, bar_seconds, initial_cash, fee_bps?, slippage_bps?, fill?}` | Simulate; returns the backtest and a captured test. Without `fee_bps`, `slippage_bps` or `fill` (`same_close`, `next_open`), those of Settings are used; `backtest.stats.fill` says when orders filled and `backtest.unfilled` lists those of the last bar that did not; `results` has the profit and loss per day, the longest holding and the sales by reason; `backtest.stats.costs` says which rates were used, what was paid and the return before costs. `data` is `{"kind": "generate", symbol, generator}`, `{"kind": "csv", symbol, csv}` or `{"kind": "provider", provider, symbol, bar_size, start, end?, time_zone?, refresh?}` (or `bars: N` in place of `start`); provider history also returns `data` with the range loaded and how many bars were saved (`from_cache`) or fetched |
 | `POST /api/test` `{source, tests}` | Run a `.test.json` document against a strategy |
 | `GET /api/ai/status`, `POST /api/ai/{generate,fix,explain}` | AI features |
 | `GET /api/options/sources` | Where a chain can come from: `simulated`, the brokerage connections and the data providers |

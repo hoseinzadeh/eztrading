@@ -195,7 +195,7 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn random(n: usize) -> Result<String, String> {
+pub(crate) fn random(n: usize) -> Result<String, String> {
     let mut b = vec![0; n];
     rand_bytes(&mut b).map_err(|e| format!("no random numbers: {e}"))?;
     Ok(hex(&b))

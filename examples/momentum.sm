@@ -38,7 +38,7 @@ machine Momentum {
             goto PROFIT on Tickers[sym] >= entry * (1 + take_profit),
             goto STOP on Tickers[sym] <= entry * (1 - stop_loss);
 
-        state PROFIT: goto FLAT { pos = account.sell(sym, pos.shares); }
-        state STOP: goto FLAT { pos = account.sell(sym, pos.shares); }
+        state PROFIT: goto FLAT { pos = account.sell(sym, pos.shares, "profit target"); }
+        state STOP: goto FLAT { pos = account.sell(sym, pos.shares, "stop loss"); }
     }
 }

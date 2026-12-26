@@ -1268,7 +1268,8 @@ impl Inner {
     fn trade_events(&mut self, trades: &[Trade]) {
         for t in trades {
             let pnl = t.pnl.map(|p| format!(" (P&L {p:+.2})")).unwrap_or_default();
-            let msg = format!("{} {:.4} {} @ {:.4}{pnl}", t.side.to_uppercase(), t.shares, t.symbol, t.price);
+            let why = t.reason.as_ref().map(|r| format!(": {r}")).unwrap_or_default();
+            let msg = format!("{} {:.4} {} @ {:.4}{pnl}{why}", t.side.to_uppercase(), t.shares, t.symbol, t.price);
             let data = serde_json::to_value(t).ok();
             self.event("fill", msg, data);
         }

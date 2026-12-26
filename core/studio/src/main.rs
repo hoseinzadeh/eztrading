@@ -346,6 +346,7 @@ async fn main() -> std::io::Result<()> {
         settings: settings.clone(),
         ai_db,
     });
+    state.runs().tidy(None);
 
     // With sign-in, the owner uses this workspace and everyone else gets one of their own.
     let auth = if args.no_login {

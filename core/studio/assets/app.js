@@ -619,7 +619,7 @@ async function runBacktest() {
     $('bt-error').hidden = true;
     state.backtest = r.backtest;
     state.golden = r.golden;
-    renderBacktest(r.backtest);
+    renderBacktest(r.backtest, r.results);
     startDone('backtest');
     msg.textContent = `${r.backtest.stats.bars} bars, ${r.backtest.stats.fills} fills`;
     if (r.data) {
@@ -665,7 +665,38 @@ function costsText(c) {
   return `costs ${fmtNum(c.total_paid)}, before them ${fmtNum(c.return_before_costs_pct)}%`;
 }
 
-function renderBacktest(b) {
+// Fills a table with `rows` of [text, class] cells: the first 500 at once, the others on request.
+function fillRows(body, rows, what) {
+  body.textContent = '';
+  const add = (row) => {
+    const tr = el('tr', row.onclick ? { className: 'ck-row', title: 'Show on the chart', onclick: row.onclick } : {});
+    for (const [text, cls] of row.cells) tr.append(el('td', { textContent: text, className: cls || '' }));
+    body.append(tr);
+  };
+  rows.slice(0, 500).forEach(add);
+  if (rows.length <= 500) return;
+  const tr = el('tr');
+  const all = el('button', { type: 'button', className: 'btn', textContent: `Show the other ${rows.length - 500} ${what}` });
+  all.onclick = () => { tr.remove(); rows.slice(500).forEach(add); };
+  const cell = el('td', { colSpan: rows[0].cells.length });
+  cell.append(all);
+  tr.append(cell);
+  body.append(tr);
+}
+
+const gain = (x) => (x > 0 ? 'buy' : x < 0 ? 'sell' : '');
+
+// Sales by reason, and each day's profit and loss.
+function renderSums(r) {
+  $('bt-reasons-wrap').hidden = !r.by_reason.length;
+  fillRows(document.querySelector('#bt-reasons tbody'), r.by_reason.map((x) => ({ cells: [[x.reason || 'no reason given'], [String(x.sales)], [String(x.wins)], [fmtNum(x.pnl), gain(x.pnl)]] })), 'reasons');
+  const held = (d) => Object.entries(d.held_at_end).map(([s, n]) => `${fmtNum(n, 4)} ${symbolLabel(s)}`).join(', ');
+  const nights = r.days.filter((d) => held(d)).length;
+  $('bt-days-note').textContent = `A day is a date of ${r.days_by}. ${nights} of ${r.days.length} ended with something held.`;
+  fillRows(document.querySelector('#bt-days tbody'), r.days.map((d) => ({ cells: [[d.day], [fmtNum(d.pnl), gain(d.pnl)], [fmtNum(d.pnl_pct)], [fmtNum(d.realized), gain(d.realized)], [String(d.trades)], [held(d)]] })), 'days');
+}
+
+function renderBacktest(b, results) {
   $('bt-results').hidden = false;
   const s = b.stats;
   const sign = (x) => (x > 0 ? 'good' : x < 0 ? 'bad' : '');
@@ -681,6 +712,9 @@ function renderBacktest(b) {
     statCard('Realized P&L', fmtNum(s.realized_pnl), sign(s.realized_pnl)),
     statCard('Time invested', fmtNum(s.exposure_pct, 0) + '%'),
   );
+  const longest = results.longest_holding;
+  if (longest) stats.append(statCard('Longest holding', longest.time, '', `${symbolLabel(longest.symbol)}, from ${longest.from}${longest.still_held ? ', still held' : ''}`));
+  renderSums(results);
   $('bt-costs').textContent = s.costs.note;
   $('bt-fill-note').textContent = s.fill_note;
 
@@ -694,34 +728,24 @@ function renderBacktest(b) {
   showBacktestCharts(b, shown);
   drawStrips($('strip'), b.timelines, b.bars.map((x) => x.label));
 
-  const body = document.querySelector('#trades tbody');
-  body.textContent = '';
-  const addTrade = (t) => {
-    const tr = el('tr', { className: 'ck-row', title: 'Show on the chart' });
-    tr.onclick = () => {
+  const tradeRow = (t) => ({
+    onclick: () => {
       if (state.holders.bt.symbol !== t.symbol && (b.symbols || []).includes(t.symbol)) showBacktestCharts(b, t.symbol);
       state.holders.bt.kit.focus(t.bar);
       $('bt-charts').scrollIntoView({ block: 'nearest' });
-    };
-    const cells = [
+    },
+    cells: [
       [String(t.bar)], [t.label], [b.symbols && b.symbols.length > 1 || t.symbol !== b.symbol ? t.side + ' ' + symbolLabel(t.symbol) : t.side, t.side], [fmtNum(t.shares, 4)], [fmtNum(t.price, 4)], [t.process], [t.state],
-      [t.pnl === null ? '' : fmtNum(t.pnl), t.pnl > 0 ? 'buy' : t.pnl < 0 ? 'sell' : ''],
-    ];
-    for (const [text, cls] of cells) tr.append(el('td', { textContent: text, className: cls || '' }));
-    body.append(tr);
-  };
-  b.trades.slice(0, 500).forEach(addTrade);
-  if (b.trades.length > 500) {
-    const tr = el('tr');
-    const all = el('button', { type: 'button', className: 'btn', textContent: `Show the other ${b.trades.length - 500} trades` });
-    all.onclick = () => { tr.remove(); b.trades.slice(500).forEach(addTrade); };
-    const cell = el('td', { colSpan: 8 });
-    cell.append(all);
-    tr.append(cell);
-    body.append(tr);
-  }
+      [t.pnl === null ? '' : fmtNum(t.pnl), gain(t.pnl)], [t.reason || ''],
+    ],
+  });
+  fillRows(document.querySelector('#trades tbody'), b.trades.map(tradeRow), 'trades');
   $('logs-wrap').hidden = !b.logs.length;
   $('logs').textContent = b.logs.slice(0, 200).join('\n');
+  const more = $('logs-all');
+  more.hidden = b.logs.length <= 200;
+  more.textContent = `Show all ${b.logs.length} lines`;
+  more.onclick = () => { more.hidden = true; $('logs').textContent = b.logs.join('\n'); };
 }
 
 // Charts are shared by the backtest view and the live dashboard. A "holder"
@@ -3455,10 +3479,10 @@ function renderTrades() {
   for (let i = trades.length - 1; i >= 0 && body.children.length < 2000; i--) {
     const t = trades[i];
     const tr = el('tr');
-    for (const [text, cls] of [[String(t.bar)], [t.label], [parseOption(t.symbol) ? `${t.side} ${symbolLabel(t.symbol)}` : t.side, t.side], [fmtNum(t.shares, 4)], [fmtNum(t.price, 4)], [t.process], [t.state], [t.pnl === null ? '' : fmtNum(t.pnl), t.pnl > 0 ? 'buy' : t.pnl < 0 ? 'sell' : '']]) tr.append(el('td', { textContent: text, className: cls || '' }));
+    for (const [text, cls] of [[String(t.bar)], [t.label], [parseOption(t.symbol) ? `${t.side} ${symbolLabel(t.symbol)}` : t.side, t.side], [fmtNum(t.shares, 4)], [fmtNum(t.price, 4)], [t.process], [t.state], [t.pnl === null ? '' : fmtNum(t.pnl), gain(t.pnl)], [t.reason || '']]) tr.append(el('td', { textContent: text, className: cls || '' }));
     body.append(tr);
   }
-  if (!trades.length) { const tr = el('tr'); tr.append(el('td', { colSpan: 8, className: 'muted', textContent: 'No trades yet.' })); body.append(tr); }
+  if (!trades.length) { const tr = el('tr'); tr.append(el('td', { colSpan: 9, className: 'muted', textContent: 'No trades yet.' })); body.append(tr); }
 }
 
 // ---- live: controls -----------------------------------------------------------
