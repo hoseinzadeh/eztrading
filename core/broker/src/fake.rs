@@ -125,12 +125,12 @@ impl Drop for FakeServer {
     }
 }
 
-struct Req {
-    method: String,
-    path: String,
-    query: BTreeMap<String, String>,
-    headers: BTreeMap<String, String>,
-    body: String,
+pub(crate) struct Req {
+    pub method: String,
+    pub path: String,
+    pub query: BTreeMap<String, String>,
+    pub headers: BTreeMap<String, String>,
+    pub body: String,
 }
 
 fn unescape(s: &str) -> String {
@@ -157,14 +157,15 @@ fn unescape(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn pairs(s: &str) -> BTreeMap<String, String> {
+pub(crate) fn pairs(s: &str) -> BTreeMap<String, String> {
     s.split('&').filter(|p| !p.is_empty()).map(|p| {
         let (k, v) = p.split_once('=').unwrap_or((p, ""));
         (unescape(k), unescape(v))
     }).collect()
 }
 
-fn handle(mut s: TcpStream, st: Arc<Mutex<Fake>>) -> std::io::Result<()> {
+/// Reads one request.
+pub(crate) fn read(s: &TcpStream) -> std::io::Result<Req> {
     s.set_nonblocking(false)?;
     s.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
     let mut r = BufReader::new(s.try_clone()?);
@@ -191,7 +192,11 @@ fn handle(mut s: TcpStream, st: Arc<Mutex<Fake>>) -> std::io::Result<()> {
         Some((p, q)) => (p.to_owned(), pairs(q)),
         None => (target.clone(), BTreeMap::new()),
     };
-    let req = Req { method, path, query, headers, body: String::from_utf8_lossy(&body).into_owned() };
+    Ok(Req { method, path, query, headers, body: String::from_utf8_lossy(&body).into_owned() })
+}
+
+fn handle(mut s: TcpStream, st: Arc<Mutex<Fake>>) -> std::io::Result<()> {
+    let req = read(&s)?;
     let (code, reply) = {
         let mut f = st.lock().unwrap();
         route(&mut f, &req)
@@ -259,15 +264,19 @@ fn alpaca_order(o: &Order) -> Value {
 
 /// Real brokerages refuse an order they cannot fund instead of part-filling it.
 fn unfunded(f: &mut Fake, r: &OrderRequest) -> bool {
+    cannot_fund(&mut f.paper, r)
+}
+
+pub(crate) fn cannot_fund(paper: &mut PaperBroker, r: &OrderRequest) -> bool {
     if r.side != Side::Buy {
         return false;
     }
     let price = match r.kind {
         Kind::Limit { limit } => limit,
         Kind::Stop { stop } => stop,
-        Kind::Market => f.paper.quote(&r.symbol).map_or(0.0, |q| q.ask),
+        Kind::Market => paper.quote(&r.symbol).map_or(0.0, |q| q.ask),
     };
-    r.qty * price > f.paper.account().map_or(0.0, |a| a.buying_power) + 1e-9
+    r.qty * price > paper.account().map_or(0.0, |a| a.buying_power) + 1e-9
 }
 
 fn lose(f: &mut Fake) -> bool {
@@ -350,8 +359,12 @@ fn alpaca(f: &mut Fake, r: &Req) -> (u16, Value) {
 }
 
 fn all_orders(f: &mut Fake) -> Vec<Order> {
+    every_order(&mut f.paper)
+}
+
+pub(crate) fn every_order(paper: &mut PaperBroker) -> Vec<Order> {
     // refused orders are not stored by a real brokerage
-    (1..=10_000).map_while(|i| f.paper.order(&format!("P{i}")).ok()).filter(|o| o.state != OrderState::Rejected).collect()
+    (1..=10_000).map_while(|i| paper.order(&format!("P{i}")).ok()).filter(|o| o.state != OrderState::Rejected).collect()
 }
 
 fn tradier_order(o: &Order) -> Value {

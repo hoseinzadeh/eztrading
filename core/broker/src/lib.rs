@@ -10,6 +10,7 @@
 mod connection;
 pub mod mapping;
 pub mod fake;
+pub mod fake_mcp;
 pub mod mcp;
 mod fills;
 mod guard;

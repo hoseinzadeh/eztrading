@@ -267,7 +267,8 @@ pub struct Endpoint {
     #[serde(default)]
     pub at: Option<String>,
     /// For a list: take the item whose field at this path equals what is looked up
-    /// (the symbol for `quote`, the client id for `order_by_client_id`).
+    /// (the symbol for `quote`, the order id for `order`, the client id for
+    /// `order_by_client_id`).
     #[serde(default)]
     pub find: Option<String>,
     /// For `open_orders` and `order_by_client_id`: the list comes in pages.

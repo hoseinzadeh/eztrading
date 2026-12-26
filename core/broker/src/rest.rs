@@ -1373,6 +1373,10 @@ impl Broker for RestBroker {
         self.check_id(id)?;
         let e = self.m.order.clone();
         let reply = self.call("order", &e, &vars([("id", id.to_owned())]))?;
+        if let Some(field) = &e.find {
+            let hit = self.items(&e, &reply)?.into_iter().find(|o| pick(o, field).and_then(text).as_deref() == Some(id));
+            return self.parse_order(&hit.ok_or_else(|| BrokerError::rejected(format!("{} has no order {id}", self.m.api)))?, None);
+        }
         let v = self.at(&e, &reply, "order")?;
         self.parse_order(v, None)
     }
