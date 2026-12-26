@@ -136,7 +136,7 @@ const TOOLS: &[Tool] = &[
         about: "Runs the tests of a strategy. The guide says how to write them.",
         effect: Effect::Reads,
         bots: false,
-        input: || with(strategy_input(), json!({ "tests": { "type": "string", "description": "The text of a .test.json file. Leave it out to use the tests saved beside `strategy`." } })),
+        input: || with(strategy_input(), json!({ "tests": { "type": "string", "description": "The text of a .test.json file. A test has `prices` (closes) or `bars` (time, open, high, low, close), and can set `fee_bps` and `slippage_bps`. Leave it out to use the tests saved beside `strategy`." } })),
         required: &[],
     },
     Tool {
