@@ -286,7 +286,7 @@ impl Kept {
         if let Some(r) = v["refresh_token"].as_str().filter(|r| !r.is_empty()) {
             self.refresh = Some(r.to_owned());
         }
-        self.expires_at = v["expires_in"].as_u64().map(|s| now() + s);
+        self.expires_at = v["expires_in"].as_u64().map(|s| now().saturating_add(s));
         Ok(())
     }
 }
@@ -421,7 +421,7 @@ impl TokenSource for Source {
         let _turn = lock(&turn);
         // Read again under the lock: another connection of the same account may have renewed it.
         let mut k = self.all.kept(&self.connection, &self.server).ok_or_else(|| ended("not signed in"))?;
-        let fresh = k.expires_at.map_or(true, |t| now() + EARLY_SECS < t);
+        let fresh = k.expires_at.map_or(true, |t| now().saturating_add(EARLY_SECS) < t);
         if fresh && stale != Some(k.access.as_str()) {
             return Ok(k.access);
         }

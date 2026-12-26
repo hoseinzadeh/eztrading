@@ -3302,6 +3302,24 @@ mod tests {
         let t: Value = atest::call_and_read_body_json(&app, post("/api/brokers/robinhood/test", json!({ "symbol": "ACME" })).to_request()).await;
         assert_eq!(t["ok"], true, "{t}");
         assert_eq!(atest::call_service(&app, post("/api/brokers/connections/nope/sign-in", json!({})).to_request()).await.status(), StatusCode::BAD_REQUEST);
+
+        // A bot trades through it, and keeps trading when the access runs out on the way.
+        let mut body = deploy_body(json!({"kind": "broker", "broker": "robinhood", "symbols": ["ACME"], "tick_ms": 250}));
+        body["execution"] = json!({"kind": "broker", "broker": "robinhood"});
+        let s: Value = atest::call_and_read_body_json(&app, post("/api/live", body).to_request()).await;
+        assert_eq!((s["status"].clone(), s["execution"].clone()), (json!("running"), json!("robinhood")), "{s}");
+        let id = s["id"].as_str().unwrap().to_owned();
+        fake.expire();
+        fake.price("ACME", 90.0);
+        let mut detail = Value::Null;
+        for _ in 0..200 {
+            detail = atest::call_and_read_body_json(&app, get(&format!("/api/live/{id}")).to_request()).await;
+            if !detail["positions"].as_array().unwrap().is_empty() { break; }
+            actix_web::rt::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(detail["orders"][0]["state"], "filled", "{detail}");
+        let sent = fake.calls().iter().filter(|c| c.contains("place_equity_order")).count();
+        assert_eq!(sent, detail["orders"].as_array().unwrap().len(), "{detail}");
         st.live.shutdown();
     }
 

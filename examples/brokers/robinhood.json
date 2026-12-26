@@ -29,7 +29,7 @@
           }
         },
         "timeout_secs": 30,
-        "auth_hint": "sign in again under Settings, Brokers",
+        "auth_hint": "sign in again under Settings, Brokerage accounts",
         "account": {
           "tool": "get_portfolio",
           "arguments": {
