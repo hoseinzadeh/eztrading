@@ -48,7 +48,8 @@ Then ask for something: *"Write an EZTrading strategy that buys SPY when it cros
 | `list_strategies`, `read_strategy` | Your strategies and their tests |
 | `write_strategy` | Saves one and checks it. Writes over an existing file only when told to replace it |
 | `check_strategy`, `run_tests`, `backtest` | The same checks, tests and backtests as on the page |
-| `read_backtest` | Every trade, log line, day and bar of a backtest the app ran, page by page |
+| `sweep` | Tries many parameter values on a training period and checks them on a later test period |
+| `read_backtest` | Every trade, log line, day and bar of a backtest the app ran, and every combination of a sweep, page by page |
 | `list_data_providers` | The names of the market-data providers you set up |
 | `list_bots`, `get_bot` | How your bots are doing, what they hold and their latest trades |
 | `start_bot`, `control_bot` | Starts, pauses, resumes and stops **practice bots**, if you allowed that |
@@ -59,6 +60,38 @@ trades. It also gives a `run`, with which `read_backtest` reads the rest. Runs a
 workspace, so no other account can read them. They are removed after 48 hours, and earlier if there
 are more than 30 or they take more than 50 MiB; change these numbers in **Settings → Limits**. Expired
 runs can't be read; their files go when the next run is made or read, or when Studio starts.
+
+### Trying many parameter values
+
+`sweep` takes a list of values for each parameter, such as `fast` 5, 10, 20 and `slow` 50, 100, and
+runs every combination. The prices are loaded once and split in two:
+
+* The **training period** comes first. The combinations are ranked by it alone, by their return or by
+  their return for the largest fall on the way.
+* The **test period** comes after it, by default the last 30% of the bars. Its results are shown
+  beside the ranking, with the place each combination would have had there, and don't change the order.
+
+Every period starts with the full cash and nothing held. The strategy can read the prices before it,
+so averages work from the first bar. What it still holds at the end is counted at the last price.
+
+With `roll_forward`, both periods move on by one test period at a time up to the last bar
+(walk-forward). Each test period is traded with the values that were best in the training period
+before it, and the answer gives all test periods together.
+
+The best of many tries is partly luck, and the more are tried, the more so. That is why the answer
+always says how many combinations were tried, and warns when
+
+* the best values closed fewer than 20 trades in training or in the test,
+* the two results are far apart, with the training result scaled to the length of the test: more than
+  50% of the larger one,
+* the sweep ran out of time, or some values stopped with a mistake.
+
+A test period that was looked at to choose new values is no longer a test. Keep some prices that no
+sweep has seen, or practice with a bot, before you believe a result.
+
+A sweep tries at most 200 combinations and runs for at most 45 seconds after the prices are loaded;
+one that takes longer is stopped and reports what it has. Only one runs at a time in an account. All
+these numbers are in **Settings → Parameter sweeps**. In a sweep, AI calls get their fallback answers.
 
 What it cannot do, whatever it asks for:
 

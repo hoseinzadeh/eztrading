@@ -23,6 +23,7 @@ use crate::config;
 use crate::results::Results;
 use crate::session;
 use crate::settings::{Settings, SettingsError};
+use crate::sweep;
 use crate::testing;
 use actix_web::http::header;
 use actix_web::{guard, web, HttpResponse, ResponseError};
@@ -775,14 +776,27 @@ fn fail(message: impl Into<String>) -> Value {
     json!({ "ok": false, "error": { "message": message.into() } })
 }
 
-/// Runs a backtest request (blocking). Errors the caller should see come back as `{"ok": false, ...}`.
-fn backtest_value(st: &AppState, req: BacktestReq) -> Value {
-    let kill = st.live.brokers().kill_switch();
-    let ai = sim::for_backtest(req.ai.mode, req.ai.max_calls, st.live.inference(), &st.dir, st.ai_db.as_deref(), Arc::new(move || kill.is_tripped()));
-    let strategy = match model::parse(&req.source) {
-        Ok(s) => s,
-        Err(d) => return json!({ "ok": false, "error": { "line": d.line, "message": d.message } }),
-    };
+/// What a backtest request asks for, with its prices loaded: ready to run, once or many times.
+struct Prepared {
+    strategy: model::Strategy,
+    /// The first symbol.
+    symbol: String,
+    single: bool,
+    market: Market,
+    cfg: Config,
+    calendar: Option<ezt_data::calendar::Calendar>,
+    real_dates: bool,
+    /// Bars that not every symbol has.
+    dropped: usize,
+    /// Where a provider's prices came from.
+    data_info: Value,
+    news_info: Value,
+    financials_missing: Vec<String>,
+}
+
+/// Loads what a backtest request needs (blocking). An error is the answer to give the caller.
+fn prepare_backtest(st: &AppState, req: &BacktestReq) -> Result<Prepared, Value> {
+    let strategy = model::parse(&req.source).map_err(|d| json!({ "ok": false, "error": { "line": d.line, "message": d.message } }))?;
     let mut bar_seconds = req.bar_seconds.unwrap_or_else(default_bar_seconds);
     let mut data_info = Value::Null;
     // The symbol box may name several: "ORCL, AAPL, MSFT".
@@ -791,7 +805,7 @@ fn backtest_value(st: &AppState, req: BacktestReq) -> Value {
         DataSpec::Provider(h) => symbol_list(&h.symbol),
     };
     if wanted.len() > market::MAX_SYMBOLS {
-        return fail(format!("at most {} symbols are supported", market::MAX_SYMBOLS));
+        return Err(fail(format!("at most {} symbols are supported", market::MAX_SYMBOLS)));
     }
     let mut series = vec![];
     let mut detail_bars: Vec<(String, Vec<market::Bar>)> = vec![];
@@ -802,22 +816,22 @@ fn backtest_value(st: &AppState, req: BacktestReq) -> Value {
                 let g = Generator { seed: generator.seed.wrapping_add(i as u64), ..generator.clone() };
                 match market::generate(&g, bar_seconds) {
                     Ok(b) => series.push((symbol.clone(), b)),
-                    Err(e) => return fail(e),
+                    Err(e) => return Err(fail(e)),
                 }
             }
         }
         DataSpec::Csv { csv, .. } => {
             if wanted.len() > 1 {
-                return fail("CSV data holds one symbol; use a data provider or generated data for several");
+                return Err(fail("CSV data holds one symbol; use a data provider or generated data for several"));
             }
             match market::parse_csv(csv, bar_seconds) {
                 Ok(b) => series.push((wanted.first().cloned().unwrap_or_else(default_symbol), b)),
-                Err(e) => return fail(e),
+                Err(e) => return Err(fail(e)),
             }
         }
         DataSpec::Provider(h) => {
             if wanted.is_empty() {
-                return fail("choose a symbol");
+                return Err(fail("choose a symbol"));
             }
             bar_seconds = h.bar_size.secs() as f64;
             let mut infos = vec![];
@@ -827,19 +841,19 @@ fn backtest_value(st: &AppState, req: BacktestReq) -> Value {
                         series.push((symbol.clone(), b));
                         infos.push(info);
                     }
-                    Err(e) => return fail(e),
+                    Err(e) => return Err(fail(e)),
                 }
             }
             if let Some(fine) = h.detail_bar_size {
                 if fine.secs() >= h.bar_size.secs() {
-                    return fail(format!("the finer bar size ({fine}) must be smaller than the bar size ({})", h.bar_size));
+                    return Err(fail(format!("the finer bar size ({fine}) must be smaller than the bar size ({})", h.bar_size)));
                 }
                 for (symbol, bars) in &series {
                     let (Some(first), Some(last)) = (bars.first(), bars.last()) else { continue };
                     let wanted = ProviderHistory { symbol: symbol.clone(), bar_size: fine, start: Some(first.label.clone()), end: Some(last.label.clone()), bars: None, detail_bar_size: None, ..h.clone() };
                     match provider_history(st.live.data(), &wanted, unix_now()) {
                         Ok((b, _)) => detail_bars.push((symbol.clone(), b)),
-                        Err(e) => return fail(e),
+                        Err(e) => return Err(fail(e)),
                     }
                 }
             }
@@ -850,18 +864,17 @@ fn backtest_value(st: &AppState, req: BacktestReq) -> Value {
         }
     }
     if series.is_empty() {
-        return fail("choose a symbol");
+        return Err(fail("choose a symbol"));
     }
     let single = series.len() == 1;
     let symbol = series[0].0.clone();
-    let prices: Vec<f64> = series[0].1.iter().map(|b| b.close).collect();
     let (market, dropped) = if single {
         let bars = series.pop().map(|s| s.1).unwrap_or_default();
         (Market::single(&symbol, bars, bar_seconds), 0)
     } else {
         match Market::aligned(series, bar_seconds) {
             Ok(m) => m,
-            Err(e) => return fail(e),
+            Err(e) => return Err(fail(e)),
         }
     };
     let mut detail = sim::Detail::new();
@@ -878,7 +891,7 @@ fn backtest_value(st: &AppState, req: BacktestReq) -> Value {
                 news = Some(Arc::new(items));
                 news_info = info;
             }
-            Err(e) => return fail(e),
+            Err(e) => return Err(fail(e)),
         }
     }
     // Company figures are only fetched for a strategy that asks for them.
@@ -901,7 +914,7 @@ fn backtest_value(st: &AppState, req: BacktestReq) -> Value {
     if session::used_by(&strategy, req.machine.as_deref()) || req.calendar.is_some() {
         match session::Calendars::read(&st.settings).choose(req.calendar.as_deref(), &symbol) {
             Ok(c) => calendar = c,
-            Err(e) => return fail(e),
+            Err(e) => return Err(fail(e)),
         }
     }
     let real_dates = match &req.data {
@@ -911,18 +924,30 @@ fn backtest_value(st: &AppState, req: BacktestReq) -> Value {
     };
     let session = match session::Sessions::of(calendar.as_ref(), real_dates, false) {
         Ok(s) => s,
-        Err(e) => return fail(e),
+        Err(e) => return Err(fail(e)),
     };
     let cfg = Config { session, machine: req.machine.clone(), params: req.params.clone(), initial_cash: req.initial_cash, fee_bps: req.fee_bps.unwrap_or(costs.fee_bps), slippage_bps: req.slippage_bps.unwrap_or(costs.slippage_bps), fill: req.fill.unwrap_or(costs.fill), detail: Arc::new(detail), news, financials, options: req.options.clone(), ..Default::default() };
+    Ok(Prepared { strategy, symbol, single, market, cfg, calendar, real_dates, dropped, data_info, news_info, financials_missing })
+}
+
+/// Runs a backtest request (blocking). Errors the caller should see come back as `{"ok": false, ...}`.
+fn backtest_value(st: &AppState, req: BacktestReq) -> Value {
+    let kill = st.live.brokers().kill_switch();
+    let ai = sim::for_backtest(req.ai.mode, req.ai.max_calls, st.live.inference(), &st.dir, st.ai_db.as_deref(), Arc::new(move || kill.is_tripped()));
+    let Prepared { strategy, symbol, single, market, cfg, calendar, real_dates, dropped, data_info, news_info, mut financials_missing } = match prepare_backtest(st, &req) {
+        Ok(p) => p,
+        Err(answer) => return answer,
+    };
     match sim::backtest_with_ai(&strategy, &market, &cfg, ai) {
         Err(e) => json!({ "ok": false, "error": { "line": e.line, "bar": e.bar, "message": e.message } }),
         Ok(mut b) => {
             b.warnings.append(&mut financials_missing);
             if dropped > 0 {
-                b.warnings.push(format!("{dropped} bar(s) were left out because not every symbol has a price at that time"));
+                b.warnings.push(left_out(dropped));
             }
             // A saved test holds one price series, so there is none to capture from several.
             let golden = single.then(|| {
+                let prices = market.series[&symbol].iter().map(|b| b.close).collect();
                 let mut t = testing::golden("captured from backtest", &symbol, prices, req.params.clone(), req.machine.clone(), &b);
                 (t.fee_bps, t.slippage_bps) = (cfg.fee_bps, cfg.slippage_bps);
                 t.fill = cfg.fill;
@@ -930,14 +955,14 @@ fn backtest_value(st: &AppState, req: BacktestReq) -> Value {
                 // Closes alone are not enough for `session`, which needs dates, nor for orders that fill at real opens.
                 let opens = cfg.fill == ezt_broker::FillRule::NextOpen && bars.windows(2).any(|b| b[1].open != b[0].close);
                 if calendar.is_some() || opens {
-                    (real_dates && t.keep_bars(bars, bar_seconds, calendar.clone())).then_some(t)
+                    (real_dates && t.keep_bars(bars, market.bar_secs, calendar.clone())).then_some(t)
                 } else {
                     Some(t)
                 }
             }).flatten();
             // A day is the exchange's trading date where its calendar is known.
             let hours = calendar.clone().or_else(|| session::Calendars::read(&st.settings).choose(None, &symbol).ok().flatten());
-            let results = Results::of(&b, bar_seconds, hours.and_then(|c| c.schedule().ok()).as_ref());
+            let results = Results::of(&b, market.bar_secs, hours.and_then(|c| c.schedule().ok()).as_ref());
             let mut out = json!({ "ok": true, "backtest": b, "golden": golden, "results": results });
             if let Some(c) = &calendar {
                 out["calendar"] = json!(c.name);
@@ -951,6 +976,25 @@ fn backtest_value(st: &AppState, req: BacktestReq) -> Value {
             out
         }
     }
+}
+
+/// Tries many parameter values on the prices of a backtest request, which are loaded once (blocking).
+fn sweep_value(st: &AppState, req: BacktestReq, plan: sweep::Plan) -> Result<(sweep::Report, Vec<String>), Value> {
+    let limits = config::sweep_limits(&st.settings);
+    // Before any price is loaded.
+    sweep::count(&plan.values, limits.combinations).map_err(fail)?;
+    let _turn = sweep::Turn::take(&st.dir).map_err(fail)?;
+    let p = prepare_backtest(st, &req)?;
+    let report = sweep::run(&p.strategy, &p.market, &p.cfg, &plan, &limits).map_err(fail)?;
+    let mut notes = p.financials_missing;
+    if p.dropped > 0 {
+        notes.push(left_out(p.dropped));
+    }
+    Ok((report, notes))
+}
+
+fn left_out(bars: usize) -> String {
+    format!("{bars} bar(s) were left out because not every symbol has a price at that time")
 }
 
 async fn run_backtest(state: web::Data<AppState>, body: web::Json<BacktestReq>) -> ApiResult {

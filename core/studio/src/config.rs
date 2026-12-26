@@ -9,12 +9,14 @@ use crate::live::{self, LiveLimits, SimulatedCosts};
 use ezt_broker::FillRule;
 use crate::session::{self, Calendars};
 use crate::settings::{Field, Resolved, Section, Settings, TestStep};
+use crate::sweep;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
 
 pub const SERVER: &str = "server";
 pub const LIMITS: &str = "limits";
+pub const SWEEPS: &str = "sweeps";
 pub const SIMULATED: &str = "simulated";
 pub const CLUSTER: &str = "cluster";
 pub const ASSISTANT: &str = "assistant";
@@ -62,6 +64,25 @@ pub fn register(s: &Settings) {
         ])
         .description("Sizes and counts. Changes apply at once.")
         .order(20),
+    );
+    let w = sweep::Limits::default();
+    s.register(
+        Section::single(SWEEPS, "Parameter sweeps", vec![
+            Field::integer("max_combinations", "Most combinations of values").default(w.combinations as i64).range(1.0, 100_000.0)
+                .help("The more are tried, the more likely the best one is luck."),
+            Field::integer("max_seconds", "Longest run time (seconds)").default(w.time.as_secs() as i64).range(1.0, 3_600.0)
+                .help("Without the time to load prices. A sweep that takes longer is stopped and reports what it has. Apps such as an AI chat may stop waiting after about a minute."),
+            Field::integer("workers", "Backtests side by side").default(w.workers as i64).range(1.0, 64.0)
+                .help("Each one keeps a processor core busy that running bots may need."),
+            Field::number("test_pct", "Prices kept for the test period (%)").default(w.test_pct).range(1.0, 90.0)
+                .help("When a sweep does not say how long its test period is. The most recent prices are kept."),
+            Field::integer("min_trades", "Warn under this many closed trades").default(w.min_trades as i64).range(0.0, 100_000.0)
+                .help("In the training period or in the test period. 0 never warns."),
+            Field::number("max_gap_pct", "Warn when training and test differ by more than (%)").default(w.max_gap_pct).range(0.0, 1_000.0)
+                .help("The two results are compared as if both periods were equally long: the difference, in percent of the larger one. Over 100 means that one gained and the other lost."),
+        ])
+        .description("Trying many parameter values on past prices, ranked on a training period and checked on a later test period. Changes apply at once.")
+        .order(22),
     );
     let c = SimulatedCosts::default();
     s.register(
@@ -208,6 +229,22 @@ pub fn run_limits(s: &Settings) -> crate::runs::Limits {
     }
 }
 
+/// What a parameter sweep may do, and when it warns.
+pub fn sweep_limits(s: &Settings) -> sweep::Limits {
+    let d = sweep::Limits::default();
+    let Ok(r) = s.resolved(SWEEPS) else { return d };
+    let whole = |k: &str, least: i64| r.int(k).max(least) as usize;
+    let number = |k: &str, def: f64| r.values.get(k).and_then(Value::as_f64).unwrap_or(def);
+    sweep::Limits {
+        combinations: whole("max_combinations", 1),
+        time: Duration::from_secs(whole("max_seconds", 1) as u64),
+        workers: whole("workers", 1),
+        test_pct: number("test_pct", d.test_pct),
+        min_trades: whole("min_trades", 0),
+        max_gap_pct: number("max_gap_pct", d.max_gap_pct),
+    }
+}
+
 /// Keeps the live manager and the cluster client in step with Settings.
 pub fn wire(s: &Settings, live: Arc<live::Manager>, cluster: Arc<Cluster>) {
     live.set_limits(live_limits(s));
@@ -254,6 +291,7 @@ mod tests {
         let s = settings();
         assert_eq!(live_limits(&s), LiveLimits::default());
         assert_eq!(cluster_options(&s), ClusterOptions::default());
+        assert_eq!(sweep_limits(&s), sweep::Limits::default());
         assert_eq!(assistant_settings(&s).unwrap(), ezt_agent::settings::Settings::default());
         assert_eq!(s.str(SERVER, "host"), DEFAULT_HOST);
         assert_eq!(max_file_bytes(&s), 256 * 1024);

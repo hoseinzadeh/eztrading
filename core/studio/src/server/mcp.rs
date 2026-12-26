@@ -24,7 +24,7 @@ const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-0
 const SHOWN: usize = 15;
 
 /// The lists of a kept run that can be read whole.
-const RUN_PARTS: &[&str] = &["trades", "log", "equity", "days", "warnings"];
+const RUN_PARTS: &[&str] = &["trades", "log", "equity", "days", "warnings", "combinations"];
 
 const INVALID_REQUEST: i64 = -32600;
 const NO_SUCH_METHOD: i64 = -32601;
@@ -100,6 +100,18 @@ fn run_input() -> Value {
     )
 }
 
+/// The same for a run over past prices.
+fn past_input() -> Value {
+    with(
+        run_input(),
+        json!({
+            "bars": { "type": "integer", "minimum": 1, "description": "How many of the most recent bars to load from the provider (default 500). Leave it out when `start` is given." },
+            "start": { "type": "string", "description": "First day to load from the provider, such as 2024-01-01." },
+            "end": { "type": "string", "description": "Last day to load from the provider." },
+        }),
+    )
+}
+
 const TOOLS: &[Tool] = &[
     Tool {
         name: "read_guide",
@@ -152,27 +164,41 @@ const TOOLS: &[Tool] = &[
         effect: Effect::Reads,
         bots: false,
         input: || {
-            with(
-                run_input(),
-                json!({
-                    "bars": { "type": "integer", "minimum": 1, "description": "How many of the most recent bars to load from the provider (default 500). Leave it out when `start` is given." },
-                    "start": { "type": "string", "description": "First day to load from the provider, such as 2024-01-01." },
-                    "end": { "type": "string", "description": "Last day to load from the provider." },
-                }),
-            )
+            past_input()
         },
         required: &[],
     },
     Tool {
+        name: "sweep",
+        title: "Try many parameter values",
+        about: "Backtests every combination of lists of parameter values on a training period, ranks them by that alone, and shows beside each how it did in the later test period, which the ranking never saw. It can roll both periods forward through time (walk-forward). The best of many tries is partly luck: report how many combinations were tried, the test result and the warnings, not the training result alone, and do not sweep again until the test period looks good.",
+        effect: Effect::Reads,
+        bots: false,
+        input: || {
+            with(
+                past_input(),
+                json!({
+                    "values": { "type": "object", "additionalProperties": { "type": "array", "minItems": 1 }, "description": "The values to try for each parameter, by name, such as {\"fast\": [5, 10, 20], \"slow\": [50, 100]}, which makes 6 combinations. `params` holds the ones that stay the same." },
+                    "train_bars": { "type": "integer", "minimum": 2, "description": "Bars of the training period (default: all before the test period)." },
+                    "test_bars": { "type": "integer", "minimum": 2, "description": "Bars of the test period (default: a share of the most recent ones, set in Studio's Settings)." },
+                    "test_start": { "type": "string", "description": "First day of the test period, such as 2025-01-01, instead of `test_bars`." },
+                    "roll_forward": { "type": "boolean", "description": "Train on `train_bars`, test on the `test_bars` after them, move on by `test_bars` and repeat up to the last bar (default false). Needs both lengths." },
+                    "rank_by": { "type": "string", "enum": sweep::RankBy::NAMES, "description": "What makes a combination better in training: its `return` (default), or `return_per_drawdown`, the return divided by the largest fall on the way." },
+                }),
+            )
+        },
+        required: &["values"],
+    },
+    Tool {
         name: "read_backtest",
         title: "Read all of a backtest",
-        about: "Every trade, log line, day or bar of a run that `backtest` made, page by page. `backtest` itself shows only the ends of long lists. Runs are kept for a limited time.",
+        about: "Every trade, log line, day or bar of a run that `backtest` made, or every combination that `sweep` tried, page by page. Those tools show only the ends of long lists. Runs are kept for a limited time.",
         effect: Effect::Reads,
         bots: false,
         input: || {
             json!({
-                "run": { "type": "string", "description": "The `run` that backtest gave." },
-                "part": { "type": "string", "enum": RUN_PARTS, "description": "`trades`; `log`, the lines printed with printf; `equity`, the account's value after each bar; `days`, the profit and loss of each day and what was held at its end; `warnings`." },
+                "run": { "type": "string", "description": "The `run` that backtest or sweep gave." },
+                "part": { "type": "string", "enum": RUN_PARTS, "description": "`trades`; `log`, the lines printed with printf; `equity`, the account's value after each bar; `days`, the profit and loss of each day and what was held at its end; `warnings`; of a sweep, `combinations`, the best in training first." },
                 "from": { "type": "integer", "minimum": 0, "description": "Number of the first item (default 0). Go on with the `next` of the page before, until it is null." },
                 "count": { "type": "integer", "minimum": 1, "maximum": crate::runs::MAX_ITEMS, "description": "Items per page (default 100). A page of long lines may hold fewer." },
             })
@@ -262,7 +288,7 @@ fn instructions(caller: &Caller) -> String {
         "The person did not allow this app to start or stop bots; they can start one in Studio."
     };
     format!(
-        "EZTrading runs trading strategies written in SML, a small language for state machines. To make one: call read_guide, write the strategy, fix what check_strategy finds, save it with write_strategy, add tests and run them with run_tests, and try it with backtest. {bots} Trading with real money, brokerage accounts, keys and settings are only in Studio itself. Report results as they are, losses included; they are not investment advice."
+        "EZTrading runs trading strategies written in SML, a small language for state machines. To make one: call read_guide, write the strategy, fix what check_strategy finds, save it with write_strategy, add tests and run them with run_tests, and try it with backtest. To choose parameter values, use sweep rather than many backtests, and judge by its test period. {bots} Trading with real money, brokerage accounts, keys and settings are only in Studio itself. Report results as they are, losses included; they are not investment advice."
     )
 }
 
@@ -443,6 +469,22 @@ struct Control {
     sell_first: bool,
 }
 
+/// What a sweep takes beside the arguments of a backtest.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Sweep {
+    values: BTreeMap<String, Vec<Value>>,
+    train_bars: Option<usize>,
+    test_bars: Option<usize>,
+    test_start: Option<String>,
+    #[serde(default)]
+    roll_forward: bool,
+    #[serde(default)]
+    rank_by: sweep::RankBy,
+}
+
+const SWEEP_ONLY: &[&str] = &["values", "train_bars", "test_bars", "test_start", "roll_forward", "rank_by"];
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Page {
@@ -469,6 +511,11 @@ async fn call(state: &web::Data<AppState>, tool: &str, a: Value) -> Answer {
         }
         "run_tests" => tests(state, args(a)?).await,
         "backtest" => backtest(state, args(a)?).await,
+        "sweep" => {
+            let mut run = a;
+            let own = run.as_object_mut().map(|m| SWEEP_ONLY.iter().filter_map(|k| m.remove_entry(*k)).collect()).unwrap_or_default();
+            sweep(state, args(run)?, args(Value::Object(own))?).await
+        }
         "read_backtest" => read_backtest(state, args(a)?).await,
         "list_data_providers" => {
             let None_ {} = args(a)?;
@@ -586,7 +633,8 @@ fn unused(fields: &[(&str, bool)]) -> Result<(), String> {
     fields.iter().find(|(_, given)| *given).map_or(Ok(()), |(name, _)| Err(format!("`{name}` is not an argument of this tool")))
 }
 
-async fn backtest(state: &web::Data<AppState>, r: Run) -> Answer {
+/// The page's request for a run over past prices.
+async fn past_run(state: &web::Data<AppState>, r: Run) -> Result<BacktestReq, String> {
     unused(&[("name", r.name.is_some()), ("warmup_bars", r.warmup_bars.is_some()), ("max_drawdown_pct", r.max_drawdown_pct.is_some()), ("max_position_value", r.max_position_value.is_some())])?;
     let (source, _) = source_of(state, r.strategy, r.source).await?;
     let symbol = if r.symbols.is_empty() { "TEST".to_owned() } else { r.symbols.join(", ") };
@@ -597,8 +645,16 @@ async fn backtest(state: &web::Data<AppState>, r: Run) -> Answer {
         }
         None => json!({ "kind": "generate", "symbol": symbol, "generator": r.generated_prices.unwrap_or_else(|| json!({})) }),
     };
-    let request = given(json!({ "source": source, "machine": r.machine, "params": r.params, "data": data, "initial_cash": r.initial_cash, "fee_bps": r.fee_bps, "slippage_bps": r.slippage_bps, "fill": r.fill, "calendar": r.calendar }));
-    let v = json_of(run_backtest(state.clone(), web::Json(args(request)?)).await).await?;
+    args(given(json!({ "source": source, "machine": r.machine, "params": r.params, "data": data, "initial_cash": r.initial_cash, "fee_bps": r.fee_bps, "slippage_bps": r.slippage_bps, "fill": r.fill, "calendar": r.calendar })))
+}
+
+fn kind_of_prices(r: &Run) -> &'static str {
+    if r.provider.is_some() { "real past prices" } else { "generated, not real" }
+}
+
+async fn backtest(state: &web::Data<AppState>, r: Run) -> Answer {
+    let prices = kind_of_prices(&r);
+    let v = json_of(run_backtest(state.clone(), web::Json(past_run(state, r).await?)).await).await?;
     if v["ok"] != json!(true) {
         return Err(text(&v["error"])?);
     }
@@ -611,7 +667,7 @@ async fn backtest(state: &web::Data<AppState>, r: Run) -> Answer {
     text(&json!({
         "run": kept.as_ref().ok(),
         "run_note": kept.as_ref().map_or_else(|e| format!("All of this run cannot be read later: {e}"), |_| "Read every trade, log line, day and bar with read_backtest.".to_owned()),
-        "prices": if r.provider.is_some() { "real past prices" } else { "generated, not real" },
+        "prices": prices,
         "from": bars.first().map(|x| &x["label"]),
         "to": bars.last().map(|x| &x["label"]),
         "symbols": b["symbols"],
@@ -628,6 +684,51 @@ async fn backtest(state: &web::Data<AppState>, r: Run) -> Answer {
         "log": last(&b["logs"]),
         "ai_calls_answered_with_fallbacks": b["ai_fallbacks"],
     }))
+}
+
+async fn sweep(state: &web::Data<AppState>, r: Run, s: Sweep) -> Answer {
+    let prices = kind_of_prices(&r);
+    let plan = sweep::Plan { values: s.values, train_bars: s.train_bars, test_bars: s.test_bars, test_start: s.test_start, roll_forward: s.roll_forward, rank_by: s.rank_by };
+    let req = past_run(state, r).await?;
+    if req.source.len() > state.max_file_bytes() {
+        return Err("source is too large".into());
+    }
+    let st = state.clone();
+    let done = web::block(move || {
+        let (report, notes) = sweep_value(&st, req, plan)?;
+        // Every combination of every training period, which may be many.
+        let all: Vec<Value> = report.windows.iter().flat_map(|w| w.rows.iter().map(|row| with(json!(row), json!({ "training_from": w.train.from, "test_from": w.test.from })))).collect();
+        let kept = st.runs().keep(&json!({ "combinations": all, "warnings": report.warnings }));
+        Ok::<_, Value>((report, notes, kept))
+    });
+    let (report, notes, kept) = match done.await.map_err(|e| e.to_string())? {
+        Ok(done) => done,
+        Err(answer) => return Err(text(&answer["error"])?),
+    };
+    let mut v = json!({
+        "run": kept.as_ref().ok(),
+        "run_note": kept.as_ref().map_or_else(|e| format!("The combinations cannot be read later: {e}"), |_| "Read every combination with read_backtest, part `combinations`.".to_owned()),
+        "prices": prices,
+        "combinations": report.combinations,
+        "combinations_tried": report.combinations_tried,
+        "backtests": report.backtests,
+        "ranked_by": report.ranked_by,
+        "how_to_read": format!("Ranked by the training period only. The best of {} looks good partly because it was picked; `test` is what it did on later prices. Trying again with other values uses up the test period too.", report.combinations_tried),
+        "warnings": report.warnings.iter().chain(&notes).collect::<Vec<_>>(),
+    });
+    let more = match &report.test_periods_together {
+        None => {
+            let w = &report.windows[0];
+            json!({ "training_period": w.train, "test_period": w.test, "best_first": w.rows[..w.rows.len().min(SHOWN)] })
+        }
+        Some(together) => json!({
+            "test_periods_together": together,
+            "bars_left_out_at_the_start": report.bars_left_out,
+            "periods": ends(&report.windows.iter().map(|w| json!({ "training_period": w.train, "test_period": w.test, "tried": w.tried, "best": w.rows.first() })).collect()),
+        }),
+    };
+    v = with(v, more);
+    text(&v)
 }
 
 /// The days of a run in short.
@@ -854,6 +955,29 @@ mod tests {
         assert!(tool!("backtest", json!({ "strategy": "mine.sm", "provider": "none" })).1);
         assert!(tool!("run_tests", json!({ "strategy": "mine.sm" })).0.as_str().unwrap().contains("no saved tests"));
         assert_eq!(tool!("list_data_providers", json!({})).0["providers"], json!([]));
+
+        // Many parameter values at once.
+        let sized = "machine S { param sym: Symbol; param size: int = 1; param account: Account = SandBox; init { launch (p, IN); } process p { listen Tickers[sym]; \
+            state IN: goto OUT { account.buy(sym, size); } state OUT: goto IN { account.sell(sym, size); } } }";
+        state.settings.update(config::LIMITS, json!({ "runs_kept": 5 }).as_object().unwrap()).unwrap();
+        let trend = json!({ "kind": "trend_up", "bars": 200 });
+        let (v, failed) = tool!("sweep", json!({ "source": sized, "generated_prices": trend, "values": { "size": (1..=20).collect::<Vec<_>>() } }));
+        assert!(!failed && v["combinations"] == 20 && v["combinations_tried"] == 20 && v["best_first"].as_array().unwrap().len() == SHOWN, "{v}");
+        assert_eq!((&v["training_period"]["bars"], &v["test_period"]["bars"], &v["prices"]), (&json!(140), &json!(60), &json!("generated, not real")));
+        assert!(v["best_first"][0]["train"]["return_pct"].as_f64() >= v["best_first"][1]["train"]["return_pct"].as_f64() && v["best_first"][0]["test"]["return_pct"].is_number());
+        let (p, failed) = tool!("read_backtest", json!({ "run": v["run"], "part": "combinations", "from": 15 }));
+        assert!(!failed && p["total"] == 20 && p["items"][4]["rank"] == 20 && p["items"][4]["values"]["size"].is_number(), "{p}");
+        let rolling = json!({ "source": sized, "generated_prices": trend, "values": { "size": [1, 9] }, "train_bars": 60, "test_bars": 20, "roll_forward": true, "rank_by": "return_per_drawdown" });
+        let (v, failed) = tool!("sweep", rolling);
+        assert!(!failed && v["test_periods_together"]["periods"] == 7 && v["periods"]["count"] == 7 && v["backtests"] == 14, "{v}");
+        assert!(v["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().starts_with("Few trades")), "{v}");
+        for wrong in [json!({ "values": { "size": [1] } }), json!({ "source": sized }), json!({ "source": sized, "values": { "size": 3 } }), json!({ "source": sized, "values": { "size": [1] }, "name": "x" }), json!({ "source": sized, "values": { "size": [1] }, "rank_by": "luck" })] {
+            assert!(tool!("sweep", wrong).1, "{wrong}");
+        }
+        state.settings.update(config::SWEEPS, json!({ "max_combinations": 3 }).as_object().unwrap()).unwrap();
+        // The limit comes before anything is loaded.
+        let (v, failed) = tool!("sweep", json!({ "source": sized, "provider": "none", "values": { "size": [1, 2, 3, 4] } }));
+        assert!(failed && v.to_string().contains("more than the 3 allowed"), "{v}");
 
         // A strategy that reads `session` needs a trading calendar from Settings and real dates.
         let hours = "machine H { param sym: Symbol; init { launch (p, A); } process p { listen Tickers[sym]; state A: goto B on session.is_open; state B; } }";
