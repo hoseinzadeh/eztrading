@@ -259,8 +259,8 @@ impl Compile for Expr {
                     } else if op.as_str() == "::" {
                         lines << lhs.header() << op << rhs.header()
                     } else if op.as_str() == "/" || op.as_str() == "%" {
-                        // real division and an error on zero, as in Studio
-                        let f = if op.as_str() == "/" { "sml::div" } else { "sml::rem" };
+                        // real division and an error on zero, as in Studio (`sml::div` is the function `div`)
+                        let f = if op.as_str() == "/" { "sml::quotient" } else { "sml::rem" };
                         lines << f << "(" << lhs.header() << ", " << rhs.header() << ")"
                     } else if lhs.is_str_literal() || rhs.is_str_literal() {
                         // "a" + x joins text and "b" > "a" compares text (C++ would use the pointers)
@@ -503,7 +503,7 @@ impl Expr {
 /// Names from Studio's standard library. A call to one of them that the strategy does not define
 /// itself goes to the runtime's `sml::` version, which behaves like Studio's.
 pub const STDLIB: &[&str] = &[
-    "printf", "abs", "min", "max", "sqrt", "pow", "ln", "log", "log10", "exp", "floor", "ceil", "round", "clamp", "sign",
+    "printf", "abs", "min", "max", "sqrt", "pow", "ln", "log", "log10", "exp", "floor", "ceil", "round", "div", "clamp", "sign",
     "len", "str", "num", "format", "sum", "mean", "bar_index", "crosses_above", "crosses_below", "is_nan",
 ];
 

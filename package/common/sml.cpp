@@ -551,13 +551,17 @@ int cmp(const Value &a, const Value &b) {
     return x < y ? -1 : x > y ? 1 : 0; // NaN compares false either way, as in Studio
 }
 
-double div(double a, double b) {
+double quotient(double a, double b) {
     if (b == 0.0) fail("division by zero");
     return a / b;
 }
 double rem(double a, double b) {
     if (b == 0.0) fail("division by zero");
     return std::fmod(a, b);
+}
+double div(double a, double b) {
+    double rest = rem(a, b);
+    return std::round((a - rest) / b) + 0.0; // + 0.0: no "-0"
 }
 
 // ---- Text ------------------------------------------------------------------------------------
