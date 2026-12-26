@@ -72,12 +72,14 @@ squiggles in the editor:
 | Source | When | Examples |
 | --- | --- | --- |
 | Parser | as you type | `syntax error: unexpected `of`, expected …` with line and column |
-| Analysis | as you type | `goto` to a state that does not exist; `launch` of an unknown process; unreachable states; a process that is never launched; unused parameters; orders in a state whose transitions are all guarded (they repeat on every wake-up) |
+| Analysis | as you type | `goto` to a state that does not exist; `launch` of an unknown process; unreachable states; a process that is never launched; unused parameters; orders in a state whose transitions are all guarded (they repeat on every wake-up); a field or method that a ticker, the account, a position or an order does not have, with the likely name (`clsoe`: did you mean `close`?) |
 | Compiler | **⋯ → Compile** | whatever the real `compile` binary rejects |
 | Simulator | after a failed backtest | the line of a construct it cannot run |
 
 The real compiler checks only syntax and a few names; it accepts a `goto` to a
 state that does not exist. The analysis exists to cover that gap, so look at both.
+`ezt-studio --check my_strategy.sm` prints the analysis in a terminal and exits with
+status 1 if there are errors.
 
 ## Diagram
 

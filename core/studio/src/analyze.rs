@@ -3,6 +3,7 @@
 //! processes that are never launched, and so on.
 
 use crate::ast::{walk_expr, walk_stmt_exprs, walk_stmts, Expr, Stmt, StmtKind};
+use crate::members::MemberCheck;
 use crate::model::{Diagnostic, Interval, Machine, Severity, Strategy};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -14,10 +15,22 @@ pub fn analyze(s: &Strategy) -> Vec<Diagnostic> {
     for m in &s.machines {
         machine(m, &mut out);
         calls(s, m, &mut out);
+        members(s, m, &mut out);
     }
     loops(s, &mut out);
-    out.dedup();
     out.sort_by_key(|d| (d.line, d.col));
+    // What machines share (top-level functions and events) is looked at once per machine.
+    let mut seen: Vec<Diagnostic> = vec![];
+    out.retain(|d| {
+        if seen.last().is_some_and(|s| (s.line, s.col) != (d.line, d.col)) {
+            seen.clear();
+        }
+        let new = !seen.contains(d);
+        if new {
+            seen.push(d.clone());
+        }
+        new
+    });
     out
 }
 
@@ -236,6 +249,31 @@ fn calls(s: &Strategy, m: &Machine, out: &mut Vec<Diagnostic>) {
     }
 }
 
+/// Fields and methods that a ticker, the account, a position or an order does not
+/// have. They would stop the run, but only once the line is reached.
+fn members(s: &Strategy, m: &Machine, out: &mut Vec<Diagnostic>) {
+    let bodies = bodies(s, m);
+    let names = MemberCheck::new(s, m, &bodies);
+    let mut check = |e: &Expr, line: usize, col: usize| names.check(e, &mut |msg| out.push(Diagnostic::new(line, col, Severity::Error, msg)));
+    for body in &bodies {
+        walk_stmt_exprs(body, &mut |e, line| check(e, line, 1));
+    }
+    for p in &m.params {
+        p.default.iter().for_each(|e| check(e, p.line, 1));
+    }
+    for p in &m.processes {
+        if let Interval::Every(e) = &p.interval {
+            check(e, p.line, 1);
+        }
+        for g in p.states.iter().flat_map(|st| &st.gotos) {
+            g.guard.iter().for_each(|e| check(e, g.line, g.col));
+        }
+    }
+    for l in &m.launches {
+        l.args.iter().for_each(|e| check(e, l.line, l.col));
+    }
+}
+
 fn calls_ai(e: &Expr) -> bool {
     let mut found = false;
     walk_expr(e, &mut |x| {
@@ -324,6 +362,21 @@ mod tests {
     #[test]
     fn shipped_example_is_clean() {
         assert_eq!(messages(include_str!("../../../examples/threshold.sm")), Vec::<String>::new());
+    }
+
+    #[test]
+    fn no_strategy_in_the_repository_has_an_error() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut seen = 0;
+        for dir in ["examples", "tests", "tests/parity"] {
+            for f in std::fs::read_dir(root.join(dir)).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "sm")) {
+                let s = parse(&std::fs::read_to_string(&f).unwrap()).unwrap();
+                let errors: Vec<_> = analyze(&s).into_iter().filter(|d| d.severity == Severity::Error).collect();
+                assert!(errors.is_empty(), "{}: {errors:?}", f.display());
+                seen += 1;
+            }
+        }
+        assert!(seen > 20, "found only {seen} strategies");
     }
 
     #[test]

@@ -125,7 +125,7 @@ simply false until then, so no extra check is needed.
 | `account.buy(sym, 1000)` to spend $1,000 | It buys 1,000 **shares** | Divide by the price |
 | An order in a state whose `goto` has an `on` | It orders again on every bar | Give the order its own state |
 | No `every` and no `listen` | It never wakes up on a cluster | Add one |
-| A made-up function, such as `T.macd()` | The compiler **accepts** it, and the run stops with an error | Use only what this page or the reference lists, and run a test |
+| A made-up field or function, such as `T.macd()` or `T.time` | Studio and the connector report it with its line. The compiler alone **accepts** it, and the run stops with an error when it gets there | Use only what this page or the reference lists, and check with Studio |
 | A variable called `top`, `ref`, `event`, `signal`, `on` or `every` | `... is a reserved word` | Use `top_price`, `trigger` and so on |
 | The words `and`, `or`, `not` | A syntax error | Use the symbols shown under the cheat sheet |
 | `5%` | A syntax error | `0.05` |
@@ -133,8 +133,10 @@ simply false until then, so no extra check is needed.
 
 ## Check it, then test it
 
-The compiler finds syntax errors and states that don't exist. It does not find a
-misspelt function or a strategy that never trades, so **always run a test too**.
+The compiler finds syntax errors and states that don't exist. Studio's check (the
+page, the `check_strategy` tool and `--check` below) also finds misspelt fields and
+methods of a price, the account, a position or an order: `clsoe`: did you mean
+`close`? Neither finds a strategy that never trades, so **always run a test too**.
 
 A test is a list of daily prices and what should happen. This one belongs to the
 strategy above. In a workspace it is saved beside it, as `NAME.test.json`:
@@ -184,7 +186,8 @@ averages cross on bar 5 (rule 3).
 
   ```sh
   cargo build --workspace                               # once
-  cargo run -q -p agent -- check my_strategy.sm         # syntax and states
+  cargo run -q -p agent -- check my_strategy.sm         # syntax and states, with the compiler
+  cargo run -q -p studio -- --check my_strategy.sm      # misspelt names and other mistakes
   ```
 
   To run tests without the page, start a Studio for scripts in one terminal:
