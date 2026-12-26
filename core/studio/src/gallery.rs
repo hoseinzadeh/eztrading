@@ -122,6 +122,21 @@ pub fn catalog() -> Value {
     json!({ "entries": entries })
 }
 
+/// The `trading_hours` part of the setup file for the same API as `saved`, a mapping of this kind
+/// that was saved before there was one: the file with the same addresses, or else the same name
+/// (an address can be changed, from a provider's sandbox to its real one for example).
+pub fn trading_hours_for(kind: &str, saved: &Value) -> Option<Value> {
+    let addresses = |m: &Value| -> Vec<Value> {
+        let environments = m["environments"].as_object().into_iter().flatten().map(|(_, e)| e["base_url"].clone());
+        std::iter::once(m["base_url"].clone()).chain(environments).filter(|a| !a.is_null()).collect()
+    };
+    let name = |m: &Value| m["name"].as_str().or(m["api"].as_str()).map(str::to_owned);
+    let setups = ENTRIES.iter().filter(|e| e.setup.contains("\"trading_hours\"")).filter_map(|e| serde_json::from_str::<Value>(e.setup).ok());
+    let bodies: Vec<Value> = setups.flat_map(|s| s["configs"].as_array().cloned().unwrap_or_default()).filter(|c| c["kind"] == kind && !c["body"]["trading_hours"].is_null()).map(|c| c["body"].clone()).collect();
+    let same = bodies.iter().find(|b| addresses(b) == addresses(saved)).or_else(|| bodies.iter().find(|b| name(b) == name(saved)))?;
+    Some(same["trading_hours"].clone())
+}
+
 /// A logo file and its content type.
 pub fn logo(name: &str) -> Option<(&'static str, &'static [u8])> {
     let (name, bytes) = LOGOS.iter().find(|(n, _)| *n == name)?;

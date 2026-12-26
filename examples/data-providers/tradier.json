@@ -111,6 +111,7 @@
           "poll_secs": 5
         },
         "trading_hours": {
+          "name": "us-stocks",
           "path": "/v1/markets/calendar",
           "query": {
             "year": "{year}",

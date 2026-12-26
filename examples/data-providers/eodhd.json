@@ -138,6 +138,7 @@
           "poll_secs": 300
         },
         "trading_hours": {
+          "name": "us-stocks",
           "path": "/v2/exchange-details/US",
           "at": "data.ExchangeHolidays",
           "time_zone": "America/New_York",

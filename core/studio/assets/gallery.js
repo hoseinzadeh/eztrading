@@ -47,10 +47,10 @@ function serviceMark(name, logo) {
 /** The line that goes with every list of logos. */
 const ownersNote = () => el('p', { className: 'hint svc-owners', textContent: 'Names and logos belong to their owners. EZTrading is not affiliated with them or endorsed by them.' });
 
-/** A button for each service of a group. A long list starts with its first few. */
-function galleryButtons(group) {
+/** A button for each service of a group, or of a list of entries. A long list starts with its first few. */
+function galleryButtons(which) {
   const grid = el('div', { className: 'svc-grid' });
-  const entries = gallery.entries.filter((e) => e.group === group);
+  const entries = Array.isArray(which) ? which : gallery.entries.filter((e) => e.group === which);
   // One more button than fits is no longer than the "Show all" that would stand for it.
   const long = entries.length > GALLERY_FIRST + 2;
   entries.forEach((entry, n) => {

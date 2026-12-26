@@ -84,6 +84,11 @@ impl Auth {
         self.accounts.users().iter().filter(|u| !u.owner && !u.pending).filter_map(|u| self.open_workspace(&u.name).err()).collect()
     }
 
+    /// The owner's workspace and every open one of the other accounts.
+    pub fn workspaces(&self) -> Vec<web::Data<AppState>> {
+        std::iter::once(self.owner.clone()).chain(self.members().values().cloned()).collect()
+    }
+
     /// Stops the deployment threads of every member (their state is on disk).
     pub fn shutdown(&self) {
         for s in self.members().values() {

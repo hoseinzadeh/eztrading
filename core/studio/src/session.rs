@@ -16,7 +16,13 @@ pub const NAME: &str = "session";
 pub const FIELDS: [&str; 5] = ["date", "minute", "minutes_left", "is_open", "is_last_bar"];
 /// The Settings section that holds the calendars.
 pub const SECTION: &str = "calendars";
-const KIND: &str = "calendar";
+pub(crate) const KIND: &str = "calendar";
+/// The connection a calendar is filled from: `data:<provider>` or `broker:<connection>`.
+pub(crate) const SOURCE: &str = "source";
+/// Unix seconds.
+pub(crate) const FILLED_AT: &str = "filled_at";
+pub(crate) const COVERS_FROM: &str = "covers_from";
+pub(crate) const COVERS_TO: &str = "covers_to";
 
 /// Where `session` gets its values in a run.
 #[derive(Debug, Clone, Default)]
@@ -196,6 +202,11 @@ pub fn register(s: &Settings) {
             Field::list("special", "Days with other hours").placeholder("2026-12-24 08:00-12:30").help("Half days, for example."),
             Field::list("symbols", "Symbols").placeholder("BTC/*").help("The symbols of this market. `*` stands for any text."),
             Field::bool("default", "Use for symbols that no calendar lists"),
+            // Of a calendar that is filled from a provider: see `calendar_fill`.
+            Field::text(SOURCE, "Filled from").hidden(),
+            Field::integer(FILLED_AT, "Last filled").hidden(),
+            Field::text(COVERS_FROM, "Filled from the date").hidden(),
+            Field::text(COVERS_TO, "Filled to the date").hidden(),
         ])])
         .description("When each market is open. A strategy that reads `session` (the date, the minutes since the open and until the close) uses the calendar of its first symbol. Changes apply to backtests at once, and to bots started from then on.")
         .order(25),
@@ -204,7 +215,7 @@ pub fn register(s: &Settings) {
     s.register_tester(SECTION, KIND, Arc::new(test));
 }
 
-fn calendar(r: &Resolved) -> Calendar {
+pub(crate) fn calendar(r: &Resolved) -> Calendar {
     Calendar { name: r.name.clone(), time_zone: r.str("time_zone"), hours: r.list("hours"), closed: r.list("closed"), special: r.list("special") }
 }
 

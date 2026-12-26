@@ -70,6 +70,7 @@
           }
         },
         "trading_hours": {
+          "name": "us-stocks",
           "path": "/v2/calendar",
           "query": {
             "start": "{start}",

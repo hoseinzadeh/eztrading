@@ -245,6 +245,7 @@
           }
         },
         "trading_hours": {
+          "name": "us-stocks",
           "path": "/v1/markets/calendar",
           "query": {
             "year": "{year}",

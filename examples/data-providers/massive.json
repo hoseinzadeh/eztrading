@@ -124,6 +124,7 @@
           "poll_secs": 15
         },
         "trading_hours": {
+          "name": "us-stocks",
           "path": "/v1/marketstatus/upcoming",
           "when": "exchange=NYSE",
           "time_zone": "America/New_York",

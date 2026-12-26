@@ -328,6 +328,10 @@ td.st-filled { color: var(--good); } td.st-rejected, td.st-canceled, td.st-expir
 .conn-list .cn { display: flex; align-items: center; gap: 8px; font-weight: 600; }
 .conn-list .cn .btn { font-size: 11px; padding: 1px 9px; }
 .conn-list .cn .grow { flex: 1; }
+.cal-problem { color: var(--bad) !important; }
+.cal-follow { margin-top: 6px; }
+.cal-follow .btn { font-size: 11px; padding: 1px 9px; }
+.cal-fill { border: 1px solid var(--line); border-radius: var(--radius); padding: 4px 14px 12px; margin: 12px 0; }
 .conn-list .cd { color: var(--muted); font-size: 11.5px; margin-top: 3px; overflow-wrap: anywhere; }
 
 /* AI chat */

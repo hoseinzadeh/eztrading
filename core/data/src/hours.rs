@@ -28,6 +28,10 @@ const PLACEHOLDERS: [&str; 4] = ["start", "end", "year", "month"];
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct TradingHours {
+    /// What to call the calendar in Settings, unless the person gives it another name, e.g.
+    /// `us-stocks`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// `at` is the list of days. Placeholders: `{start} {end}` (`YYYY-MM-DD`), or `{year}` with or
     /// without `{month}` for an API that answers one year or one month at a time.
     #[serde(flatten)]
@@ -193,6 +197,9 @@ impl TradingHours {
         if let Some(b) = &self.request.body {
             json::render_value(b, &vars).map_err(|e| format!("`trading_hours.body`: {e}"))?;
         }
+        if self.name.as_deref().is_some_and(|n| n.is_empty() || n.len() > 40 || !n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')) {
+            return Err("`trading_hours.name` has 1 to 40 letters, digits, `-` or `_`".into());
+        }
         if self.uses("month") && !self.uses("year") {
             return Err("`trading_hours`: `{month}` needs `{year}` too".into());
         }
@@ -317,7 +324,7 @@ impl TradingHours {
         };
         let (week, closed, special) = if self.exceptions_only() { self.differing(&days, &reply)? } else { listed(&days, from, to)? };
         let calendar = Calendar {
-            name: String::new(),
+            name: self.name.clone().unwrap_or_default(),
             time_zone: self.time_zone.clone(),
             hours: week_lines(&week),
             closed: closed.iter().map(NaiveDate::to_string).collect(),
