@@ -360,33 +360,65 @@ mod tests {
         std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
     }
 
-    #[test]
-    fn each_price_wakes_the_strategy_within_milliseconds() {
-        const N: usize = 300;
-        let (port, _) = stand_in(|_, send| {
-            std::thread::sleep(Duration::from_millis(100)); // let the deployment start listening
-            for i in 0..N {
-                send(100.0 + (i % 10) as f64);
-                std::thread::sleep(Duration::from_millis(2));
+    /// A stand-in whose prices the test sends itself, one by one, on its first connection. This
+    /// lets a test wait for the strategy instead of guessing how fast the machine is.
+    fn driven() -> (u16, mpsc::Sender<f64>) {
+        let (prices, queue) = mpsc::channel::<f64>();
+        let queue = Mutex::new(queue);
+        let (port, _) = stand_in(move |conn, send| {
+            if conn == 0 {
+                queue.lock().unwrap().iter().for_each(send);
             }
             true
         });
+        (port, prices)
+    }
+
+    #[test]
+    fn each_price_wakes_the_strategy_within_milliseconds() {
+        const N: usize = 300;
+        let (port, prices) = driven();
         let dir = tempfile::tempdir().unwrap();
         let m = manager(dir.path(), port);
         let s = m.deploy(request(ON_EACH_PRICE, stream(0))).unwrap();
         let dep = m.get(&s.id).unwrap();
-        wait_until("every price", || dep.detail(&Cursor::default()).summary.last_price == Some(109.0) && steps(&dep) >= N * 9 / 10);
-        std::thread::sleep(Duration::from_millis(50));
+        // Prices that queue up during a step share the next one, so each price goes out only once
+        // the one before it has had its step.
+        for i in 0..N {
+            let price = 100.0 + (i % 10) as f64;
+            prices.send(price).unwrap();
+            wait_until("the step of this price", || steps(&dep) > i);
+            let now = dep.summary();
+            assert_eq!((now.bars, now.last_price), (i + 1, Some(price)), "one step for each price, at that price");
+        }
         let d = dep.detail(&Cursor::default());
         let lat = d.feed_health.latency.clone().expect("latency is measured");
         println!(
             "stream: {} prices sent, {} steps; arrival to wake p50 {:.3} ms, p99 {:.3} ms, max {:.3} ms; to step end p50 {:.3} ms, p99 {:.3} ms",
             N, d.summary.bars, lat.p50_wake_ms, lat.p99_wake_ms, lat.max_wake_ms, lat.p50_done_ms, lat.p99_done_ms
         );
-        assert!(d.summary.bars <= N, "never more steps than prices");
-        assert_eq!(d.trade_count, d.summary.bars, "the listening process woke on every step");
+        assert_eq!(d.trade_count, N, "the listening process woke on every price");
         assert!(lat.p99_wake_ms < limit_ms("EZT_MAX_WAKE_MS", 25.0), "p99 {} ms", lat.p99_wake_ms);
         assert!(d.summary.last_label.as_deref().is_some_and(|l| l.contains('.')), "steps are labelled to the millisecond");
+        m.shutdown();
+    }
+
+    #[test]
+    fn prices_faster_than_the_strategy_share_steps_and_the_newest_is_never_lost() {
+        const N: usize = 300;
+        let (port, prices) = driven();
+        let dir = tempfile::tempdir().unwrap();
+        let m = manager(dir.path(), port);
+        let s = m.deploy(request(ON_EACH_PRICE, stream(0))).unwrap();
+        let dep = m.get(&s.id).unwrap();
+        for i in 1..=N {
+            prices.send(i as f64).unwrap();
+        }
+        wait_until("the newest price", || dep.summary().last_price == Some(N as f64));
+        let d = dep.detail(&Cursor { bars_from: Some(0), ..Default::default() });
+        assert!(d.summary.bars <= N, "never more steps than prices");
+        assert!(d.series.close.windows(2).all(|w| w[0] < w[1]), "each step has newer prices than the one before");
+        assert_eq!(d.trade_count, d.summary.bars, "the listening process woke on every step");
         m.shutdown();
     }
 
@@ -413,21 +445,23 @@ mod tests {
 
     #[test]
     fn min_step_merges_prices_that_arrive_in_between() {
-        let (port, _) = stand_in(|_, send| {
-            std::thread::sleep(Duration::from_millis(50));
-            for i in 0..100 {
-                send(100.0 + i as f64);
-                std::thread::sleep(Duration::from_millis(3));
-            }
-            true
-        });
+        let (port, prices) = driven();
         let dir = tempfile::tempdir().unwrap();
         let m = manager(dir.path(), port);
+        let began = Instant::now();
         let s = m.deploy(request(ON_EACH_PRICE, stream(100))).unwrap();
         let dep = m.get(&s.id).unwrap();
-        wait_until("the last price", || dep.detail(&Cursor::default()).summary.last_price == Some(199.0));
+        prices.send(100.0).unwrap();
+        wait_until("the first price", || steps(&dep) == 1);
+        for i in 1..100 {
+            prices.send(100.0 + i as f64).unwrap();
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        wait_until("the last price", || dep.summary().last_price == Some(199.0));
         let n = steps(&dep);
-        assert!((2..=6).contains(&n), "about one step per 100 ms over 300 ms, got {n}");
+        // Steps are at least 100 ms apart, however long the prices took on this machine.
+        let most = 1 + (began.elapsed().as_millis() / 100) as usize;
+        assert!((2..=most).contains(&n), "at most one step per 100 ms ({most}), got {n}");
         m.shutdown();
     }
 
