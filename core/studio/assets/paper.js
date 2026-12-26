@@ -71,7 +71,7 @@ async function paperShow(id) {
   const s = r.summary;
   $('pp-detail').hidden = false;
   $('pp-title').textContent = s.name;
-  $('pp-sub').textContent = `${s.symbols.join(', ')} · ${s.execution === 'simulated' ? 'simulated account' : 'orders go to ' + s.execution} · started ${new Date(s.created_ms).toLocaleDateString()}` + (s.reason ? ` · ${s.reason}` : '');
+  $('pp-sub').textContent = `${s.symbols.join(', ')} · ${s.execution === 'simulated' ? 'simulated account' : 'orders go to ' + s.execution} · started ${new Date(s.created_ms).toLocaleDateString()}` + (s.reason ? ` · ${s.reason}` : '') + (r.costs ? `. ${r.costs.note}` : '');
   const kpis = $('pp-kpis');
   kpis.textContent = '';
   const kpi = (label, value, good) => {
@@ -87,6 +87,8 @@ async function paperShow(id) {
   kpi('Worst drop holding', s.buy_hold_max_drawdown_pct.toFixed(1) + '%');
   kpi('Trades', String(s.fills));
   kpi('Winning trades', r.win_rate_pct === null ? '–' : r.win_rate_pct.toFixed(0) + '%');
+  if (r.costs) kpi('Trading costs', ppUsd(r.costs.total_paid));
+  if (r.costs && r.costs.total_paid) kpi('Return before costs', ppPct(r.costs.return_before_costs_pct));
   kpi('Days', String(s.days));
 
   paper.charts.forEach((c) => c.destroy());

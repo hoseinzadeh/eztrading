@@ -5,7 +5,7 @@
 //! [`crate::settings`] and `docs/settings.md`.
 
 use crate::cluster::{Cluster, ClusterOptions};
-use crate::live::{self, LiveLimits};
+use crate::live::{self, LiveLimits, SimulatedCosts};
 use crate::settings::{Field, Resolved, Section, Settings, TestStep};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -13,6 +13,7 @@ use std::time::Duration;
 
 pub const SERVER: &str = "server";
 pub const LIMITS: &str = "limits";
+pub const SIMULATED: &str = "simulated";
 pub const CLUSTER: &str = "cluster";
 pub const ASSISTANT: &str = "assistant";
 pub const COMPILER: &str = "compiler";
@@ -55,6 +56,17 @@ pub fn register(s: &Settings) {
         ])
         .description("Sizes and counts. Changes apply at once.")
         .order(20),
+    );
+    let c = SimulatedCosts::default();
+    s.register(
+        Section::single(SIMULATED, "Simulated trading costs", vec![
+            Field::number("fee_bps", "Fee per trade (bps, 100 = 1%)").default(c.fee_bps).range(0.0, 1000.0)
+                .help("Charged on the value of every buy and sell."),
+            Field::number("slippage_bps", "Slippage (bps, 100 = 1%)").default(c.slippage_bps).range(0.0, 1000.0)
+                .help("How much worse than the price market and stop orders fill: what the gap between the buying and the selling price costs you."),
+        ])
+        .description("What trading costs in backtests and practice bots that do not say so themselves. Zero makes results look better than they would be. Bots keep the costs they started with, and orders at a brokerage never get these.")
+        .order(25),
     );
     let c = ClusterOptions::default();
     s.register(
@@ -140,6 +152,12 @@ pub fn live_limits(s: &Settings) -> LiveLimits {
     }
 }
 
+pub fn simulated_costs(s: &Settings) -> SimulatedCosts {
+    let r = s.resolved(SIMULATED).ok();
+    let bps = |k: &str| r.as_ref().and_then(|r| r.values.get(k)).and_then(Value::as_f64).unwrap_or(0.0);
+    SimulatedCosts { fee_bps: bps("fee_bps"), slippage_bps: bps("slippage_bps") }
+}
+
 pub fn cluster_options(s: &Settings) -> ClusterOptions {
     cluster_options_from(&s.resolved(CLUSTER).unwrap_or_else(|_| Resolved { name: CLUSTER.into(), kind: String::new(), values: Default::default() }))
 }
@@ -174,6 +192,9 @@ pub fn max_file_bytes(s: &Settings) -> usize {
 /// Keeps the live manager and the cluster client in step with Settings.
 pub fn wire(s: &Settings, live: Arc<live::Manager>, cluster: Arc<Cluster>) {
     live.set_limits(live_limits(s));
+    live.set_simulated_costs(simulated_costs(s));
+    let l = live.clone();
+    s.on_change(SIMULATED, Arc::new(move |s: &Settings| l.set_simulated_costs(simulated_costs(s))));
     cluster.set_options(cluster_options(s));
     s.on_change(LIMITS, Arc::new(move |s: &Settings| live.set_limits(live_limits(s))));
     s.on_change(CLUSTER, Arc::new(move |s: &Settings| cluster.set_options(cluster_options(s))));
@@ -228,6 +249,14 @@ mod tests {
         m.insert("max_bars".into(), json!(500));
         s.update(LIMITS, &m).unwrap();
         assert_eq!((live.limits().max_running, live.limits().max_bars), (2, 500));
+        assert_eq!(live.simulated_costs(), SimulatedCosts::default());
+        let mut m = Map::new();
+        m.insert("fee_bps".into(), json!(1.5));
+        m.insert("slippage_bps".into(), json!(2));
+        s.update(SIMULATED, &m).unwrap();
+        assert_eq!(live.simulated_costs(), SimulatedCosts { fee_bps: 1.5, slippage_bps: 2.0 });
+        m.insert("slippage_bps".into(), json!(-1));
+        assert!(s.update(SIMULATED, &m).is_err());
         let mut m = Map::new();
         m.insert("srvman".into(), json!("127.0.0.1:1"));
         m.insert("build_timeout_secs".into(), json!(60));

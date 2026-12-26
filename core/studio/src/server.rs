@@ -628,10 +628,11 @@ struct BacktestReq {
     bar_seconds: Option<f64>,
     #[serde(default = "default_cash")]
     initial_cash: f64,
+    /// Left out, the fee and slippage are those of Settings.
     #[serde(default)]
-    fee_bps: f64,
+    fee_bps: Option<f64>,
     #[serde(default)]
-    slippage_bps: f64,
+    slippage_bps: Option<f64>,
     /// Where the strategy's `news()` comes from (none: there is no news).
     #[serde(default)]
     news: Option<BacktestNews>,
@@ -882,7 +883,8 @@ fn backtest_value(st: &AppState, req: BacktestReq) -> Value {
         }
         financials = Some(Arc::new(all));
     }
-    let cfg = Config { machine: req.machine.clone(), params: req.params.clone(), initial_cash: req.initial_cash, fee_bps: req.fee_bps, slippage_bps: req.slippage_bps, detail: Arc::new(detail), news, financials, options: req.options.clone(), ..Default::default() };
+    let costs = st.live.simulated_costs();
+    let cfg = Config { machine: req.machine.clone(), params: req.params.clone(), initial_cash: req.initial_cash, fee_bps: req.fee_bps.unwrap_or(costs.fee_bps), slippage_bps: req.slippage_bps.unwrap_or(costs.slippage_bps), detail: Arc::new(detail), news, financials, options: req.options.clone(), ..Default::default() };
     match sim::backtest_with_ai(&strategy, &market, &cfg, ai) {
         Err(e) => json!({ "ok": false, "error": { "line": e.line, "bar": e.bar, "message": e.message } }),
         Ok(mut b) => {
@@ -1463,6 +1465,7 @@ async fn live_list(state: web::Data<AppState>) -> ApiResult {
         "data_providers": state.live.data().list(),
         "kill_switch": state.live.brokers().kill_switch().is_tripped(),
         "paper_only": state.live.paper_only(),
+        "simulated_costs": state.live.simulated_costs(),
     })))
 }
 
@@ -2927,6 +2930,13 @@ mod tests {
         let gen = json!({"kind": "generate", "symbol": "ABC", "generator": {"bars": 4}});
         let logs = |r: &Value| r["backtest"]["logs"].as_array().unwrap().iter().map(|l| l.as_str().unwrap().to_owned()).collect::<Vec<_>>();
         let off: Value = atest::call_and_read_body_json(&app, post("/api/backtest", json!({"source": src, "data": gen})).to_request()).await;
+        assert_eq!(off["backtest"]["stats"]["costs"]["slippage_bps"], 0.0);
+        // The costs of Settings, unless the request names its own.
+        st.live.set_simulated_costs(crate::live::SimulatedCosts { fee_bps: 1.0, slippage_bps: 6.0 });
+        let own: Value = atest::call_and_read_body_json(&app, post("/api/backtest", json!({"source": src, "data": gen, "slippage_bps": 0})).to_request()).await;
+        let costs = &own["backtest"]["stats"]["costs"];
+        assert_eq!((&costs["fee_bps"], &costs["slippage_bps"]), (&json!(1.0), &json!(0.0)), "{costs}");
+        st.live.set_simulated_costs(Default::default());
         assert!(logs(&off).iter().all(|l| l.ends_with("fallback")), "{off}");
         assert_eq!((off["backtest"]["ai_calls"].clone(), off["backtest"]["ai_fallbacks"].clone()), (json!(4), json!(4)));
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "AI is off by default in backtests");

@@ -87,6 +87,10 @@ impl OrderState {
     }
 }
 
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Order {
     pub id: String,
@@ -102,6 +106,10 @@ pub struct Order {
     pub avg_price: f64,
     /// Total fees and commissions charged so far.
     pub fees: f64,
+    /// What slippage has cost so far, in money, compared with filling at the price itself. Only a
+    /// simulated account knows it: at a brokerage it is already in `avg_price`, and this is 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub slippage: f64,
     #[serde(default)]
     pub message: String,
     /// The legs of a multi-leg option order (empty for a single order).

@@ -27,7 +27,7 @@ stays off: start Studio with `--paper-only` and nothing can reach a live account
 The **Paper** tab lists every run with its days so far and its return next to buy and hold.
 Open one to see:
 
-* account value, profit or loss, return, worst drop, number of trades, share of winning trades;
+* account value, profit or loss, return, what trading cost and the return before those costs, worst drop, number of trades, share of winning trades;
 * the same figures for buying and holding the same symbols with the same starting cash
   (equal amounts in each, bought at the first day's close);
 * a chart of both account values and a chart of both drops from their highest point;
