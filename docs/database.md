@@ -332,6 +332,8 @@ Run the shared test suite against it: `com::db::testing::conformance(store.as_mu
 
 ## Settings page
 
+In Studio only the owner sees the Database section. Other accounts have no access to it.
+
 `com::db::settings_schema()` describes the database settings as JSON, for a settings page to draw:
 
 ```json
