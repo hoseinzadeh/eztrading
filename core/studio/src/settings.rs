@@ -71,6 +71,9 @@ pub struct Field {
     pub max: Option<f64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<String>,
+    /// How the options read on the page, in their order (empty: as they are).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub option_labels: Vec<String>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub placeholder: String,
     /// Environment variable used when nothing is saved.
@@ -92,6 +95,7 @@ impl Field {
             min: None,
             max: None,
             options: vec![],
+            option_labels: vec![],
             placeholder: String::new(),
             env: None,
             restart: false,
@@ -110,6 +114,11 @@ impl Field {
         let mut f = Self::new(key, label, FieldKind::Select);
         f.options = options.iter().map(|s| s.to_string()).collect();
         f
+    }
+    /// How each option of a `select` reads on the page.
+    pub fn option_labels(mut self, labels: &[&str]) -> Self {
+        self.option_labels = labels.iter().map(|s| s.to_string()).collect();
+        self
     }
     pub fn default(mut self, v: impl Into<Value>) -> Self {
         self.default = v.into();
