@@ -101,15 +101,26 @@ async function post(path, body) {
   return reply;
 }
 
+// Where to go after signing in: back to the page that lets an app connect, if that sent us here.
+function whereTo() {
+  try {
+    const { to, at } = JSON.parse(sessionStorage.getItem('ezt.return'));
+    if (to.startsWith('/connect?') && Date.now() - at < 10 * 60 * 1000) return to;
+  } catch (e) { /* nothing to go back to */ }
+  return '/';
+}
+
 // What this browser remembers belongs to whoever used it last.
 function enter(username) {
+  const to = whereTo();
+  sessionStorage.removeItem('ezt.return');
   const last = localStorage.getItem('ezt.user');
   if (last && last !== username) {
     localStorage.removeItem('ezt.chat.v1');
     sessionStorage.clear();
   }
   localStorage.setItem('ezt.user', username);
-  window.location.replace('/');
+  window.location.replace(to);
 }
 
 async function signInWithPasskey() {

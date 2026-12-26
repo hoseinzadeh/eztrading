@@ -1,9 +1,10 @@
-//! Where accounts, sign-in sessions and password-reset links are kept.
+//! Where accounts, sign-in sessions, password-reset links and connected AI apps are kept.
 //!
 //! [`DbAccounts`] keeps them as records in the platform database (`--db-url` or
 //! `EZTRADING_DB_URL`): one record per account (kind `studio_account`, named after the account),
 //! per session (`studio_session`) and per reset link (`studio_reset`), each named by the SHA-256
-//! of its token, never the token itself. Without a database, [`FileAccounts`] keeps them in
+//! of its token, never the token itself, per connected AI app (`studio_app`) and per app that
+//! registered itself (`studio_app_client`). Without a database, [`FileAccounts`] keeps them in
 //! owner-only files in `<workspace>/.auth/`.
 //!
 //! When Studio first opens a database that holds no accounts, the accounts in `.auth/` move into
@@ -24,16 +25,22 @@ pub enum Part {
     Sessions,
     /// Unused reset links by the SHA-256 of their token.
     Resets,
+    /// AI apps connected to an account, by connection id.
+    Apps,
+    /// AI apps that registered themselves, by the id they were given.
+    AppClients,
 }
 
 impl Part {
-    pub const ALL: [Part; 3] = [Part::Users, Part::Sessions, Part::Resets];
+    pub const ALL: [Part; 5] = [Part::Users, Part::Sessions, Part::Resets, Part::Apps, Part::AppClients];
 
     fn file(self) -> &'static str {
         match self {
             Part::Users => "users.json",
             Part::Sessions => "sessions.json",
             Part::Resets => "resets.json",
+            Part::Apps => "apps.json",
+            Part::AppClients => "app-clients.json",
         }
     }
 
@@ -43,6 +50,8 @@ impl Part {
             Part::Users => "studio_account",
             Part::Sessions => "studio_session",
             Part::Resets => "studio_reset",
+            Part::Apps => "studio_app",
+            Part::AppClients => "studio_app_client",
         }
     }
 }
@@ -149,7 +158,7 @@ impl DbAccounts {
         }
         let mut moved = 0;
         // Accounts last, so an interrupted move is tried again on the next start.
-        for part in [Part::Sessions, Part::Resets, Part::Users] {
+        for part in [Part::Sessions, Part::Resets, Part::Apps, Part::AppClients, Part::Users] {
             let records = files.load(part)?;
             self.load(part)?;
             self.save(part, &records)?;

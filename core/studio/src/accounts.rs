@@ -8,6 +8,10 @@
 //! People can also ask for an account themselves (sign-up), which may wait for the owner's
 //! approval, and choose a new password with a link sent to their email (password reset). A
 //! reset link works once, for an hour; like a session, only its SHA-256 is stored.
+//!
+//! AI apps a person connected to the account are in [`apps`].
+
+pub mod apps;
 
 use crate::account_store::{AccountStore, DbAccounts, FileAccounts, Part, Records};
 use crate::passkeys::{self, Site};
@@ -178,6 +182,8 @@ struct Inner {
     all_resets_sent: Vec<u64>,
     /// When accounts were made by sign-up.
     sign_ups: Vec<u64>,
+    /// AI apps connected to accounts.
+    apps: apps::Apps,
 }
 
 pub struct Accounts {
@@ -270,7 +276,8 @@ impl Accounts {
     }
 
     pub fn with_store(store: Box<dyn AccountStore>) -> Result<Self, String> {
-        let inner = Inner { users: read(store.as_ref(), Part::Users)?, sessions: read(store.as_ref(), Part::Sessions)?, resets: read(store.as_ref(), Part::Resets)?, ..Inner::default() };
+        let apps = apps::Apps { grants: read(store.as_ref(), Part::Apps)?, clients: read(store.as_ref(), Part::AppClients)?, ..Default::default() };
+        let inner = Inner { users: read(store.as_ref(), Part::Users)?, sessions: read(store.as_ref(), Part::Sessions)?, resets: read(store.as_ref(), Part::Resets)?, apps, ..Inner::default() };
         Ok(Self { store, inner: Mutex::new(inner) })
     }
 
@@ -448,8 +455,8 @@ impl Accounts {
         Ok(Some(ResetMail { user, email, token }))
     }
 
-    /// Sets a new password with a reset link's token, signs out every session of the account and
-    /// starts a new one; returns its token. The link cannot be used again.
+    /// Sets a new password with a reset link's token, signs out every session of the account,
+    /// disconnects its AI apps and starts a new one; returns its token. The link cannot be used again.
     pub fn reset_password(&self, token: &str, new: &str, agent: &str, now: u64) -> Result<String, String> {
         const USED: &str = "this link has expired or was already used; ask for a new one";
         check_password(new)?;
@@ -477,6 +484,8 @@ impl Accounts {
         self.save_resets(&i)?;
         i.failures.remove(&user);
         i.sessions.retain(|_, s| s.user != user);
+        i.apps.forget(&user);
+        self.save_apps(&i)?;
         self.new_session(&mut i, &user, agent, now)
     }
 
@@ -501,8 +510,10 @@ impl Accounts {
         i.users.remove(name);
         i.sessions.retain(|_, s| s.user != name);
         i.resets.retain(|_, r| r.user != name);
+        i.apps.forget(name);
         self.save_users(&i)?;
         self.save_resets(&i)?;
+        self.save_apps(&i)?;
         self.save_sessions(&i)
     }
 
@@ -681,7 +692,7 @@ impl Accounts {
         self.save_sessions(&i)
     }
 
-    /// Changes the password and signs out the user's other sessions.
+    /// Changes the password, signs out the user's other sessions and disconnects their AI apps.
     pub fn change_password(&self, who: &Who, current: &str, new: &str) -> Result<(), String> {
         check_password(new)?;
         let user = self.lock().users.get(&who.name).cloned().ok_or("no such account")?;
@@ -696,6 +707,8 @@ impl Accounts {
             u.salt = salt;
             u.hash = hash;
             self.save_users(&i)?;
+            i.apps.forget(&who.name);
+            self.save_apps(&i)?;
         }
         self.end_other_sessions(&who.name, &who.session)
     }

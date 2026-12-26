@@ -5,6 +5,10 @@
 //! `application/json` (so a foreign web page cannot trigger them without a CORS
 //! preflight, which is never granted), and only touches `*.sm` and
 //! `*.test.json` files directly inside its workspace directory.
+//!
+//! AI apps use the same handlers as tools: see [`mcp`].
+
+mod mcp;
 
 use crate::cluster_access::{Refused, Viewer};
 use actix_web::{HttpMessage as _, HttpRequest};
@@ -137,6 +141,7 @@ pub fn configure(cfg: &mut web::ServiceConfig, state: web::Data<AppState>) {
     let allowed = state.allowed_hosts.clone();
     let max_body = state.settings.usize(config::SERVER, "max_body_kib").max(64) * 1024;
     cfg.app_data(state)
+        .app_data(web::PayloadConfig::new(max_body)) // the body of /mcp
         .app_data(web::JsonConfig::default().limit(max_body).error_handler(|err, _| ApiError::bad(err.to_string()).into()))
         .service(
             web::scope("")
@@ -159,6 +164,9 @@ pub fn configure(cfg: &mut web::ServiceConfig, state: web::Data<AppState>) {
                 .route("/broker-sign-in.js", web::get().to(|| async { page("text/javascript; charset=utf-8", BROKER_SIGN_IN_JS) }))
                 .route("/sml-language.js", web::get().to(|| async { page("text/javascript; charset=utf-8", SML_JS) }))
                 .route("/favicon.ico", web::get().to(|| async { HttpResponse::NoContent().finish() }))
+                // Only POST: there is no stream to open and no session to end.
+                .service(web::resource("/mcp").route(web::post().to(mcp::serve)))
+                .route("/api/connect/apps", web::get().to(mcp::address))
                 .route("/api/health", web::get().to(health))
                 .route("/api/gallery", web::get().to(|| async { HttpResponse::Ok().json(crate::gallery::catalog()) }))
                 .route("/api/files", web::get().to(list_files))
