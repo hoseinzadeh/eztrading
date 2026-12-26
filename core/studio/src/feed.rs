@@ -112,6 +112,20 @@ pub enum ReplayData {
 }
 
 impl FeedSpec {
+    /// Whether the bars carry the dates of a real market.
+    pub fn real_dates(&self) -> bool {
+        match self {
+            FeedSpec::Simulated { .. } | FeedSpec::Replay { data: ReplayData::Generate { .. }, .. } => false,
+            FeedSpec::Replay { data: ReplayData::Csv { csv }, .. } => market::csv_has_dates(csv),
+            _ => true,
+        }
+    }
+
+    /// Whether a bar is the price at its time, not a period that starts then.
+    pub fn is_quotes(&self) -> bool {
+        matches!(self, FeedSpec::Data { bar_size: None, .. } | FeedSpec::TwelveData { .. } | FeedSpec::Broker { .. })
+    }
+
     pub fn symbols(&self) -> Vec<String> {
         match self {
             FeedSpec::Replay { symbol, .. } | FeedSpec::Simulated { symbol, .. } => vec![symbol.clone()],

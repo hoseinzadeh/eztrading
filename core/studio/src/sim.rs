@@ -19,8 +19,10 @@ use crate::ast::{self, BinOp, Expr, Stmt, StmtKind};
 use ezt_broker::{self as bk, options, Broker};
 use crate::market::{self, Bar, Market};
 use crate::members::Kind;
+use crate::session::{self, Sessions};
 use crate::model::{EventDef, Interval, Machine, Process, Strategy};
 use crate::syntax::{Rule, SmlParser};
+use ezt_data::calendar::Moment;
 use pest::Parser;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -155,6 +157,12 @@ struct Env {
     scopes: Vec<HashMap<String, Value>>,
 }
 
+impl Env {
+    fn has(&self, name: &str) -> bool {
+        self.scopes.iter().any(|s| s.contains_key(name))
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -180,6 +188,9 @@ pub struct Config {
     /// How options are listed, priced and settled on the simulated account, and the
     /// contract size and expiry time the engine books them with. All have defaults.
     pub options: options::SimulatedOptions,
+    /// The trading calendar behind `session`.
+    #[serde(skip)]
+    pub session: Sessions,
     /// Prefix of the client order ids (a deployment uses its own id, so ids are unique per deployment).
     #[serde(skip)]
     pub client_prefix: Option<String>,
@@ -198,7 +209,7 @@ pub struct Risk {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { machine: None, params: BTreeMap::new(), initial_cash: 100_000.0, fee_bps: 0.0, slippage_bps: 0.0, detail: Default::default(), news: None, financials: None, risk: Risk::default(), options: options::SimulatedOptions::default(), client_prefix: None }
+        Self { machine: None, params: BTreeMap::new(), initial_cash: 100_000.0, fee_bps: 0.0, slippage_bps: 0.0, detail: Default::default(), news: None, financials: None, risk: Risk::default(), options: options::SimulatedOptions::default(), session: Sessions::Unset, client_prefix: None }
     }
 }
 
@@ -405,6 +416,9 @@ struct State {
     ai_fallbacks: u64,
     news: Option<Arc<News>>,
     financials: Option<Arc<Financials>>,
+    sessions: Sessions,
+    /// `session` on the current bar (none before the first bar, or when the strategy does not read it).
+    session: Option<Result<Moment, String>>,
 }
 
 struct Interp<'a> {
@@ -443,8 +457,25 @@ impl<'a> Interp<'a> {
             "Tickers" => Ok(Value::Tickers),
             "SandBox" | "Broker" => Ok(Value::Account),
             "AI" => Ok(Value::Ai(String::new())),
+            session::NAME => self.err(session::alone()),
             _ => self.err(format!("unknown name `{name}` (not a parameter, variable or standard-library item)")),
         }
+    }
+
+    fn session(&self, field: &str) -> R<Value> {
+        let m = match &self.st.session {
+            None => return self.err("`session` has no price yet"),
+            Some(Err(e)) => return self.err(e.clone()),
+            Some(Ok(m)) => m,
+        };
+        Ok(match field {
+            "date" => Value::Str(m.date.clone()),
+            "minute" => Value::Num(m.minute as f64),
+            "minutes_left" => Value::Num(m.minutes_left as f64),
+            "is_open" => Value::Bool(m.is_open),
+            "is_last_bar" => Value::Bool(m.is_last_bar),
+            _ => return self.err(format!("`session` has no `{field}`; it has {}", session::FIELDS.join(", "))),
+        })
     }
 
     fn assign(&mut self, env: &mut Env, name: &str, v: Value) -> R<()> {
@@ -600,6 +631,7 @@ impl<'a> Interp<'a> {
                     self.eval(b, env)?
                 }
             }
+            Expr::Member(obj, field) if matches!(&**obj, Expr::Ident(n) if n == session::NAME && !env.has(n) && !self.st.mvars.contains_key(n)) => self.session(field)?,
             Expr::Member(obj, field) => {
                 let o = self.eval(obj, env)?;
                 self.field(&o, field)?
@@ -1987,9 +2019,14 @@ impl Engine {
         let (st, instances) = {
             let machine = &strategy.machines[machine_idx];
             let events: HashMap<&str, &EventDef> = strategy.events.iter().chain(&machine.events).chain(&strategy.functions).chain(&machine.functions).map(|e| (e.name.as_str(), e)).collect();
+            let reads_session = session::used(&strategy, machine);
+            if reads_session {
+                cfg.session.ready().map_err(plain)?;
+            }
+            let sessions = if reads_session { cfg.session.clone() } else { Sessions::Unset };
             let simulated = broker.environment() == bk::Environment::Simulated;
             let prefix = cfg.client_prefix.clone().unwrap_or_else(|| "sim".into());
-            let st = State { rates: simulated.then_some((cfg.fee_bps, cfg.slippage_bps)), fee: if simulated { (cfg.fee_bps + cfg.slippage_bps) / 10_000.0 } else { 0.0 }, news: cfg.news.clone(), financials: cfg.financials.clone(), risk: cfg.risk.clone(), opts: cfg.options.clone(), broker: Some(broker), prefix, ai, ..Default::default() };
+            let st = State { rates: simulated.then_some((cfg.fee_bps, cfg.slippage_bps)), fee: if simulated { (cfg.fee_bps + cfg.slippage_bps) / 10_000.0 } else { 0.0 }, news: cfg.news.clone(), financials: cfg.financials.clone(), risk: cfg.risk.clone(), opts: cfg.options.clone(), broker: Some(broker), prefix, ai, sessions, ..Default::default() };
             let mut it = Interp { machine, market: &market, events, st };
             it.init_machine(&cfg.params).map_err(|f| fail_to_err(f, 0))?;
             let instances = it.launch_all().map_err(|f| fail_to_err(f, 0))?;
@@ -2161,6 +2198,9 @@ impl Engine {
         let events: HashMap<&str, &EventDef> = strategy.events.iter().chain(&machine.events).chain(&strategy.functions).chain(&machine.functions).map(|e| (e.name.as_str(), e)).collect();
         let mut st = std::mem::take(&mut self.st);
         st.bar = idx;
+        if st.sessions.ready().is_ok() {
+            st.session = Some(st.sessions.at(&bars[&self.primary].label, self.market.bar_secs, wall.map(|(at, _)| at.div_euclid(1000))));
+        }
         st.steps = 0; // the runaway-loop guard applies per bar, not over the lifetime of a deployment
         let (trades_before, logs_before, warn_before) = (st.trades.len(), st.logs.len(), st.warnings.len());
         let mut it = Interp { machine, market: &self.market, events, st };

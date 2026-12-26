@@ -73,6 +73,8 @@ pub struct Process {
     pub prologue: Vec<Stmt>,
     pub states: Vec<State>,
     pub listens: bool,
+    /// The time of day after `every day` (`at 09:30`), which simulations leave out.
+    pub at: Option<String>,
     pub line: usize,
 }
 
@@ -393,12 +395,15 @@ fn launcher(p: Pair<Rule>, out: &mut Vec<Launch>, notes: &mut Vec<Diagnostic>) {
 
 fn process(p: Pair<Rule>) -> Process {
     let line = line_of(&p);
-    let mut proc = Process { name: String::new(), args: vec![], interval: Interval::Continuous, prologue: vec![], states: vec![], listens: false, line };
+    let mut proc = Process { name: String::new(), args: vec![], interval: Interval::Continuous, prologue: vec![], states: vec![], listens: false, at: None, line };
     for part in p.into_inner() {
         match part.as_rule() {
             Rule::ident => proc.name = part.as_str().trim().to_owned(),
             Rule::args => proc.args = args(part),
-            Rule::interval => proc.interval = interval(part),
+            Rule::interval => {
+                proc.at = part.clone().into_inner().find(|x| x.as_rule() == Rule::at).map(|x| x.as_str().trim().to_owned());
+                proc.interval = interval(part);
+            }
             Rule::process_body => {
                 for item in part.into_inner() {
                     let state_pair = if item.as_rule() == Rule::proc_statement_block {

@@ -158,6 +158,13 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+/// Whether the rows of a CSV carry their own dates. Without them [`parse_csv`] makes some up.
+pub fn csv_has_dates(text: &str) -> bool {
+    let first = text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')).unwrap_or_default().to_lowercase();
+    let cells: Vec<&str> = first.split([',', ';', '\t']).map(str::trim).collect();
+    if cells.contains(&"close") { ["date", "time", "timestamp"].iter().any(|c| cells.contains(c)) } else { cells.len() > 1 }
+}
+
 /// Parses `date,open,high,low,close,volume`, `date,close` or a bare `close` column.
 /// A header row is detected automatically; blank lines and `#` comments are skipped.
 pub fn parse_csv(text: &str, bar_secs: f64) -> Result<Vec<Bar>, String> {
@@ -394,6 +401,13 @@ pub fn iso_timestamp_ms(unix_ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rows_with_dates_of_their_own() {
+        for (csv, want) in [("close\n1\n2", false), ("1\n2", false), ("# mine\n\nDate,Close\n2024-01-01,2", true), ("2024-01-01,2", true), ("open,high,low,close\n1,1,1,1", false)] {
+            assert_eq!(csv_has_dates(csv), want, "{csv}");
+        }
+    }
 
     #[test]
     fn times_are_read_with_their_zone() {

@@ -92,6 +92,8 @@ process watch(sym: Symbol) every 5 min {
   `every 1 s`, `every 100 ms`, `every interval` (a `duration` parameter),
   `every day at 09:30` (a bare unit may take `at HH:MM`), or `continuously`.
   Units: `ms s min hour day week month yr` (plural allowed).
+  The time of day works in the C++ engine only: a simulation ignores it, and the checker warns.
+  To act at a time of the trading day everywhere, use [`session`](#the-trading-session).
 * `state NAME: goto TARGET [on condition], ... { actions }`.
 * **Execution model.** A process wakes up every `every <interval>` (and when a
   signal it `listen`s to changes). On each wake-up it runs the code of its
@@ -131,6 +133,41 @@ Any other kind of value (an object of your own class, say) must be `transient`, 
 does not build for the cluster. A `static` array is still one for all processes; use a `Vec`.
 
 In Studio, `transient` changes nothing: a restarted live deployment replays its history.
+
+### The trading session
+
+`session` says where the current bar is in its market's trading day. It has the same values in
+Studio and in the C++ engine.
+
+| Value | What it is |
+|---|---|
+| `session.date` | The date of the trading day, as text: `"2026-12-14"` |
+| `session.minute` | Whole minutes since the open (0 before it, the full length after the close) |
+| `session.minutes_left` | Whole minutes until the scheduled close (0 after it) |
+| `session.is_open` | Whether the bar is in regular trading hours |
+| `session.is_last_bar` | Whether no more of the regular session follows this bar |
+
+```sml
+state HOLD: goto SELL on session.minutes_left <= 30;      // half an hour before the close
+state WAIT: goto BUY on session.is_open && session.minute >= 15;
+```
+
+* The hours come from a **trading calendar** in Studio's Settings
+  ([Trading calendars](settings.md#trading-calendars)): time zone, weekly hours, closed dates
+  and days with other hours. A half day or a change to summer time needs nothing in the strategy.
+* The values come from the **time of the bar**, never from counting bars or from later prices. So a
+  missing bar changes nothing, and a bot started at noon knows how long the market has been open.
+* They are as at the **end of the bar**, when its close is known. With 15-minute bars and a close
+  at 16:00, the bar that starts at 15:30 has `minutes_left` 15. While a live bar still forms, it is
+  the current time.
+* A bar of a day or longer stands for the whole session of its date.
+* On a closed day `is_open` is false and both numbers are 0. `is_last_bar` is worked out from the
+  schedule: if the day's last bar never arrives, no bar has it. To be safe, also
+  compare `session.date` with a date you kept, as
+  [`examples/end_of_day.sm`](../examples/end_of_day.sm) does.
+* It needs prices with real dates. With generated prices or a bare list of closes, the run stops
+  and says so.
+* One run has one calendar, chosen by its first symbol unless you name one.
 
 ## Expressions and statements
 
@@ -407,6 +444,8 @@ not configuration**. `ezt-agent` refuses to produce it unless you pass
   (`ticker[-1 day]`) and several guards.
 * [`tests/example.sm`](../tests/example.sm) — trailing stop with profit target
   and a heartbeat process.
+* [`examples/end_of_day.sm`](../examples/end_of_day.sm) — buy during the day and
+  sell before the close, on half days too, with `session`.
 * [`examples/rsi_rotation.sm`](../examples/rsi_rotation.sm) — mean reversion
   over several symbols with functions, indicators and a shared map.
 * [`examples/trend_rider.sm`](../examples/trend_rider.sm) — trend following with a

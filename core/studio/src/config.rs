@@ -6,6 +6,7 @@
 
 use crate::cluster::{Cluster, ClusterOptions};
 use crate::live::{self, LiveLimits, SimulatedCosts};
+use crate::session::{self, Calendars};
 use crate::settings::{Field, Resolved, Section, Settings, TestStep};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -84,6 +85,7 @@ pub fn register(s: &Settings) {
         .description("Studio as a client of the server cluster. Changes apply at once.")
         .order(30),
     );
+    session::register(s);
     s.register_json(&assistant_section()).expect("the assistant's settings are described correctly");
     s.register(
         Section::single(COMPILER, "Compiler", vec![
@@ -195,7 +197,10 @@ pub fn wire(s: &Settings, live: Arc<live::Manager>, cluster: Arc<Cluster>) {
     live.set_simulated_costs(simulated_costs(s));
     let l = live.clone();
     s.on_change(SIMULATED, Arc::new(move |s: &Settings| l.set_simulated_costs(simulated_costs(s))));
+    live.set_calendars(Calendars::read(s));
     cluster.set_options(cluster_options(s));
+    let l = live.clone();
+    s.on_change(session::SECTION, Arc::new(move |s: &Settings| l.set_calendars(Calendars::read(s))));
     s.on_change(LIMITS, Arc::new(move |s: &Settings| live.set_limits(live_limits(s))));
     s.on_change(CLUSTER, Arc::new(move |s: &Settings| cluster.set_options(cluster_options(s))));
 }

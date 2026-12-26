@@ -10,6 +10,8 @@
 #include <charconv>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
+#include <limits>
 #include <mutex>
 #include <set>
 #include <shared_mutex>
@@ -38,6 +40,7 @@ struct Hooks {
     void *order_ctx = nullptr;
     void (*replayed)(void *, unsigned, unsigned long long) = nullptr;
     void *replayed_ctx = nullptr;
+    std::shared_ptr<const Calendar> calendar;
 };
 Hooks &hooks() {
     static Hooks h;
@@ -58,6 +61,7 @@ struct Pending {
 };
 thread_local Pending pending;
 thread_local unsigned pending_run = 0;
+thread_local std::shared_ptr<const Calendar> pending_calendar;
 thread_local double pending_capital = 0;
 thread_local std::string pending_snapshot;
 thread_local bool pending_brokered = false;
@@ -82,6 +86,8 @@ thread_local machine *bound = nullptr;
 machine::machine() {
     run_id_.store(pending_run);
     pending_run = 0;
+    calendar_ = std::move(pending_calendar);
+    pending_calendar.reset();
     if (pending_capital > 0) book_.open(pending_capital);
     pending_capital = 0;
     if (!pending_snapshot.empty()) {
@@ -979,6 +985,93 @@ double bar_seconds(const std::string &sym) {
     return 86400.0;
 }
 
+namespace {
+std::string utc_date(int64_t t) {
+    std::time_t at = (std::time_t)t;
+    std::tm tm{};
+    gmtime_r(&at, &tm);
+    char buf[40];
+    std::snprintf(buf, sizeof buf, "%04d-%02d-%02d", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
+    return buf;
+}
+} // namespace
+
+Session session() {
+    machine *m = machine::current();
+    std::shared_ptr<const Calendar> cal = m ? m->calendar() : nullptr;
+    if (!cal) {
+        std::lock_guard<std::mutex> lock(hooks().m);
+        cal = hooks().calendar;
+    }
+    if (!cal) fail("`session` needs a trading calendar: choose one for this market in Settings, under Trading calendars");
+    std::string sym;
+    int64_t start = std::numeric_limits<int64_t>::min();
+    {
+        auto &mk = market();
+        std::shared_lock lock(mk.m);
+        for (auto &[s, series] : mk.series)
+            if (!series.bars.empty() && series.bars.back().ts > start) {
+                start = series.bars.back().ts;
+                sym = s;
+            }
+    }
+    if (sym.empty()) fail("`session` has no price yet");
+    return cal->at(start, bar_seconds(sym), (int64_t)std::time(nullptr));
+}
+
+// Kept in agreement with core/data/src/calendar.rs, which writes the table and answers Studio.
+Session Calendar::at(int64_t start, double secs, int64_t now) const {
+    const int64_t day = 86400, end = start + (int64_t)std::llround(secs);
+    auto outside = [] [[noreturn]] () { fail("the trading calendar does not reach the date of this bar"); };
+    auto moment = [&](const Day &d, bool open, bool last, int64_t read_at) {
+        Session s;
+        s.date = d.date;
+        if (!d.trades()) return s;
+        const long long length = (d.close - d.open) / 60;
+        s.minute = std::max<int64_t>(std::min(read_at, d.close) - d.open, 0) / 60;
+        s.minutes_left = length - s.minute;
+        s.is_open = open;
+        s.is_last_bar = last;
+        return s;
+    };
+    // a bar of a day or longer is the whole session of its date
+    auto whole = [&](const Day &d) { return moment(d, true, true, std::min(now, d.close)); };
+    if (secs >= (double)day && start % day == 0) {
+        // a date names a day, not an instant
+        const std::string date = utc_date(start);
+        auto d = std::lower_bound(days.begin(), days.end(), date, [](const Day &a, const std::string &b) { return a.date < b; });
+        if (d == days.end() || d->date != date) outside();
+        return whole(*d);
+    }
+    // the last day that has begun
+    auto it = std::upper_bound(days.begin(), days.end(), start, [](int64_t t, const Day &d) { return t < d.midnight; });
+    if (it == days.begin() || (it == days.end() && start >= days.back().midnight + day)) outside();
+    const size_t i = (size_t)(it - days.begin()) - 1;
+    if (secs >= (double)day) return whole(days[i]);
+    for (size_t k = i; k <= i + 1 && k < days.size(); k++)
+        // a price before the open does not belong to the session, though its bar will
+        if (days[k].trades() && start < days[k].close && (start >= days[k].open || std::min(now, end) > days[k].open)) return moment(days[k], true, end >= days[k].close, std::min(now, end));
+    return moment(days[i], false, false, end);
+}
+
+std::shared_ptr<const Calendar> Calendar::read(const char *text) {
+    if (!text || !*text) return nullptr;
+    // bots with the same calendar share it
+    static std::mutex m;
+    static std::unordered_map<std::string, std::weak_ptr<const Calendar>> known;
+    std::lock_guard<std::mutex> lock(m);
+    if (auto it = known.find(text); it != known.end())
+        if (auto kept = it->second.lock()) return kept;
+    std::erase_if(known, [](const auto &e) { return e.second.expired(); });
+    auto cal = std::make_shared<Calendar>();
+    std::istringstream in{std::string(text)};
+    Day d;
+    while (in >> d.date >> d.midnight >> d.open >> d.close) cal->days.push_back(d);
+    if (cal->days.empty()) return nullptr;
+    known[text] = cal;
+    return cal;
+}
+
 const std::string &symbol_of(const Signal<Ticker> &sig) {
     for (auto &[sym, s] : Tickers)
         if (&s == &sig) return sym;
@@ -1522,6 +1615,14 @@ extern "C" void ezt_set_inference(int (*ask)(void *, const char *, const char *,
 extern "C" void ezt_ai_set_stopped(int stopped) { sml::hooks().stopped.store(stopped != 0); }
 
 extern "C" void ezt_set_bar_seconds(double seconds) { sml::hooks().bar_secs.store(seconds); }
+
+extern "C" void ezt_next_calendar(const char *days) { sml::pending_calendar = sml::Calendar::read(days); }
+
+extern "C" void ezt_set_calendar(const char *days) {
+    auto cal = sml::Calendar::read(days);
+    std::lock_guard<std::mutex> lock(sml::hooks().m);
+    sml::hooks().calendar = std::move(cal);
+}
 
 extern "C" void ezt_next_machine(sml::AskFn ask, void *ctx, int ai_stopped, double bar_seconds) {
     sml::pending = sml::Pending{true, ask, ctx, ai_stopped != 0, bar_seconds};

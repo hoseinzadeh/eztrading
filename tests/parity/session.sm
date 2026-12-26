@@ -1,0 +1,30 @@
+// Parity example: the trading session.
+// Studio and the compiled engine must print the same lines.
+use std::*;
+
+machine SessionParity {
+    param sym: Symbol = "TEST" as "Symbol";
+
+    init { launch (p, A); }
+
+    process p {
+        let day: string = "";
+
+        listen Tickers[sym];
+
+        state A: goto A {
+            if session.date != day {
+                day = session.date;
+                printf("a new day: %s", day);
+            }
+            if session.is_open {
+                printf("open %d %d", session.minute, session.minutes_left);
+            } else {
+                printf("closed %d %d", session.minute, session.minutes_left);
+            }
+            if session.is_last_bar && session.minutes_left <= 0 {
+                printf("last bar");
+            }
+        }
+    }
+}

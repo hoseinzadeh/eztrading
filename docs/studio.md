@@ -164,7 +164,8 @@ then tries the `goto`s in order, and the new state runs on the next wake-up.
 
 | Behaviour | In the simulator |
 | --- | --- |
-| Time | One step per bar. `every 3 days` on daily bars wakes every 3rd bar; a process that `listen`s wakes every bar. A time of day (`at 09:30`) is ignored. |
+| Time | One step per bar. `every 3 days` on daily bars wakes every 3rd bar; a process that `listen`s wakes every bar. A time of day (`at 09:30`) is ignored, with a warning in the editor; use [`session`](sml-language.md#the-trading-session) instead. |
+| Trading day | `session` reads the [trading calendar](settings.md#trading-calendars) of the first symbol, or the one named in `calendar` of the request. Prices without real dates stop the run with an error. |
 | Orders | `account.buy/sell(sym, shares)` fill at the bar's **close**, against a simulated cash balance (a buy is reduced, with a warning, if cash runs out), minus the fee. With slippage set, market and stop orders fill that much worse than the price (buys higher, sells lower); limit orders do not. Limit and stop orders (`buy_limit`, `sell_stop`, ...) rest and fill when a later bar's high/low range reaches them. The gap between buying and selling prices, and how much can be traded at a price, are not simulated beyond that. See [brokers.md](brokers.md#orders-in-sml). |
 | History | `ticker[-1 day]` looks back by `duration / bar size` bars. Until enough history exists the process simply does not act. Looking into the future is an error. |
 | `SandBox` | The runtime's `SandBox` only counts shares; the cash and P&L here exist only in the simulator. |

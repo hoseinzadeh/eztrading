@@ -423,6 +423,15 @@ public:
 /// The bar the strategy is on, counted from 0 (the symbol's own bar count, minus one).
 long long bar_index();
 double bar_seconds(const std::string &sym);
+
+/// What `session` reads: where the newest bar lies in the market's trading day. The host gives
+/// the trading calendar as a table of days (`ezt_next_calendar`, `ezt_set_calendar`).
+struct Session {
+    Text date;
+    long long minute = 0, minutes_left = 0;
+    bool is_open = false, is_last_bar = false;
+};
+Session session();
 const std::string &symbol_of(const Signal<Ticker> &sig);
 Ind indicator(const std::string &sym, const char *name, const List &args);
 template <class... A> Ind indicator(const Signal<Ticker> &sig, const char *name, const A &...a) {
@@ -536,4 +545,9 @@ void ezt_set_bar_seconds(double seconds);
 void ezt_next_machine(int (*ask)(void *ctx, const char *conn, const char *system, const char *prompt, void *sink,
                                  void (*write)(void *sink, const char *s, size_t n)),
                       void *ctx, int ai_stopped, double bar_seconds);
+/// The trading calendar behind `session`, for the next run that `launch` starts on this thread and
+/// for every run without its own. One line per day, in order: `date midnight open close`, times in
+/// Unix seconds, `0 0` for a day without a session.
+void ezt_next_calendar(const char *days);
+void ezt_set_calendar(const char *days);
 }

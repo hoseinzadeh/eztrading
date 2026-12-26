@@ -109,11 +109,31 @@ pub struct DeployRequest {
     /// Replace a running bot with a new one instead of having it carry on with what it holds
     #[serde(default)]
     pub fresh: bool,
+    /// The trading calendar behind `session`, by its name in Settings (none: the one for the symbols
+    /// among the parameters, or the default one).
+    #[serde(default)]
+    pub calendar: Option<String>,
+    /// That calendar, filled in from Settings.
+    #[serde(skip)]
+    pub hours: Option<ezt_data::Calendar>,
 }
 
 impl DeployRequest {
+    /// Fills in the trading calendar.
+    pub fn choose_calendar(&mut self, calendars: &crate::session::Calendars) -> Result<(), String> {
+        let reads = crate::model::parse(&self.source).is_ok_and(|s| crate::session::used_by(&s, Some(&self.machine)));
+        if reads || self.calendar.is_some() {
+            let symbols = self.params.values().flat_map(|v| v.split(',')).map(str::trim);
+            self.hours = calendars.choose_for(self.calendar.as_deref(), symbols)?;
+        }
+        if reads && self.hours.is_none() {
+            return crate::session::Sessions::Unset.ready();
+        }
+        Ok(())
+    }
+
     fn options(&self) -> com::net::BotOptions {
-        com::net::BotOptions { bar_seconds: self.bar_seconds, ai_stopped: self.ai_stopped, capital: self.capital, broker: self.broker.clone().filter(|b| !b.trim().is_empty()) }
+        com::net::BotOptions { bar_seconds: self.bar_seconds, ai_stopped: self.ai_stopped, capital: self.capital, broker: self.broker.clone().filter(|b| !b.trim().is_empty()), calendar: self.hours.as_ref().and_then(|c| serde_json::to_string(c).ok()) }
     }
 }
 
@@ -614,14 +634,33 @@ mod tests {
         let c = Cluster::new(None);
         assert!(!c.configured());
         assert_eq!(c.status()["configured"], false);
-        let req = |source: &str| DeployRequest { user: 1, name: "x".into(), source: source.into(), machine: "M".into(), params: Default::default(), bar_seconds: None, ai_stopped: false, capital: None, broker: None, fresh: false };
+        let req = |source: &str| DeployRequest { user: 1, name: "x".into(), source: source.into(), machine: "M".into(), params: Default::default(), bar_seconds: None, ai_stopped: false, capital: None, broker: None, fresh: false, calendar: None, hours: None };
         assert!(c.deploy(req("machine M {}")).unwrap_err().contains("srvman"));
+    }
+
+    #[test]
+    fn a_bot_takes_the_calendar_of_its_symbols_along() {
+        let s = crate::settings::Settings::in_memory(std::sync::Arc::new(|_| None));
+        crate::session::register(&s);
+        let req = |source: &str| DeployRequest { user: 1, name: "x".into(), source: source.into(), machine: "M".into(), params: Default::default(), bar_seconds: None, ai_stopped: false, capital: None, broker: None, fresh: false, calendar: None, hours: None };
+        let calendars = || crate::session::Calendars::read(&s);
+        let reads = "machine M { param sym: Symbol = \"AAA\"; init { launch (p, A); } process p { listen Tickers[sym]; state A: goto B on session.is_open; state B; } }";
+        assert!(req(reads).choose_calendar(&calendars()).unwrap_err().contains("Trading calendars"));
+        s.import(&serde_json::from_str(include_str!("../../../examples/calendars/us-stocks.json")).unwrap()).unwrap();
+        let mut r = req(reads);
+        r.choose_calendar(&calendars()).unwrap();
+        let options = r.options();
+        assert!(options.check().is_ok() && options.schedule().unwrap().is_some());
+        // a strategy that does not read it takes none
+        let mut r = req("machine M { init { launch (p, A); } process p { state A; } }");
+        r.choose_calendar(&calendars()).unwrap();
+        assert!(r.options().calendar.is_none());
     }
 
     #[test]
     fn names_and_inline_cpp_are_checked_before_anything_is_sent() {
         let c = Cluster::new(Some("127.0.0.1:1".into()));
-        let req = |name: &str, source: &str| DeployRequest { user: 1, name: name.into(), source: source.into(), machine: "M".into(), params: Default::default(), bar_seconds: None, ai_stopped: false, capital: None, broker: None, fresh: false };
+        let req = |name: &str, source: &str| DeployRequest { user: 1, name: name.into(), source: source.into(), machine: "M".into(), params: Default::default(), bar_seconds: None, ai_stopped: false, capital: None, broker: None, fresh: false, calendar: None, hours: None };
         assert!(c.deploy(req("bad name!", "machine M {}")).unwrap_err().contains("letters, digits"));
         assert!(c.deploy(req("ok", "machine M { {% system(\"x\"); %} }")).unwrap_err().contains("inline C++"));
         assert!(c.deploy(req("ok", &"x".repeat(300_000))).unwrap_err().contains("too large"));

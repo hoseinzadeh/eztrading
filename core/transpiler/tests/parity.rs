@@ -36,7 +36,7 @@ fn cxx() -> String {
 }
 
 /// The strategies in tests/parity. They are all built together, before the first test runs.
-const STRATEGIES: [&str; 10] = ["division", "bars_back", "language", "indicators", "ai", "errors", "trend_rider", "per_run", "snapshot", "snapshot_static"];
+const STRATEGIES: [&str; 12] = ["session", "end_of_day", "division", "bars_back", "language", "indicators", "ai", "errors", "trend_rider", "per_run", "snapshot", "snapshot_static"];
 
 /// Where a strategy's source lives: tests/parity, or examples/ for a shipped example.
 fn source(name: &str) -> PathBuf {
@@ -261,6 +261,13 @@ fn run_engine(so: &Path, machine: &str, closes: &[f64], ai: Ai, stopped: bool) -
 
 /// `run_engine`, with the machine's parameters as JSON (None: every default).
 fn run_engine_with(so: &Path, machine: &str, closes: &[f64], ai: Ai, stopped: bool, params: Option<&str>) -> Engine {
+    let bars: Vec<_> = studio::market::bars_from_closes(closes, BAR_SECS).into_iter().enumerate().map(|(i, b)| ((i as f64 * BAR_SECS) as i64, b)).collect();
+    run_engine_on(so, machine, &bars, BAR_SECS, None, ai, stopped, params)
+}
+
+/// `run_engine_with`, on whole bars that start at the given Unix times, with a trading calendar.
+#[allow(clippy::too_many_arguments)]
+fn run_engine_on(so: &Path, machine: &str, bars: &[(i64, studio::market::Bar)], bar_secs: f64, calendar: Option<&str>, ai: Ai, stopped: bool, params: Option<&str>) -> Engine {
     // Each run gets its own copy of the plugin, so the runtime's globals (prices, bars,
     // hooks) start empty. The library is never closed: its process threads stay parked.
     static RUN: AtomicU64 = AtomicU64::new(1);
@@ -275,7 +282,11 @@ fn run_engine_with(so: &Path, machine: &str, closes: &[f64], ai: Ai, stopped: bo
         let set_log: unsafe extern "C" fn(unsafe extern "C" fn(*mut c_void, c_int, *const c_char), *mut c_void) = lib.symbol("ezt_set_log").unwrap();
         set_log(on_log, out as *const Output as *mut c_void);
         let set_bar_secs: unsafe extern "C" fn(f64) = lib.symbol("ezt_set_bar_seconds").unwrap();
-        set_bar_secs(BAR_SECS);
+        set_bar_secs(bar_secs);
+        if let Some(days) = calendar {
+            let set_calendar: unsafe extern "C" fn(*const c_char) = lib.symbol("ezt_set_calendar").unwrap();
+            set_calendar(CString::new(days).unwrap().as_ptr());
+        }
         let set_stopped: unsafe extern "C" fn(c_int) = lib.symbol("ezt_ai_set_stopped").unwrap();
         set_stopped(stopped as c_int);
         if let Ai::Some(inner) = ai {
@@ -289,14 +300,12 @@ fn run_engine_with(so: &Path, machine: &str, closes: &[f64], ai: Ai, stopped: bo
         let launch: unsafe extern "C" fn(u32, *mut c_void, *const c_char, *mut c_char) -> *mut c_void = lib.symbol("launch").unwrap();
 
         let sym = CString::new("TEST").unwrap();
-        let bars = studio::market::bars_from_closes(closes, BAR_SECS);
         let run_failure: unsafe extern "C" fn(*mut c_void, *mut c_char, usize) -> usize = lib.symbol("ezt_run_failure").unwrap();
         let sch = step_new();
         let mut machine_ptr = std::ptr::null_mut();
-        for (i, b) in bars.iter().enumerate() {
+        for (i, (ts, b)) in bars.iter().enumerate() {
             out.bar.store(i, Ordering::SeqCst);
-            let ts = (i as f64 * BAR_SECS) as i64;
-            set_ticker(sym.as_ptr(), ts, b.open as f32, b.high as f32, b.low as f32, b.close as f32, b.volume as c_int);
+            set_ticker(sym.as_ptr(), *ts, b.open as f32, b.high as f32, b.low as f32, b.close as f32, b.volume as c_int);
             if i == 0 {
                 let name = CString::new(machine).unwrap();
                 let params = params.map(|p| CString::new(p).unwrap());
@@ -352,6 +361,73 @@ fn language_matches() {
     assert!(engine.errors.is_empty(), "{:?}", engine.errors);
     assert!(!studio.logs.is_empty());
     assert_same("language.sm", &studio.logs, &engine.logs);
+}
+
+/// A market in New York around a holiday, a half day and the change to summer time.
+fn exchange() -> ezt_data::Calendar {
+    let list = |l: &[&str]| l.iter().map(|s| s.to_string()).collect();
+    ezt_data::Calendar { name: "exchange".into(), time_zone: "America/New_York".into(), hours: list(&["Mon-Fri 09:30-16:00"]), closed: list(&["2025-11-27"]), special: list(&["2025-11-28 09:30-13:00"]) }
+}
+
+/// A machine's `equities` for the engine, which takes a list as comma-separated text in a
+/// hex-encoded value.
+fn equities(machine: &str) -> String {
+    let hex: String = "TEST".bytes().map(|b| format!("{b:02x}")).collect();
+    format!(r#"{{"name": "{machine}", "params": [{{"id": "equities", "name": "Equities", "value": {{"size": 4, "data": "{hex}"}}}}]}}"#)
+}
+
+/// One strategy in Studio and in the engine on bars at these times. With `params`, both trade TEST.
+fn both_on(name: &str, machine: &str, times: &[&str], bar_secs: f64, params: Option<&str>) -> Option<(studio::sim::Backtest, Engine)> {
+    let so = plugin(name)?;
+    let closes: Vec<f64> = (0..times.len()).map(|i| 100.0 + i as f64).collect();
+    let bars: Vec<_> = studio::market::bars_from_closes(&closes, bar_secs)
+        .into_iter()
+        .zip(times)
+        .map(|(b, t)| {
+            let (at, label) = studio::market::parse_time(t).unwrap();
+            (at, studio::market::Bar { label, ..b })
+        })
+        .collect();
+    let market = studio::market::Market::single("TEST", bars.iter().map(|(_, b)| b.clone()).collect(), bar_secs);
+    let strategy = studio::model::parse(&std::fs::read_to_string(source(name)).unwrap()).unwrap();
+    let cfg = Config { session: studio::session::Sessions::new(&exchange()).unwrap(), params: params.iter().map(|_| ("equities".to_owned(), serde_json::json!(["TEST"]))).collect(), ..Default::default() };
+    let studio = backtest_with_ai(&strategy, &market, &cfg, None).unwrap();
+    let days = exchange().schedule().unwrap().table(bars[0].0 - 86_400, bars[bars.len() - 1].0 + 86_400);
+    let engine = run_engine_on(&so, machine, &bars, bar_secs, Some(&days), Ai::None, false, params);
+    assert!(engine.errors.is_empty(), "{:?}", engine.errors);
+    Some((studio, engine))
+}
+
+#[test]
+fn the_trading_session_matches() {
+    let half_hours = [
+        // it starts in the middle of a session, and the bar at 20:00 is missing
+        "2025-11-26T17:00:00Z", "2025-11-26T17:30:00Z", "2025-11-26T19:30:00Z", "2025-11-26T20:30:00Z", "2025-11-26T21:00:00Z",
+        // a holiday, then a half day
+        "2025-11-27T15:00:00Z", "2025-11-28T14:00:00Z", "2025-11-28T14:30:00Z", "2025-11-28T17:30:00Z", "2025-11-28T18:00:00Z",
+        // a weekend, and the last session of winter time beside the first of summer time
+        "2025-11-29T15:00:00Z", "2026-03-06T14:30:00Z", "2026-03-06T20:30:00Z", "2026-03-09T13:30:00Z", "2026-03-09T19:30:00Z",
+    ];
+    let Some((studio, engine)) = both_on("session", "session::SessionParity", &half_hours, 1800.0, None) else { return };
+    assert_same("session.sm on half hours", &studio.logs, &engine.logs);
+    let all = studio.logs.join("\n");
+    for line in ["open 180 210", "open 390 0", "closed 0 0", "a new day: 2025-11-28", "open 210 0", "a new day: 2026-03-09", "open 30 360"] {
+        assert!(all.contains(line), "no `{line}` in\n{all}");
+    }
+    assert_eq!(all.matches("last bar").count(), 4, "{all}");
+    let days = ["2025-11-26", "2025-11-27", "2025-11-28", "2025-12-01"];
+    let (studio, engine) = both_on("session", "session::SessionParity", &days, 86_400.0, None).unwrap();
+    assert_same("session.sm on days", &studio.logs, &engine.logs);
+}
+
+#[test]
+fn the_end_of_day_exit_matches() {
+    let times = ["2025-11-28T14:30:00Z", "2025-11-28T14:45:00Z", "2025-11-28T15:00:00Z", "2025-11-28T17:15:00Z", "2025-11-28T17:30:00Z", "2025-11-28T17:45:00Z"];
+    let params = equities("EndOfDay");
+    let Some((studio, engine)) = both_on("end_of_day", "end_of_day::EndOfDay", &times, 900.0, Some(&params)) else { return };
+    assert_eq!(studio.trades.iter().map(|t| (t.bar, t.side)).collect::<Vec<_>>(), [(2, "buy"), (4, "sell")]);
+    assert_eq!(studio.logs.len(), 2);
+    assert_same("end_of_day.sm", &studio.logs, &engine.logs);
 }
 
 #[test]
@@ -519,14 +595,12 @@ fn trend_then_fall() -> Vec<f64> {
 fn trend_rider_trades_the_same() {
     let Some(so) = plugin("trend_rider") else { return };
     let closes = trend_then_fall();
-    // Studio trades every symbol when Equities is empty; the engine needs them named. The
-    // engine takes a symbol list as comma-separated text in a hex-encoded value.
+    // Studio trades every symbol when Equities is empty; the engine needs them named.
     let src = std::fs::read_to_string(source("trend_rider")).unwrap();
     let strat = studio::model::parse(&src).unwrap();
     let cfg = Config { params: [("equities".to_owned(), serde_json::json!(["TEST"]))].into(), ..Config::default() };
     let studio = backtest_with_ai(&strat, &market_from_closes("TEST", &closes, BAR_SECS), &cfg, None).unwrap();
-    let hex: String = "TEST".bytes().map(|b| format!("{b:02x}")).collect();
-    let params = format!(r#"{{"name": "TrendRider", "params": [{{"id": "equities", "name": "Equities", "value": {{"size": 4, "data": "{hex}"}}}}]}}"#);
+    let params = equities("TrendRider");
     let engine = run_engine_with(&so, "trend_rider::TrendRider", &closes, Ai::None, false, Some(&params));
     assert!(engine.errors.is_empty() && engine.failure.is_none(), "{:?} {:?}", engine.errors, engine.failure);
     assert!(studio.logs.iter().any(|l| l.contains(" buy ")) && studio.logs.iter().any(|l| l.contains(" sell ")), "no round trip: {:?}", studio.logs);

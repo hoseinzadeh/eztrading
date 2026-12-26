@@ -1,0 +1,18 @@
+{
+  "format": "eztrading-settings/1",
+  "sections": {
+    "calendars": {
+      "connections": [
+        {
+          "name": "around-the-clock",
+          "type": "calendar",
+          "values": {
+            "time_zone": "UTC",
+            "hours": ["24 hours"],
+            "symbols": ["*/USD", "*-USD"]
+          }
+        }
+      ]
+    }
+  }
+}

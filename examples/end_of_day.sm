@@ -1,0 +1,40 @@
+// Buy a rising price during the day, and hold nothing overnight.
+// `session` reads the market's trading calendar (Settings > Trading calendars), so the exit
+// comes earlier on a half day by itself.
+
+use std::*;
+
+machine EndOfDay {
+    param equities: Vec<Symbol> as "Equities";
+    param account: Account = SandBox as "Brokerage Account";
+    param invest: float = 500.0 as "How Much to Invest";
+    param settle: int = 30 as "Minutes to wait after the open";
+    param leave: int = 30 as "Minutes before the close to sell";
+
+    init { launch (watch(sym), WAIT) for sym in equities; }
+
+    process watch(sym: Symbol) every 5 min {
+        let pos: Position;
+        let day: string = "";   // the date of the latest purchase
+
+        listen Tickers[sym];
+
+        // one purchase a day, away from the open and the close
+        state WAIT: goto BUY on session.is_open && session.minute >= settle && session.minutes_left > 2 * leave
+                             && session.date != day && Tickers[sym].close > Tickers[sym][-1].close;
+
+        state BUY: goto HOLD {
+            pos = account.buy(sym, invest / Tickers[sym].close);
+            day = session.date;
+            printf("bought %s", sym);
+        }
+
+        // the date is a safety net: it sells the next morning if the last prices of a day were missing
+        state HOLD: goto SELL on session.minutes_left <= leave || session.date != day;
+
+        state SELL: goto WAIT {
+            pos = account.sell(sym, pos.shares);
+            printf("sold %s", sym);
+        }
+    }
+}

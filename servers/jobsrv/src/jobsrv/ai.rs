@@ -91,6 +91,7 @@ impl AiHost {
 }
 
 type NextFn = unsafe extern "C" fn(ask: Option<AskFn>, ctx: *mut c_void, ai_stopped: c_int, bar_seconds: f64);
+type CalendarFn = unsafe extern "C" fn(days: *const std::ffi::c_char);
 type SetStoppedFn = unsafe extern "C" fn(machine: *mut c_void, stopped: c_int);
 type RunIdFn = unsafe extern "C" fn(id: u32);
 type LogFn = unsafe extern "C" fn(ctx: *mut c_void, level: c_int, line: *const std::ffi::c_char);
@@ -105,6 +106,7 @@ type SetFillFn = unsafe extern "C" fn(f: Option<FillFn>, ctx: *mut c_void);
 #[derive(Clone, Copy, Default)]
 pub struct EngineHooks {
     next: Option<NextFn>,
+    calendar: Option<CalendarFn>,
     set_stopped: Option<SetStoppedFn>,
     run_id: Option<RunIdFn>,
     capital: Option<CapitalFn>,
@@ -112,6 +114,15 @@ pub struct EngineHooks {
     state: Option<super::state::StateHooks>,
     halt: Option<HaltFn>,
     orders: Option<super::orders::Hooks>,
+}
+
+/// The days of a bot's trading calendar, from a month ago to some years ahead. The bot gets them
+/// anew whenever it starts.
+fn trading_days(options: &BotOptions) -> Option<std::ffi::CString> {
+    const DAY: i64 = 86_400;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let schedule = options.schedule().ok()??;
+    std::ffi::CString::new(schedule.table(now - 31 * DAY, now + 5 * 366 * DAY)).ok()
 }
 
 impl EngineHooks {
@@ -173,6 +184,7 @@ impl EngineHooks {
             book: sym(b"ezt_machine_book\0").map(|p| std::mem::transmute::<*mut c_void, super::perf::BookFn>(p)),
             run_id: sym(b"ezt_next_run_id\0").map(|p| std::mem::transmute::<*mut c_void, RunIdFn>(p)),
             next: sym(b"ezt_next_machine\0").map(|p| std::mem::transmute::<*mut c_void, NextFn>(p)),
+            calendar: sym(b"ezt_next_calendar\0").map(|p| std::mem::transmute::<*mut c_void, CalendarFn>(p)),
             set_stopped: sym(b"ezt_machine_ai_set_stopped\0").map(|p| std::mem::transmute::<*mut c_void, SetStoppedFn>(p)),
         }
     }
@@ -182,11 +194,15 @@ impl EngineHooks {
         self.next.is_some()
     }
 
-    /// Hands the next machine built on this thread its AI chain, kill switch and bar size. Call it
+    /// Hands the next machine built on this thread its AI chain, kill switch, bar size and trading
+    /// calendar. Call it
     /// right before launching the machine, on the same thread. `false` if the plugin can't take it.
     pub fn prepare(&self, ai: &RunAi, options: &BotOptions) -> bool {
         let Some(next) = self.next else { return false };
         let ask: AskFn = EngineBridge::ask;
+        if let (Some(f), Some(days)) = (self.calendar, trading_days(options)) {
+            unsafe { f(days.as_ptr()) };
+        }
         unsafe { next(Some(ask), ai.bridge.ctx(), options.ai_stopped as c_int, options.bar_seconds.unwrap_or(0.0)) };
         true
     }
@@ -255,6 +271,16 @@ mod tests {
         let db = Arc::new(DbInference::new(com::db::open(&cfg).unwrap(), None, url, "no key".into()));
         let registry = Arc::new(Registry::new(db.clone(), db.clone(), Arc::new(|_: &str| None)));
         (AiHost::new(registry, Some(db.clone())), db)
+    }
+
+    #[test]
+    fn a_bot_gets_the_days_of_its_calendar() {
+        let days = |hours: &str| trading_days(&BotOptions { calendar: Some(json!({ "time_zone": "UTC", "hours": [hours] }).to_string()), ..Default::default() });
+        let table = days("24 hours").unwrap().into_string().unwrap();
+        // from a month ago, so that a bot that is behind still has them, to some years ahead
+        assert!((1850..1900).contains(&table.lines().count()), "{}", table.lines().count());
+        assert!(days("nine to five").is_none());
+        assert!(trading_days(&BotOptions::default()).is_none());
     }
 
     #[test]

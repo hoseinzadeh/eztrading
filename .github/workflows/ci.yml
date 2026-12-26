@@ -24,6 +24,7 @@ jobs:
           cargo run -q -p agent -- check examples/options.sm
           cargo run -q -p agent -- check examples/ai_news_gate.sm
           cargo run -q -p agent -- check examples/rsi_rotation.sm
+          cargo run -q -p agent -- check examples/end_of_day.sm
           cargo run -q -p agent -- check tests/example.sm
       - name: Generated C++ and the C++ runtime compile
         run: scripts/check-cpp.sh
