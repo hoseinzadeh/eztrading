@@ -1,0 +1,18 @@
+{
+  "id": "tradier-data",
+  "group": "data",
+  "name": "Tradier",
+  "about": "US stocks",
+  "logo": "tradier.png",
+  "page": {
+    "label": "Open Tradier's API Access page",
+    "url": "https://web.tradier.com/user/api"
+  },
+  "steps": [
+    "Open Tradier and sign in. You need a Tradier brokerage account.",
+    "On the API Access page, copy the sandbox access token.",
+    "Paste it below and press Connect. Studio saves it and asks for one price to check it."
+  ],
+  "note": "Starts on the sandbox, where prices are 15 minutes late. For real-time prices, press Edit afterwards, change base_url to https://api.tradier.com and save your production token.",
+  "test_symbol": "AAPL"
+}

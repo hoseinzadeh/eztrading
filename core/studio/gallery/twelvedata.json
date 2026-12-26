@@ -1,0 +1,17 @@
+{
+  "id": "twelvedata",
+  "group": "data",
+  "name": "Twelve Data",
+  "about": "Stocks, forex and crypto",
+  "page": {
+    "label": "Open Twelve Data's API keys page",
+    "url": "https://twelvedata.com/account/api-keys"
+  },
+  "steps": [
+    "Open Twelve Data and sign in, or sign up. The Basic plan is free.",
+    "On the API keys page, copy your key.",
+    "Paste it below and press Connect. Studio saves it and asks for one price to check it."
+  ],
+  "note": "The free plan has 800 credits a day, and a long backtest uses many of them.",
+  "test_symbol": "AAPL"
+}

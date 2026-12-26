@@ -1,0 +1,17 @@
+{
+  "id": "alpaca-data",
+  "group": "data",
+  "name": "Alpaca",
+  "about": "US stocks, with a live stream",
+  "page": {
+    "label": "Open Alpaca's dashboard",
+    "url": "https://app.alpaca.markets/brokerage/dashboard/overview"
+  },
+  "steps": [
+    "Open Alpaca and sign in, or sign up. The keys of a paper account work.",
+    "Under API Keys on the right, press Generate New Keys. The secret is shown only once.",
+    "Paste both below and press Connect. Studio saves them and asks for one price to check them."
+  ],
+  "note": "On the free plan, daily bars cover the whole market, while live prices and bars under a day come from one exchange, IEX. If you already have keys for Alpaca as your broker, the same ones work here.",
+  "test_symbol": "AAPL"
+}

@@ -1,0 +1,17 @@
+{
+  "id": "eodhd",
+  "group": "data",
+  "name": "EODHD",
+  "about": "Stocks on exchanges worldwide",
+  "page": {
+    "label": "Open EODHD's dashboard",
+    "url": "https://eodhd.com/cp/dashboard"
+  },
+  "steps": [
+    "Open EODHD and sign in, or sign up.",
+    "On the dashboard, copy your API token.",
+    "Paste it below and press Connect. Studio saves it and asks for one price to check it."
+  ],
+  "note": "The free plan has a year of daily history and 20 requests a day. Bars under a day need a paid plan. Outside the US, add the exchange to the symbol, like VOD.LSE.",
+  "test_symbol": "AAPL"
+}

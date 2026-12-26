@@ -1,0 +1,17 @@
+{
+  "id": "tiingo",
+  "group": "data",
+  "name": "Tiingo",
+  "about": "US stocks and funds",
+  "page": {
+    "label": "How to find your Tiingo token",
+    "url": "https://www.tiingo.com/kb/article/where-to-find-your-tiingo-api-token/"
+  },
+  "steps": [
+    "Open Tiingo and sign in, or sign up.",
+    "Find your API token in your account. The page linked below shows where.",
+    "Paste it below and press Connect. Studio saves it and asks for one price to check it."
+  ],
+  "note": "Prices come from Tiingo. Bars under a day and live prices come from one exchange, IEX. Each plan has an hourly and a daily limit.",
+  "test_symbol": "AAPL"
+}

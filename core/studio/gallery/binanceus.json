@@ -1,0 +1,11 @@
+{
+  "id": "binanceus",
+  "group": "data",
+  "name": "Binance.US",
+  "about": "Crypto. No key",
+  "steps": [
+    "Press Connect. Public prices need no account and no key."
+  ],
+  "note": "Prices only. Write symbols like BTC/USD.",
+  "test_symbol": "BTC/USD"
+}
