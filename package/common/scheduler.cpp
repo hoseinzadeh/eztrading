@@ -323,10 +323,7 @@ extern "C" void stop(Scheduler *sch) {
 }
 
 extern "C" void plugin_contents(const Plugin *plugin, char **json, size_t *size) {
-    auto res = plugin->contents.to_json();
-    *size = res.size();
-    *json = new char[*size];
-    strcpy(*json, res.data());
+    plugin->contents.copy_json(json, size);
 }
 
 extern "C" sml::machine *launch_machine(const Plugin *plugin, uint32_t user_id,

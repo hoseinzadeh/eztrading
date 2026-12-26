@@ -158,6 +158,14 @@ namespace __contents {
             jstr += "]}";
             return jstr;
         }
+        /// The JSON in a buffer of exactly `size` bytes, without a terminating zero. The caller
+        /// frees it.
+        void copy_json(char **json, size_t *size) const {
+            const std::string res = to_json();
+            *size = res.size();
+            *json = new char[*size];
+            memcpy(*json, res.data(), *size);
+        }
         
         static list from_json(char *&jstr);
     };

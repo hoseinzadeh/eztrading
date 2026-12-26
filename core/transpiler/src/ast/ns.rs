@@ -378,10 +378,7 @@ impl Source {
         res += "\nextern \"C\" void contents_json(char **json, size_t *size) {\n";
         res += "    __contents::list lst;\n";
         res += "    contents(&lst);\n";
-        res += "    std::string json_str = lst.to_json();\n";
-        res += "    *size = json_str.size();\n";
-        res += "    *json = new char[*size];\n";
-        res += "    strcpy(*json, json_str.data());\n";
+        res += "    lst.copy_json(json, size);\n";
         res += "}\n";
         res
     }
