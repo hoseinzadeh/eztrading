@@ -189,3 +189,52 @@ fn a_mapping_without_options_refuses_them_and_listing_calls() {
     assert_eq!(b.place_multileg(&ml).unwrap_err().kind, ErrorKind::Unsupported);
     assert!(a.requests().iter().all(|r| !r.starts_with("POST")));
 }
+
+/// The example calendar of US stocks, which the stand-ins answer with.
+fn us_stocks(key: &str, from: &str, to: &str) -> Vec<String> {
+    let v: serde_json::Value = serde_json::from_str(include_str!("../../../examples/calendars/us-stocks.json")).unwrap();
+    let list = v["sections"]["calendars"]["connections"][0]["values"][key].as_array().unwrap().clone();
+    list.iter().map(|x| x.as_str().unwrap().to_owned()).filter(|x| &x[..10] >= from && &x[..10] <= to).collect()
+}
+
+#[test]
+fn trading_hours_on_both_dialects() {
+    const NOW: i64 = 1_798_300_800; // 2026-12-26 16:00 UTC
+    for (srv, mut b) in both() {
+        let tradier = b.mapping().api == "tradier";
+        let got = b.trading_hours(NOW, None).unwrap();
+        let (from, to) = (got.from.to_string(), got.to.to_string());
+        assert_eq!(got.calendar.time_zone, "America/New_York");
+        assert_eq!(got.calendar.hours, ["Mon-Fri 09:30-16:00"]);
+        assert_eq!(got.calendar.closed, us_stocks("closed", &from, &to), "{}", b.name());
+        assert_eq!(got.calendar.special, us_stocks("special", &from, &to), "{}", b.name());
+        // Alpaca answers any range at once; Tradier one month at a time, closed days too.
+        assert_eq!((from.as_str(), to.as_str()), if tradier { ("2026-01-01", "2027-12-31") } else { ("2026-01-02", "2027-12-23") });
+        let asked = srv.requests().iter().filter(|r| r.contains("calendar")).count();
+        assert_eq!(asked, if tradier { 25 } else { 1 });
+        // A refresh starts a month back.
+        assert_eq!(b.trading_hours(NOW, Some(30)).unwrap().from.to_string(), if tradier { "2026-11-01" } else { "2026-11-27" });
+        // Out of reach is an error, not a calendar without days.
+        srv.fail_next(100);
+        assert_eq!(b.trading_hours(NOW, Some(30)).unwrap_err().kind, ErrorKind::Unavailable);
+    }
+}
+
+#[test]
+fn a_mapping_says_how_to_ask_for_trading_hours_or_does_not_have_them() {
+    let mut m = mapping("alpaca");
+    m.as_object_mut().unwrap().remove("trading_hours");
+    let a = FakeServer::start(Flavor::Alpaca, "key-123", "", 10_000.0);
+    let c = ConnectionSpec::parse(&json!({"name": "old", "mapping": m, "credentials": {"key_id": "ALPACA_KEY_ID", "secret_key": "ALPACA_SECRET_KEY"}, "base_url": a.url()})).unwrap();
+    assert_eq!(connect(&c).trading_hours(0, None).unwrap_err().kind, ErrorKind::Unsupported);
+
+    let bad = |change: &dyn Fn(&mut serde_json::Value)| {
+        let mut m = mapping("alpaca");
+        change(&mut m["trading_hours"]);
+        Mapping::parse(&m).unwrap_err()
+    };
+    assert!(bad(&|h| h["path"] = "https://elsewhere.example/v2/calendar".into()).contains("trading_hours.path"));
+    assert!(bad(&|h| h["method"] = "POST".into()).contains("GET"));
+    assert!(bad(&|h| h["query"]["who"] = "{account}".into()).contains("account"));
+    assert!(bad(&|h| h["time_zone"] = "New York".into()).contains("time zone"));
+}

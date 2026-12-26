@@ -24,6 +24,8 @@ pub struct ProviderInfo {
     pub bar_sizes: Vec<String>,
     pub history: bool,
     pub news: bool,
+    /// Whether a trading calendar can be filled from it.
+    pub trading_hours: bool,
     pub quotes: bool,
     pub streaming: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -138,6 +140,7 @@ impl Registry {
                     bar_sizes: spec.native_sizes().iter().map(BarSize::to_string).collect(),
                     history: !spec.history.is_empty(),
                     news: spec.news.is_some(),
+                    trading_hours: spec.trading_hours.is_some(),
                     quotes: spec.quote.is_some(),
                     streaming: spec.stream.is_some(),
                     poll_secs: spec.quote.as_ref().and_then(|q| q.poll_secs),
@@ -155,6 +158,7 @@ impl Registry {
                 bar_sizes: vec![],
                 history: false,
                 news: false,
+                trading_hours: false,
                 quotes: false,
                 streaming: false,
                 poll_secs: None,

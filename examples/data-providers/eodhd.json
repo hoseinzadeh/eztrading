@@ -136,6 +136,21 @@
             "time": "timestamp"
           },
           "poll_secs": 300
+        },
+        "trading_hours": {
+          "path": "/v2/exchange-details/US",
+          "at": "data.ExchangeHolidays",
+          "time_zone": "America/New_York",
+          "regular": {
+            "days": "data.TradingHours.WorkingDays",
+            "open": "data.TradingHours.Open",
+            "close": "data.TradingHours.Close"
+          },
+          "closed_when": "Type=Official",
+          "map": {
+            "date": "$key",
+            "close": "EarlyClose"
+          }
         }
       }
     }

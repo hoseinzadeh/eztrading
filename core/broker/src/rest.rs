@@ -24,6 +24,7 @@ use crate::mapping::*;
 use crate::mcp::{Fault, Session, ToolReply};
 use crate::options::{is_option, underlying, Leg, MultiLegRequest, NetPrice, OptionSymbol, Right, CONTRACT_SIZE};
 use crate::*;
+use ezt_data::hours::Failed;
 use reqwest::blocking::Client;
 use reqwest::Method;
 use serde_json::{json, Map, Value};
@@ -1385,6 +1386,23 @@ impl Broker for RestBroker {
     fn open_orders(&mut self) -> Result<Vec<Order>> {
         // Some APIs list the whole day's orders; only the working ones are open.
         Ok(self.listed_orders()?.into_iter().filter(|o| !o.state.is_done()).collect())
+    }
+
+    fn trading_hours(&mut self, now: i64, days_back: Option<u32>) -> Result<Filled> {
+        let Some(h) = self.m.trading_hours.clone() else {
+            return Err(BrokerError::unsupported(format!("{} ({}) does not say when its market is open", self.name, self.m.api)));
+        };
+        let r = &h.request;
+        let e = Endpoint { method: r.method.clone(), path: r.path.clone(), query: r.query.clone(), body: r.body.clone(), ..Default::default() };
+        let mut kind = ErrorKind::Unavailable;
+        let out = h.read(now, days_back, &mut |v| {
+            let v: Vars = v.iter().map(|(k, x)| ((*k).to_owned(), x.clone())).collect();
+            self.call_market("trading_hours", &e, &v).map_err(|e| {
+                kind = e.kind;
+                Failed { refused: e.kind == ErrorKind::Rejected, message: e.message }
+            })
+        });
+        out.map_err(|m| BrokerError::new(kind, self.redact(m)))
     }
 
     fn option_expirations(&mut self, underlying: &str) -> Result<Vec<String>> {

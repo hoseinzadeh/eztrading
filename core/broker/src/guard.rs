@@ -351,6 +351,9 @@ impl<B: Broker> Broker for Guarded<B> {
         self.placed += 1;
         self.inner.place_multileg(req)
     }
+    fn trading_hours(&mut self, now: i64, days_back: Option<u32>) -> Result<Filled> {
+        self.inner.trading_hours(now, days_back)
+    }
     fn option_expirations(&mut self, underlying: &str) -> Result<Vec<String>> {
         self.inner.option_expirations(underlying)
     }

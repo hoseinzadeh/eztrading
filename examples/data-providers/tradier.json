@@ -109,6 +109,22 @@
             "time": "trade_date"
           },
           "poll_secs": 5
+        },
+        "trading_hours": {
+          "path": "/v1/markets/calendar",
+          "query": {
+            "year": "{year}",
+            "month": "{month}"
+          },
+          "at": "calendar.days.day",
+          "time_zone": "America/New_York",
+          "closed_when": "status=closed",
+          "map": {
+            "date": "date",
+            "open": "open.start",
+            "close": "open.end"
+          },
+          "days_back": 365
         }
       }
     }

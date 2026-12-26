@@ -122,6 +122,20 @@
             "last": "lastTrade.p|min.c|day.c"
           },
           "poll_secs": 15
+        },
+        "trading_hours": {
+          "path": "/v1/marketstatus/upcoming",
+          "when": "exchange=NYSE",
+          "time_zone": "America/New_York",
+          "hours": [
+            "Mon-Fri 09:30-16:00"
+          ],
+          "closed_when": "status=closed",
+          "map": {
+            "date": "date",
+            "open": "open",
+            "close": "close"
+          }
         }
       }
     }

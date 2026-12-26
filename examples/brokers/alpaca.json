@@ -69,6 +69,20 @@
             "ask": "ap"
           }
         },
+        "trading_hours": {
+          "path": "/v2/calendar",
+          "query": {
+            "start": "{start}",
+            "end": "{end}"
+          },
+          "time_zone": "America/New_York",
+          "map": {
+            "date": "date",
+            "open": "open",
+            "close": "close"
+          },
+          "days_back": 3650
+        },
         "place_order": {
           "path": "/v2/orders",
           "market": {

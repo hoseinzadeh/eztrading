@@ -7,6 +7,7 @@
 //! (see [`crate::keys`]).
 
 use crate::barsize::BarSize;
+use crate::hours::TradingHours;
 use crate::json;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -77,6 +78,10 @@ pub struct Spec {
     /// News headlines about a symbol (optional).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub news: Option<NewsEndpoint>,
+    /// The market's calendar: which days it trades and from when to when (optional). A trading
+    /// calendar in Studio can be filled from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trading_hours: Option<TradingHours>,
     /// Live prices pushed over a WebSocket (optional; without it live prices are polled from `quote`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream: Option<StreamSpec>,
@@ -513,8 +518,8 @@ impl Spec {
         for k in self.bar_sizes.keys() {
             BarSize::parse(k).ok_or_else(|| format!("`bar_sizes`: `{k}` is not a bar size (examples: 1min, 1h, 1day)"))?;
         }
-        if self.history.is_empty() && self.quote.is_none() && self.stream.is_none() && self.news.is_none() {
-            return Err("describe at least one of `history`, `quote`, `stream` or `news`".into());
+        if self.history.is_empty() && self.quote.is_none() && self.stream.is_none() && self.news.is_none() && self.trading_hours.is_none() {
+            return Err("describe at least one of `history`, `quote`, `stream`, `news` or `trading_hours`".into());
         }
         if !self.history.is_empty() && self.bar_sizes.is_empty() {
             return Err("`history` needs `bar_sizes`".into());
@@ -577,6 +582,10 @@ impl Spec {
                     return Err(format!("`markets.map` needs `{k}`"));
                 }
             }
+        }
+        if let Some(h) = &self.trading_hours {
+            check_req("trading_hours", &h.request, &["start", "end", "year", "month"])?;
+            h.check()?;
         }
         if let Some(s) = &self.stream {
             if !(s.url.starts_with("wss://") || s.url.starts_with("ws://")) || host_of(&s.url).is_none() {

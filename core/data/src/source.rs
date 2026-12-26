@@ -2,6 +2,7 @@
 //! quotes and market hours over HTTP.
 
 use crate::barsize::BarSize;
+use crate::hours::{Failed, Filled};
 use crate::json::{self, matches, number, pick, text};
 use crate::keys::Keys;
 use crate::spec::{host_of, HistoryEndpoint, Page, Request, Spec};
@@ -701,7 +702,24 @@ impl Source {
         Ok(pick(&item, &e.time).and_then(|t| time::parse(t, None, self.tz)))
     }
 
-    /// Market hours, if the mapping says how to ask.
+    /// The market's calendar around `now` (see [`crate::hours`]). `days_back` replaces the
+    /// mapping's own.
+    pub fn trading_hours(&self, now: i64, days_back: Option<u32>) -> Result<Filled> {
+        let h = self.spec.trading_hours.as_ref().ok_or_else(|| Error::config(format!("{} does not say when its market is open", self.spec.name)))?;
+        let mut kind = ErrorKind::Provider;
+        let mut ask = |vars: &BTreeMap<&str, String>| {
+            self.call(&h.request, vars).map_err(|e| {
+                kind = e.kind;
+                Failed { refused: e.kind == ErrorKind::Provider, message: e.message }
+            })
+        };
+        h.read(now, days_back, &mut ask).map_err(|e| {
+            let named = e.starts_with(&self.spec.name);
+            Error::new(kind, self.redact(if named { e } else { format!("{}: {e}", self.spec.name) }))
+        })
+    }
+
+    /// Which markets are open now, if the mapping says how to ask.
     pub fn markets(&self, now: i64) -> Result<Vec<MarketInfo>> {
         let Some(m) = &self.spec.markets else { return Ok(vec![]) };
         let v = self.call(&m.request, &BTreeMap::new())?;
