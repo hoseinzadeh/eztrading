@@ -2033,10 +2033,10 @@ function renderAiApps(page) {
   if (own) {
     guide.append(el('p', { className: 'hint', textContent: 'This Studio is on your own computer, so only apps on this computer reach it. Claude and ChatGPT in the browser need a Studio with a public https address.' }));
   } else {
-    guide.append(el('ol', {},
+    guide.append(el('ul', {},
       el('li', {}, el('b', { textContent: 'Claude: ' }), 'open ', site('https://claude.ai/customize/connectors', 'Connectors'), ', choose Add, then Add custom connector, and paste the address.'),
-      el('li', {}, el('b', { textContent: 'ChatGPT: ' }), 'open ', site('https://chatgpt.com/plugins', 'Plugins'), ', choose +, then Add custom MCP server, paste the address and pick OAuth.'),
-      el('li', {}, 'Sign in here when it asks, and allow it.')));
+      el('li', {}, el('b', { textContent: 'ChatGPT: ' }), 'open ', site('https://chatgpt.com/plugins', 'Plugins'), ', choose +, then Add custom MCP server, paste the address and pick OAuth.')),
+      el('p', { textContent: 'It then opens this site: sign in and allow it.' }));
   }
   guide.append(el('p', { className: 'hint', textContent: 'Claude Code, in a terminal:' }), el('code', { className: 'ai-app-command', textContent: `claude mcp add --transport http eztrading ${address}` }));
   if (!signIn) guide.append(el('p', { className: 'hint', textContent: 'This Studio runs without sign-in, so any program on this computer can use this address.' }));

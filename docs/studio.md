@@ -299,12 +299,14 @@ sets their folder aside; nothing is deleted.
   `http://127.0.0.1:8787`. The password keeps working.
 * A session ends after 7 days without use, or 30 days after signing in. The
   account window lists where you are signed in and can sign those out.
-  Changing your password signs out your other sessions.
+  Changing your password signs out your other sessions and disconnects your
+  [AI apps](ai-apps.md).
 * After 5 wrong passwords in a row an account waits a minute.
 * Accounts, sessions and reset links are kept in the platform database when Studio
   has one (`--db-url` or `EZTRADING_DB_URL`, as on a server set up with
   `deploy/setup-server.sh`): one record per account (kind `studio_account`), per
-  session (`studio_session`) and per reset link (`studio_reset`). Without a
+  session (`studio_session`), per reset link (`studio_reset`), and per connected AI app
+  (`studio_app`, `studio_app_client`; see [ai-apps.md](ai-apps.md)). Without a
   database they are owner-only files in `<workspace>/.auth/`. Passwords are stored
   as salted scrypt hashes, and sessions and reset links only as the SHA-256 of their
   token, so what is stored cannot be used to sign in.
@@ -410,6 +412,12 @@ the records are yours like any others.
 To add a service, write its setup file and its steps, and list both in `ENTRIES`
 in `core/studio/src/gallery.rs`. The tests there check every entry.
 
+## From Claude, ChatGPT and other AI apps
+
+Studio is also an MCP server: an AI app you already use can write, test and
+backtest strategies here and run them as practice bots, never with real money.
+See [ai-apps.md](ai-apps.md).
+
 ## HTTP API
 
 The page is a thin client over a JSON API you can script (the deployment
@@ -427,6 +435,7 @@ endpoints are in [live.md](live.md#http-api)):
 | `POST /api/options/chain` `{source, symbol, expiry?, spot?, volatility?, provider?, strikes_around?}` | One expiry's chain with greeks; `source` is `simulated` or a connection name. Read-only |
 | `GET /api/options/positions?source=` | Option positions of every deployment, and of the named connection's account |
 | `GET /api/gallery` | The one-click services: steps, links and setup files (no keys) |
+| `POST /mcp` | The same for AI apps, as MCP tools ([ai-apps.md](ai-apps.md)) |
 | `GET /api/settings` and the routes in [settings.md](settings.md#http-api) | Settings |
 
 Domain errors (a strategy that cannot be simulated) come back as HTTP 200 with
@@ -439,6 +448,8 @@ Domain errors (a strategy that cannot be simulated) come back as HTTP 200 with
 generators), `sim.rs` (interpreter, the incremental `Engine`, backtest), `testing.rs`,
 `feed.rs` and `live.rs` (price feeds and the deployment manager), `options_view.rs`
 (option chains and positions for the Options tab), `gallery.rs` (the one-click
-services), `server.rs` (API); the UI is
+services), `server.rs` (API) and `server/mcp.rs` (the same as tools for AI apps),
+`auth.rs` and `accounts.rs` (sign-in) and `auth/connect.rs` and `accounts/apps.rs`
+(sign-in for AI apps); the UI is
 `core/studio/assets/` (`index.html`, `app.js`, `gallery.js`, `options.js`, `app.css`,
 `sml-language.js`), embedded in the binary.

@@ -55,7 +55,9 @@ cargo run -p agent -- generate "Buy AAPL after two consecutive down days, \
   --provider openai-chat --model <model-id> -o my_strategy.sm
 ```
 
-`ezt-agent` is documented in [docs/agent.md](docs/agent.md).
+`ezt-agent` is documented in [docs/agent.md](docs/agent.md). You can also let Claude, ChatGPT or
+another AI app write, test and practise strategies in your Studio over MCP:
+[docs/ai-apps.md](docs/ai-apps.md).
 
 ### Strategy Studio
 

@@ -582,7 +582,7 @@ td[colspan] { text-align: left; }
 .svc-name small { display: block; color: var(--muted); font-size: 11.5px; }
 .other-ways { align-items: center; margin-top: 4px; }
 .guide { margin: 8px 0 14px; padding: 12px 14px; background: var(--panel-2); border: 1px solid var(--line); border-radius: var(--radius); }
-.guide ol { margin: 0 0 10px; padding-left: 20px; display: grid; gap: 6px; line-height: 1.45; }
+.guide ol, .guide ul { margin: 0 0 10px; padding-left: 20px; display: grid; gap: 6px; line-height: 1.45; }
 .guide .btn { display: inline-block; text-decoration: none; }
 .guide .hint { margin: 10px 0 0; }
 .guide pre { max-height: 240px; overflow: auto; margin: 6px 0 0; font-size: 11px; }
@@ -595,10 +595,14 @@ td[colspan] { text-align: left; }
 }
 .files li .tag:hover { color: var(--accent); }
 .files li .tag { margin-left: auto; }
+.guide a:not(.btn) { color: var(--accent); }
+.guide p { margin: 0 0 10px; }
 .ai-app-address { display: flex; gap: 8px; margin-bottom: 10px; }
 .ai-app-address input { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 .ai-app-command { display: block; margin-top: 4px; font-size: 11.5px; overflow-wrap: anywhere; user-select: all; }
 .connect-box { width: min(440px, 92vw); }
+#cn-ask { display: grid; gap: 10px; }
+#cn-text:empty { display: none; }
 .connect-box h2 { font-size: 13px; margin: 2px 0 0; }
 .connect-box ul { margin: 0; padding-left: 18px; font-size: 12.5px; line-height: 1.5; }
 .connect-box .connect-site { font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
