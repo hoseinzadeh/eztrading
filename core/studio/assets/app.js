@@ -557,7 +557,7 @@ function optionalNumber(id) {
 function showDefaultCosts(costs) {
   if (!costs) return;
   for (const [id, v] of [['fee', costs.fee_bps], ['dp-fee', costs.fee_bps], ['slippage', costs.slippage_bps], ['dp-slippage', costs.slippage_bps]]) $(id).placeholder = `${v} (from Settings)`;
-  $('bt-fill').options[0].textContent = `As in Settings (${costs.fill === 'next_open' ? 'the next open' : 'the same close'})`;
+  $('bt-fill').options[0].textContent = `${costs.fill === 'next_open' ? 'The next open' : 'The same close'} (from Settings)`;
 }
 
 function backtestRequest() {
@@ -1422,7 +1422,7 @@ function settingsInput(f, view, opts = {}) {
     input = el('input', { type: 'checkbox', id, checked: !!current });
   } else if (f.kind === 'select') {
     input = el('select', { id });
-    for (const o of f.options) input.append(el('option', { value: o, textContent: o === '' ? (f.emptyLabel || '(not set)') : o }));
+    f.options.forEach((o, i) => input.append(el('option', { value: o, textContent: o === '' ? (f.emptyLabel || '(not set)') : (f.option_labels || [])[i] || o })));
     input.value = current == null ? '' : String(current);
   } else if (f.kind === 'map') {
     input = el('textarea', { id, rows: 4, spellcheck: false });
