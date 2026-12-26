@@ -2,6 +2,7 @@
   "id": "deepseek",
   "group": "ai",
   "name": "DeepSeek",
+  "logo": "deepseek.svg",
   "about": "Low-cost models",
   "page": {
     "label": "Open DeepSeek's keys page",

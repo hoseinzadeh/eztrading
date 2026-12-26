@@ -2,6 +2,7 @@
   "id": "cerebras",
   "group": "ai",
   "name": "Cerebras",
+  "logo": "cerebras.jpg",
   "about": "Very fast open models",
   "page": {
     "label": "Open Cerebras Cloud",

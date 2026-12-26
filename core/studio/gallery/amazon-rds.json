@@ -2,6 +2,7 @@
   "id": "amazon-rds",
   "group": "database",
   "name": "Amazon RDS",
+  "logo": "amazon-rds.png",
   "about": "PostgreSQL on AWS",
   "page": {
     "label": "Open the RDS console",

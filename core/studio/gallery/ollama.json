@@ -2,6 +2,7 @@
   "id": "ollama",
   "group": "ai",
   "name": "Ollama",
+  "logo": "ollama.svg",
   "about": "Free, on your computer",
   "page": {
     "label": "Open Ollama's download page",

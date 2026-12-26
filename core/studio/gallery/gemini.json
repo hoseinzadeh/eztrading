@@ -2,6 +2,7 @@
   "id": "gemini",
   "group": "ai",
   "name": "Gemini",
+  "logo": "gemini.svg",
   "about": "By Google",
   "page": {
     "label": "Open Google AI Studio's keys page",

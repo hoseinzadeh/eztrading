@@ -2030,27 +2030,31 @@ function renderAiApps(page) {
   const guide = el('div', { className: 'guide' });
   guide.append(el('div', { className: 'ai-app-address' }, box, copy));
   const site = (href, text) => el('a', { href, target: '_blank', rel: 'noopener noreferrer', textContent: text });
+  // The same logo as the service's button, so that taking one away takes it away everywhere.
+  const logoOf = (id) => (gallery.entries.find((e) => e.id === id) || {}).logo;
+  const app = (name, logo, ...how) => el('li', {}, serviceMark(name, logo), el('div', {}, el('b', { textContent: name + ': ' }), ...how));
   if (own) {
     guide.append(el('p', { className: 'hint', textContent: 'This Studio is on your own computer, so only apps on this computer reach it. Claude, ChatGPT, Muse and other apps on the web need a Studio with a public https address.' }));
   } else {
-    guide.append(el('ul', {},
-      el('li', {}, el('b', { textContent: 'Claude: ' }), 'open ', site('https://claude.ai/customize/connectors', 'Connectors'), ', choose Add, then Add custom connector, and paste the address.'),
-      el('li', {}, el('b', { textContent: 'ChatGPT: ' }), 'open ', site('https://chatgpt.com/plugins', 'Plugins'), ', choose +, then Add custom MCP server, paste the address and pick OAuth.'),
-      el('li', {}, el('b', { textContent: 'Muse: ' }), 'open Settings, then Connectors, add a custom connector and paste the address.'),
-      el('li', {}, el('b', { textContent: 'Gemini: ' }), 'open ', site('https://gemini.google.com/apps', 'Connected apps'), ', find Custom apps, choose Add a custom app and paste the address.'),
-      el('li', {}, el('b', { textContent: 'Grok: ' }), 'open ', site('https://grok.com/connectors', 'Connectors'), ', choose New Connector, then Custom, and paste the address.'),
-      el('li', {}, el('b', { textContent: 'Mistral: ' }), 'open Connectors, choose Add Connector, then Custom MCP Connector, name it eztrading and paste the address.'),
-      el('li', {}, el('b', { textContent: 'Perplexity: ' }), 'open Plugins, choose Add custom, then Add MCP connector, then Remote, and paste the address.')),
+    guide.append(el('ul', { className: 'ai-app-list' },
+      app('Claude', logoOf('claude'), 'open ', site('https://claude.ai/customize/connectors', 'Connectors'), ', choose Add, then Add custom connector, and paste the address.'),
+      app('ChatGPT', logoOf('openai'), 'open ', site('https://chatgpt.com/plugins', 'Plugins'), ', choose +, then Add custom MCP server, paste the address and pick OAuth.'),
+      app('Muse', logoOf('muse'), 'open Settings, then Connectors, add a custom connector and paste the address.'),
+      app('Gemini', logoOf('gemini'), 'open ', site('https://gemini.google.com/apps', 'Connected apps'), ', find Custom apps, choose Add a custom app and paste the address.'),
+      app('Grok', logoOf('grok'), 'open ', site('https://grok.com/connectors', 'Connectors'), ', choose New Connector, then Custom, and paste the address.'),
+      app('Mistral', logoOf('mistral'), 'open Connectors, choose Add Connector, then Custom MCP Connector, name it eztrading and paste the address.'),
+      app('Perplexity', null, 'open Plugins, choose Add custom, then Add MCP connector, then Remote, and paste the address.')),
       el('p', { textContent: 'It then opens this site: sign in and allow it.' }));
   }
   const command = (text) => el('code', { className: 'ai-app-command', textContent: text });
   guide.append(el('details', { className: 'more' }, el('summary', { textContent: 'Apps on your computer: Claude Code, Codex, Gemini CLI, Cursor, VS Code' }),
-    el('ul', {},
-      el('li', {}, el('b', { textContent: 'Claude Code' }), command(`claude mcp add --transport http eztrading ${address}`)),
-      el('li', {}, el('b', { textContent: 'Codex' }), command(`codex mcp add eztrading --url ${address}`)),
-      el('li', {}, el('b', { textContent: 'Gemini CLI' }), command(`gemini mcp add --transport http eztrading ${address}`)),
-      el('li', {}, el('b', { textContent: 'Cursor' }), ', in ~/.cursor/mcp.json', command(JSON.stringify({ mcpServers: { eztrading: { url: address } } }))),
-      el('li', {}, el('b', { textContent: 'VS Code: ' }), 'run the command MCP: Add Server, choose HTTP and paste the address.'))));
+    el('ul', { className: 'ai-app-list' },
+      app('Claude Code', logoOf('claude'), 'run this command', command(`claude mcp add --transport http eztrading ${address}`)),
+      app('Codex', logoOf('openai'), 'run this command', command(`codex mcp add eztrading --url ${address}`)),
+      app('Gemini CLI', logoOf('gemini'), 'run this command', command(`gemini mcp add --transport http eztrading ${address}`)),
+      app('Cursor', 'cursor.svg', 'put this in ~/.cursor/mcp.json', command(JSON.stringify({ mcpServers: { eztrading: { url: address } } }))),
+      app('VS Code', null, 'run the command MCP: Add Server, choose HTTP and paste the address.'))));
+  guide.append(ownersNote());
   if (!signIn) guide.append(el('p', { className: 'hint', textContent: 'This Studio runs without sign-in, so any program on this computer can use this address.' }));
   body.append(guide);
 

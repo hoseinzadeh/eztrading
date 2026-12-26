@@ -2,6 +2,7 @@
   "id": "glm",
   "group": "ai",
   "name": "GLM",
+  "logo": "glm.svg",
   "about": "By Z.ai",
   "page": {
     "label": "Open Z.ai's keys page",

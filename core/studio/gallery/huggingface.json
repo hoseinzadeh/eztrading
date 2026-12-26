@@ -2,6 +2,7 @@
   "id": "huggingface",
   "group": "ai",
   "name": "Hugging Face",
+  "logo": "huggingface.svg",
   "about": "One key, many open models",
   "page": {
     "label": "Open the page for a new token",

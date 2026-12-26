@@ -2,6 +2,7 @@
   "id": "digitalocean",
   "group": "database",
   "name": "DigitalOcean",
+  "logo": "digitalocean.svg",
   "about": "Managed PostgreSQL",
   "page": {
     "label": "Open DigitalOcean databases",

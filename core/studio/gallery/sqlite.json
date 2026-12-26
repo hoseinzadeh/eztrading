@@ -2,6 +2,7 @@
   "id": "sqlite",
   "group": "database",
   "name": "SQLite",
+  "logo": "sqlite.svg",
   "about": "One file, no server",
   "steps": [
     "Give the file a full path on the computer that runs EZTrading. It is made if it doesn't exist.",

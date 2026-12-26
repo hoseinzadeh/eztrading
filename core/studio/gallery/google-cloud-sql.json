@@ -2,6 +2,7 @@
   "id": "google-cloud-sql",
   "group": "database",
   "name": "Google Cloud SQL",
+  "logo": "google-cloud-sql.svg",
   "about": "PostgreSQL on Google Cloud",
   "page": {
     "label": "Open Cloud SQL",

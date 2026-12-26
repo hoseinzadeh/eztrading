@@ -2,6 +2,7 @@
   "id": "coinbase",
   "group": "data",
   "name": "Coinbase",
+  "logo": "coinbase.svg",
   "about": "Crypto, with a live stream. No key",
   "steps": [
     "Press Connect. Public prices need no account and no key."

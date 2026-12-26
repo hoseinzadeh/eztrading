@@ -2,6 +2,7 @@
   "id": "postgresql",
   "group": "database",
   "name": "PostgreSQL",
+  "logo": "postgresql.png",
   "about": "Your own server",
   "page": {
     "label": "Open PostgreSQL's download page",

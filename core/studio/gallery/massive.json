@@ -2,6 +2,7 @@
   "id": "massive",
   "group": "data",
   "name": "Massive",
+  "logo": "massive.svg",
   "about": "US stocks, formerly Polygon.io",
   "page": {
     "label": "Open Massive's keys page",

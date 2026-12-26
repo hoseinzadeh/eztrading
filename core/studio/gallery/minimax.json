@@ -2,6 +2,7 @@
   "id": "minimax",
   "group": "ai",
   "name": "MiniMax",
+  "logo": "minimax.svg",
   "about": "By MiniMax",
   "page": {
     "label": "Open MiniMax's keys page",

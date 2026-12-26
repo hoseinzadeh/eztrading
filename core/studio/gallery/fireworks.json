@@ -2,6 +2,7 @@
   "id": "fireworks",
   "group": "ai",
   "name": "Fireworks AI",
+  "logo": "fireworks.svg",
   "about": "Many open models",
   "page": {
     "label": "Open Fireworks AI's keys page",

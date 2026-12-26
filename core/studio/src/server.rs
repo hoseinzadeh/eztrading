@@ -268,10 +268,16 @@ fn page(content_type: &'static str, body: &'static str) -> HttpResponse {
         .body(body)
 }
 
-/// A service's logo, shown on its button in Settings.
+/// A service's logo, shown on its button in Settings. The policy matters only for an SVG opened
+/// as a page of its own: it can run and load nothing.
 async fn gallery_logo(name: web::Path<String>) -> ApiResult {
-    let bytes = crate::gallery::logo(&name).ok_or_else(|| ApiError::not_found("no such logo"))?;
-    Ok(HttpResponse::Ok().insert_header((header::CONTENT_TYPE, "image/png")).insert_header((header::CACHE_CONTROL, "no-cache")).insert_header(("X-Content-Type-Options", "nosniff")).body(bytes))
+    let (kind, bytes) = crate::gallery::logo(&name).ok_or_else(|| ApiError::not_found("no such logo"))?;
+    Ok(HttpResponse::Ok()
+        .insert_header((header::CONTENT_TYPE, kind))
+        .insert_header((header::CACHE_CONTROL, "no-cache"))
+        .insert_header((header::CONTENT_SECURITY_POLICY, "default-src 'none'; style-src 'unsafe-inline'; sandbox"))
+        .insert_header(("X-Content-Type-Options", "nosniff"))
+        .body(bytes))
 }
 
 async fn health(state: web::Data<AppState>) -> HttpResponse {
