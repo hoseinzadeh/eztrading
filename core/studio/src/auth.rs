@@ -705,6 +705,13 @@ mod tests {
         assert_eq!(call!(get, "/api/files/anns.sm", Some(&bob), None).0, StatusCode::NOT_FOUND);
         assert!(call!(get, "/api/files", Some(&ann), None).1.to_string().contains("anns.sm"));
         assert!(call!(get, "/api/settings", Some(&bob), None).1.to_string().contains(".users/bob"));
+        // The Database section is the owner's: another account can't see, save or test one.
+        let database = json!({ "name": "mine", "type": "sqlite", "values": { "path": ":memory:" } });
+        assert!(!call!(get, "/api/settings", Some(&bob), None).1["schema"].as_array().unwrap().iter().any(|s| s["id"] == crate::db_settings::DATABASE));
+        assert_eq!(call!(post, "/api/settings/database/test", Some(&bob), Some(database.clone())).0, StatusCode::NOT_FOUND);
+        assert_eq!(call!(post, "/api/settings/database/connections", Some(&bob), Some(database.clone())).0, StatusCode::NOT_FOUND);
+        let (_, r, _) = call!(post, "/api/settings/import", Some(&bob), Some(json!({ "sections": { "database": { "connections": [database] } } })));
+        assert_eq!(r["skipped"], json!(["database"]), "{r}");
         assert_eq!(call!(get, "/api/auth/users", Some(&bob), None).0, StatusCode::FORBIDDEN);
         assert_eq!(call!(delete, "/api/auth/users/ann", Some(&bob), None).0, StatusCode::FORBIDDEN);
 

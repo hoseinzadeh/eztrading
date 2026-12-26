@@ -33,7 +33,7 @@ pub fn open(account: &str, dir: &Path, shared: &Shared) -> Result<AppState, Stri
     let env: EnvFn = Arc::new(|_: &str| None);
     let settings = Settings::open(dir, env.clone())?;
     config::register(&settings);
-    crate::db_settings::register(&settings)?;
+    // The Database section is the owner's: it describes the server's own files, commands and network.
     if shared.no_ai {
         settings.set_override(config::ASSISTANT, "enabled", serde_json::json!(false), "command line");
     }
