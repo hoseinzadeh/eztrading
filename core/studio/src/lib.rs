@@ -24,6 +24,7 @@ pub mod options_view;
 pub mod paper;
 pub mod server;
 pub mod settings;
+pub mod sign_in;
 pub mod sim;
 pub mod syntax;
 pub mod testing;

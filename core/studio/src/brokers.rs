@@ -18,6 +18,8 @@
 
 use crate::config_store::{ConfigStore, DbConfigStore, FileConfig};
 use crate::settings::{self as st, Resolved, Settings, SettingsError};
+use crate::sign_in::{Answer, SignIns};
+use ezt_broker::mapping::SIGN_IN;
 use ezt_broker::*;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -46,6 +48,7 @@ pub const DEFAULT_MAX_DOCUMENT_BYTES: u64 = 64 * 1024;
 struct Reader {
     mappings: Arc<dyn ConfigStore>,
     env: EnvFn,
+    sign_ins: Arc<SignIns>,
 }
 
 /// A connection read from Settings, with the credential values it was saved with.
@@ -53,6 +56,7 @@ pub struct Loaded {
     pub spec: ConnectionSpec,
     values: BTreeMap<String, String>,
     env: EnvFn,
+    sign_ins: Arc<SignIns>,
 }
 
 impl Loaded {
@@ -68,12 +72,20 @@ impl Loaded {
     }
 
     fn connect(&self) -> Result<Box<dyn Broker>, String> {
-        self.spec.connect(&|r| self.resolve(r)).map_err(|e| e.message)
+        let tokens = self.spec.mapping.sign_in.as_ref().map(|_| self.sign_ins.source(self.spec.name(), &self.spec.base_url()));
+        self.spec.connect_with(&|r| self.resolve(r), tokens).map_err(|e| e.message)
+    }
+
+    /// For a brokerage opened with a browser sign-in: whether there is one. It may have run out.
+    fn signed_in(&self) -> Option<bool> {
+        self.spec.mapping.sign_in.as_ref().map(|_| self.sign_ins.signed_in(self.spec.name(), &self.spec.base_url()))
     }
 
     /// Every credential without a value, as "label (where it should come from)".
     fn missing(&self) -> Vec<String> {
-        self.spec
+        let sign_in = (self.signed_in() == Some(false)).then(|| "Brokerage sign-in (not signed in yet)".to_owned());
+        let credentials = self
+            .spec
             .missing(&|r| self.resolve(r))
             .into_iter()
             .map(|(slot, r)| {
@@ -82,8 +94,8 @@ impl Loaded {
                     CredentialRef::Setting(_) => format!("{label} (not set in Settings)"),
                     other => format!("{label} ({} is not set)", other.describe()),
                 }
-            })
-            .collect()
+            });
+        sign_in.into_iter().chain(credentials).collect()
     }
 }
 
@@ -121,6 +133,10 @@ impl Reader {
                 }
             }
         }
+        // What a sign-in gave is read where it is used, never from here.
+        if let Some(d) = doc.as_object_mut() {
+            d.remove(SIGN_IN);
+        }
         tidy(&mut doc);
         let creds: Map<String, Value> = mapping
             .credentials
@@ -135,7 +151,7 @@ impl Reader {
             .collect();
         doc["credentials"] = Value::Object(creds);
         let spec = ConnectionSpec::load(&doc, &|api| self.mapping_json(api))?;
-        Ok(Loaded { spec, values, env: self.env.clone() })
+        Ok(Loaded { spec, values, env: self.env.clone(), sign_ins: self.sign_ins.clone() })
     }
 }
 
@@ -164,6 +180,8 @@ pub struct BrokerInfo {
     pub missing_env: Vec<String>,
     /// Every credential without a value, as "label (where it should come from)".
     pub missing: Vec<String>,
+    /// For a brokerage opened with a browser sign-in: whether there is one. It may have run out.
+    pub signed_in: Option<bool>,
     /// Why the description cannot be used, if so.
     pub error: Option<String>,
     pub ready: bool,
@@ -337,7 +355,8 @@ impl Brokers {
     /// Mappings in `mappings`, connections in the Settings section [`SECTION`] (registered here).
     /// `env` must read the same environment as `settings` does.
     pub fn new(mappings: Arc<dyn ConfigStore>, settings: Arc<Settings>, allow_live: bool, env: EnvFn) -> Self {
-        let b = Self { reader: Reader { mappings, env }, settings, kill: KillSwitch::default(), allow_live, max_document_bytes: DEFAULT_MAX_DOCUMENT_BYTES };
+        let sign_ins = SignIns::new(&settings, SECTION);
+        let b = Self { reader: Reader { mappings, env, sign_ins }, settings, kill: KillSwitch::default(), allow_live, max_document_bytes: DEFAULT_MAX_DOCUMENT_BYTES };
         b.refresh_settings();
         b
     }
@@ -448,6 +467,25 @@ impl Brokers {
         Ok(v)
     }
 
+    /// Starts a browser sign-in for a saved connection. Returns the brokerage's address to open;
+    /// the browser comes back to `redirect`.
+    pub fn sign_in(&self, name: &str, redirect: &str) -> Result<String, String> {
+        let l = self.load(name)?;
+        let how = l.spec.mapping.sign_in.as_ref().ok_or_else(|| format!("`{name}` is not opened with a sign-in"))?;
+        self.reader.sign_ins.begin(name, &l.spec.base_url(), how, redirect)
+    }
+
+    /// Finishes a sign-in with what the browser came back with. Returns the connection's name.
+    pub fn finish_sign_in(&self, a: &Answer) -> Result<String, String> {
+        self.reader.sign_ins.finish(a, &|name| self.spec(name).map(|s| s.base_url()))
+    }
+
+    /// Forgets the sign-in of a connection.
+    pub fn sign_out(&self, name: &str) -> Result<(), String> {
+        self.load(name)?;
+        self.reader.sign_ins.forget(name)
+    }
+
     pub fn kill_switch(&self) -> KillSwitch {
         self.kill.clone()
     }
@@ -506,6 +544,9 @@ impl Brokers {
             return Err(format!("`{name}` is a reserved word; pick another connection name"));
         }
         self.mapping_json(&mapping)?;
+        if values.get(SIGN_IN).is_some_and(|v| !v.is_null()) {
+            return Err("a brokerage sign-in cannot be written or imported: save the connection, then press its Sign in button in Settings".into());
+        }
         // Check the connection as it will be, before anything is saved. Credential values are
         // not needed for that.
         let current = self.settings.connection(SECTION, &name).filter(|c| c.kind == mapping);
@@ -645,6 +686,7 @@ impl Brokers {
                         error: live_blocked.then(|| "live trading is disabled; start the server with --allow-live".to_owned()),
                         missing_env,
                         missing,
+                        signed_in: l.signed_in(),
                         name,
                     }
                 }
@@ -659,6 +701,7 @@ impl Brokers {
                     limits: None,
                     missing_env: vec![],
                     missing: vec![],
+                    signed_in: None,
                     error: Some(e),
                     ready: false,
                 },
@@ -761,6 +804,14 @@ fn run_test(loaded: Result<Loaded, String>, symbol: Option<&str>) -> Vec<TestSte
         return steps;
     }
     let Some(mut b) = conn else { return steps };
+    // A brokerage reached over MCP: whether its tools are still the ones the mapping calls.
+    let tools = b.check_tools();
+    if !matches!(tools, Ok(None)) {
+        let ok = step("tools", &mut || tools.clone().map(|t| t.unwrap_or_default()).map_err(|e| e.message));
+        if !ok && tools.is_err_and(|e| e.kind == ErrorKind::Auth) {
+            return steps;
+        }
+    }
     step("account", &mut || b.account().map(|a| format!("cash {:.2}, equity {:.2}, buying power {:.2} {}", a.cash, a.equity, a.buying_power, a.currency)).map_err(|e| e.message));
     step("positions", &mut || b.positions().map(|p| format!("{} open position(s)", p.len())).map_err(|e| e.message));
     step("open orders", &mut || b.open_orders().map(|o| format!("{} working order(s)", o.len())).map_err(|e| e.message));
