@@ -102,9 +102,11 @@ The **Backtest** tab runs the strategy on price data and shows the result.
   Leave a field empty for the default; values such as `5 min` are parsed as SML
   expressions.
 * **More options** (folded): the bar size, the number of bars, seed, start price
-  and volatility of made-up prices, fee and slippage in basis points per fill,
+  and volatility of made-up prices, fee and slippage in basis points per fill
+  (left empty, they are those of **Settings → Simulated trading costs**),
   news, AI calls and, for real history, the provider and how much history.
-* **Results**: return vs buy-and-hold, final equity, max drawdown, fills, win
+* **Results**: return vs buy-and-hold, what trading cost and the return before
+  those costs, with a sentence that says which costs were counted (or that none were), final equity, max drawdown, fills, win
   rate, realised P&L, time invested; charts of price with buy/sell markers, a
   **state timeline** (the state each process was in on each bar, aligned with the
   price axis), equity vs buy-and-hold, and drawdown; the trade list with per-trade
@@ -163,7 +165,7 @@ then tries the `goto`s in order, and the new state runs on the next wake-up.
 | Behaviour | In the simulator |
 | --- | --- |
 | Time | One step per bar. `every 3 days` on daily bars wakes every 3rd bar; a process that `listen`s wakes every bar. A time of day (`at 09:30`) is ignored. |
-| Orders | `account.buy/sell(sym, shares)` fill at the bar's **close**, against a simulated cash balance (a buy is reduced, with a warning, if cash runs out), minus the fee. Limit and stop orders (`buy_limit`, `sell_stop`, ...) rest and fill when a later bar's high/low range reaches them. No slippage, spreads or liquidity. See [brokers.md](brokers.md#orders-in-sml). |
+| Orders | `account.buy/sell(sym, shares)` fill at the bar's **close**, against a simulated cash balance (a buy is reduced, with a warning, if cash runs out), minus the fee. With slippage set, market and stop orders fill that much worse than the price (buys higher, sells lower); limit orders do not. Limit and stop orders (`buy_limit`, `sell_stop`, ...) rest and fill when a later bar's high/low range reaches them. The gap between buying and selling prices, and how much can be traded at a price, are not simulated beyond that. See [brokers.md](brokers.md#orders-in-sml). |
 | History | `ticker[-1 day]` looks back by `duration / bar size` bars. Until enough history exists the process simply does not act. Looking into the future is an error. |
 | `SandBox` | The runtime's `SandBox` only counts shares; the cash and P&L here exist only in the simulator. |
 | Events, `for`, `while`, `loop`, `if`, `static`, `printf` | Supported (`while` and `loop` stop with an error after 10,000 iterations, since SML has no `break`). |
@@ -435,7 +437,7 @@ endpoints are in [live.md](live.md#http-api)):
 | `GET /api/files`, `GET`/`PUT /api/files/{name}` | List, read, write workspace files |
 | `POST /api/analyze` `{source, machine?}` | Diagnostics, diagram (JSON + Mermaid), parameters |
 | `POST /api/compile` `{source}` | Run the real compiler |
-| `POST /api/backtest` `{source, params, data, bar_seconds, initial_cash, fee_bps}` | Simulate; returns the backtest and a captured test. `data` is `{"kind": "generate", symbol, generator}`, `{"kind": "csv", symbol, csv}` or `{"kind": "provider", provider, symbol, bar_size, start, end?, time_zone?, refresh?}` (or `bars: N` in place of `start`); provider history also returns `data` with the range loaded and how many bars were saved (`from_cache`) or fetched |
+| `POST /api/backtest` `{source, params, data, bar_seconds, initial_cash, fee_bps?, slippage_bps?}` | Simulate; returns the backtest and a captured test. Without `fee_bps` or `slippage_bps`, those of Settings are used; `backtest.stats.costs` says which rates were used, what was paid and the return before costs. `data` is `{"kind": "generate", symbol, generator}`, `{"kind": "csv", symbol, csv}` or `{"kind": "provider", provider, symbol, bar_size, start, end?, time_zone?, refresh?}` (or `bars: N` in place of `start`); provider history also returns `data` with the range loaded and how many bars were saved (`from_cache`) or fetched |
 | `POST /api/test` `{source, tests}` | Run a `.test.json` document against a strategy |
 | `GET /api/ai/status`, `POST /api/ai/{generate,fix,explain}` | AI features |
 | `GET /api/options/sources` | Where a chain can come from: `simulated`, the brokerage connections and the data providers |

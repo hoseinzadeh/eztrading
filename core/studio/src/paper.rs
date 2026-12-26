@@ -18,7 +18,7 @@
 //!   comparison (the same symbols, bought in equal amounts at the first bar's close) from the
 //!   points.
 
-use crate::sim::{PositionInfo, Trade};
+use crate::sim::{Costs, PositionInfo, Trade};
 use ezt_broker::{ConnectionSpec, Environment};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -58,6 +58,10 @@ pub struct Run {
     pub feed: String,
     pub initial_cash: f64,
     pub created_ms: u64,
+    /// The simulated account's fee and slippage in basis points (none at a brokerage, and in runs
+    /// saved before this was kept).
+    #[serde(default)]
+    pub rates: Option<(f64, f64)>,
     #[serde(default)]
     pub warmup_bars: usize,
     /// The deployment's status when it last changed (`running`, `paused`, `stopped`...).
@@ -79,11 +83,15 @@ pub struct Fill {
     pub state: String,
     #[serde(default)]
     pub pnl: Option<f64>,
+    #[serde(default)]
+    pub fee: f64,
+    #[serde(default)]
+    pub slippage: f64,
 }
 
 impl From<&Trade> for Fill {
     fn from(t: &Trade) -> Self {
-        Fill { label: t.label.clone(), symbol: t.symbol.clone(), side: t.side.to_owned(), shares: t.shares, price: t.price, state: t.state.clone(), pnl: t.pnl }
+        Fill { label: t.label.clone(), symbol: t.symbol.clone(), side: t.side.to_owned(), shares: t.shares, price: t.price, state: t.state.clone(), pnl: t.pnl, fee: t.fee, slippage: t.slippage }
     }
 }
 
@@ -153,6 +161,8 @@ pub struct Report {
     pub closed_trades: usize,
     pub win_rate_pct: Option<f64>,
     pub realized_pnl: f64,
+    /// What trading cost (none for a run saved before costs were kept).
+    pub costs: Option<Costs>,
     /// The positions after the last bar.
     pub positions: Vec<Holding>,
 }
@@ -227,6 +237,9 @@ pub fn build_report(run: Run, mut points: Vec<Point>, deployed: bool) -> Report 
         closed_trades: closes.len(),
         win_rate_pct: (!closes.is_empty()).then(|| closes.iter().filter(|p| **p > 0.0).count() as f64 / closes.len() as f64 * 100.0),
         realized_pnl: closes.iter().sum(),
+        costs: (summary.run.rates.is_some() || summary.run.execution != "simulated").then(|| {
+            Costs::new(summary.run.rates, fills.iter().map(|f| f.fee).sum(), fills.iter().map(|f| f.slippage).sum(), cash0, last_equity)
+        }),
         summary,
         equity,
         buy_hold,
@@ -371,6 +384,7 @@ mod tests {
             feed: "daily bars".into(),
             initial_cash: 1000.0,
             created_ms: 1,
+            rates: Some((0.0, 0.0)),
             warmup_bars: 0,
             status: "running".into(),
             reason: String::new(),
@@ -392,7 +406,7 @@ mod tests {
     }
 
     fn fill(pnl: Option<f64>) -> Fill {
-        Fill { label: "x".into(), symbol: "AAA".into(), side: if pnl.is_some() { "sell" } else { "buy" }.into(), shares: 1.0, price: 10.0, state: String::new(), pnl }
+        Fill { label: "x".into(), symbol: "AAA".into(), side: if pnl.is_some() { "sell" } else { "buy" }.into(), shares: 1.0, price: 10.0, state: String::new(), pnl, fee: 0.0, slippage: 0.0 }
     }
 
     #[test]

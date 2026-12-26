@@ -10,18 +10,20 @@ pub struct Fill {
     pub qty: f64,
     pub price: f64,
     pub fee: f64,
+    /// What slippage cost, in money (see [`Order::slippage`]).
+    pub slippage: f64,
 }
 
 /// Turns order snapshots ("filled 30 of 100 at 10.1 average") into the
 /// individual fills since the last snapshot, so a partial fill is counted once.
 #[derive(Default)]
 pub struct FillTracker {
-    seen: HashMap<String, (f64, f64, f64)>, // filled qty, notional, fees
+    seen: HashMap<String, (f64, f64, f64, f64)>, // filled qty, notional, fees, slippage
 }
 
 impl FillTracker {
     pub fn update(&mut self, o: &Order) -> Option<Fill> {
-        let seen = self.seen.entry(o.id.clone()).or_insert((0.0, 0.0, 0.0));
+        let seen = self.seen.entry(o.id.clone()).or_insert((0.0, 0.0, 0.0, 0.0));
         let dq = o.filled_qty - seen.0;
         if dq <= 1e-12 {
             return None;
@@ -30,8 +32,9 @@ impl FillTracker {
         // the first fill is the average itself (dividing would only add rounding noise)
         let price = if seen.0 <= 1e-12 { o.avg_price } else { (notional - seen.1) / dq };
         let fee = (o.fees - seen.2).max(0.0);
-        *seen = (o.filled_qty, notional, o.fees);
-        Some(Fill { order_id: o.id.clone(), symbol: o.symbol.clone(), side: o.side, qty: dq, price, fee })
+        let slippage = o.slippage - seen.3;
+        *seen = (o.filled_qty, notional, o.fees, o.slippage);
+        Some(Fill { order_id: o.id.clone(), symbol: o.symbol.clone(), side: o.side, qty: dq, price, fee, slippage })
     }
 
     pub fn forget_finished(&mut self, o: &Order) {
@@ -59,6 +62,7 @@ mod tests {
             filled_qty: filled,
             avg_price: avg,
             fees,
+            slippage: 0.0,
             message: String::new(),
             legs: Vec::new(),
         }
