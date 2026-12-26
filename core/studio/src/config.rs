@@ -6,6 +6,7 @@
 
 use crate::cluster::{Cluster, ClusterOptions};
 use crate::live::{self, LiveLimits, SimulatedCosts};
+use ezt_broker::FillRule;
 use crate::session::{self, Calendars};
 use crate::settings::{Field, Resolved, Section, Settings, TestStep};
 use serde_json::{json, Value};
@@ -65,8 +66,10 @@ pub fn register(s: &Settings) {
                 .help("Charged on the value of every buy and sell."),
             Field::number("slippage_bps", "Slippage (bps, 100 = 1%)").default(c.slippage_bps).range(0.0, 1000.0)
                 .help("How much worse than the price market and stop orders fill: what the gap between the buying and the selling price costs you."),
+            Field::select("fill", "Market orders in a backtest fill at", &FillRule::NAMES).option_labels(&["The same close", "The next open"]).default(c.fill.as_str())
+                .help("The same close: the close the strategy has just read, which makes results look somewhat better than they would be. The next open: the open of the next bar, as an order sent after the price is known. Tests and bots do not use this."),
         ])
-        .description("What trading costs in backtests and practice bots that do not say so themselves. Zero makes results look better than they would be. Bots keep the costs they started with, and orders at a brokerage never get these.")
+        .description("What trading costs in backtests and practice bots that do not say so themselves, and when a backtest's orders fill. Zero makes results look better than they would be. Bots keep the costs they started with, and orders at a brokerage never get these.")
         .order(25),
     );
     let c = ClusterOptions::default();
@@ -157,7 +160,8 @@ pub fn live_limits(s: &Settings) -> LiveLimits {
 pub fn simulated_costs(s: &Settings) -> SimulatedCosts {
     let r = s.resolved(SIMULATED).ok();
     let bps = |k: &str| r.as_ref().and_then(|r| r.values.get(k)).and_then(Value::as_f64).unwrap_or(0.0);
-    SimulatedCosts { fee_bps: bps("fee_bps"), slippage_bps: bps("slippage_bps") }
+    let fill = r.as_ref().and_then(|r| r.values.get("fill")).and_then(Value::as_str).and_then(FillRule::from_name).unwrap_or_default();
+    SimulatedCosts { fee_bps: bps("fee_bps"), slippage_bps: bps("slippage_bps"), fill }
 }
 
 pub fn cluster_options(s: &Settings) -> ClusterOptions {
@@ -258,8 +262,12 @@ mod tests {
         let mut m = Map::new();
         m.insert("fee_bps".into(), json!(1.5));
         m.insert("slippage_bps".into(), json!(2));
+        m.insert("fill".into(), json!("next_open"));
         s.update(SIMULATED, &m).unwrap();
-        assert_eq!(live.simulated_costs(), SimulatedCosts { fee_bps: 1.5, slippage_bps: 2.0 });
+        assert_eq!(live.simulated_costs(), SimulatedCosts { fee_bps: 1.5, slippage_bps: 2.0, fill: FillRule::NextOpen });
+        m.insert("fill".into(), json!("tomorrow"));
+        assert!(s.update(SIMULATED, &m).is_err());
+        m.insert("fill".into(), json!("same_close"));
         m.insert("slippage_bps".into(), json!(-1));
         assert!(s.update(SIMULATED, &m).is_err());
         let mut m = Map::new();

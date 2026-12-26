@@ -634,6 +634,9 @@ struct BacktestReq {
     fee_bps: Option<f64>,
     #[serde(default)]
     slippage_bps: Option<f64>,
+    /// When market orders fill: `same_close` or `next_open`. Left out, as in Settings.
+    #[serde(default)]
+    fill: Option<ezt_broker::FillRule>,
     /// Where the strategy's `news()` comes from (none: there is no news).
     #[serde(default)]
     news: Option<BacktestNews>,
@@ -904,7 +907,7 @@ fn backtest_value(st: &AppState, req: BacktestReq) -> Value {
         Ok(s) => s,
         Err(e) => return fail(e),
     };
-    let cfg = Config { session, machine: req.machine.clone(), params: req.params.clone(), initial_cash: req.initial_cash, fee_bps: req.fee_bps.unwrap_or(costs.fee_bps), slippage_bps: req.slippage_bps.unwrap_or(costs.slippage_bps), detail: Arc::new(detail), news, financials, options: req.options.clone(), ..Default::default() };
+    let cfg = Config { session, machine: req.machine.clone(), params: req.params.clone(), initial_cash: req.initial_cash, fee_bps: req.fee_bps.unwrap_or(costs.fee_bps), slippage_bps: req.slippage_bps.unwrap_or(costs.slippage_bps), fill: req.fill.unwrap_or(costs.fill), detail: Arc::new(detail), news, financials, options: req.options.clone(), ..Default::default() };
     match sim::backtest_with_ai(&strategy, &market, &cfg, ai) {
         Err(e) => json!({ "ok": false, "error": { "line": e.line, "bar": e.bar, "message": e.message } }),
         Ok(mut b) => {
@@ -916,9 +919,14 @@ fn backtest_value(st: &AppState, req: BacktestReq) -> Value {
             let golden = single.then(|| {
                 let mut t = testing::golden("captured from backtest", &symbol, prices, req.params.clone(), req.machine.clone(), &b);
                 (t.fee_bps, t.slippage_bps) = (cfg.fee_bps, cfg.slippage_bps);
-                match &calendar {
-                    Some(c) => t.keep_dates(market.series[&symbol].as_slice(), bar_seconds, c.clone()).then_some(t),
-                    None => Some(t),
+                t.fill = cfg.fill;
+                let bars = market.series[&symbol].as_slice();
+                // Closes alone are not enough for `session`, which needs dates, nor for orders that fill at real opens.
+                let opens = cfg.fill == ezt_broker::FillRule::NextOpen && bars.windows(2).any(|b| b[1].open != b[0].close);
+                if calendar.is_some() || opens {
+                    (real_dates && t.keep_bars(bars, bar_seconds, calendar.clone())).then_some(t)
+                } else {
+                    Some(t)
                 }
             }).flatten();
             let mut out = json!({ "ok": true, "backtest": b, "golden": golden });
@@ -2822,6 +2830,26 @@ mod tests {
         let t: Value = atest::call_and_read_body_json(&app, post("/api/test", json!({"source": src, "tests": golden})).to_request()).await;
         assert_eq!((t["ok"].clone(), t["passed"].clone(), t["failed"].clone()), (json!(true), json!(1), json!(0)), "{t}");
 
+        // Orders that fill at the next open, named in the request or in Settings.
+        let bars = "date,open,high,low,close\n2024-01-01,12,12,12,12\n2024-01-02,10,10,9,9\n2024-01-03,9.5,10,9,9\n2024-01-04,14,16,14,16\n2024-01-05,15,16,15,16\n";
+        let mut req = json!({"source": src, "fill": "next_open", "data": {"kind": "csv", "symbol": "XYZ", "csv": bars}});
+        let first = |r: &Value| (r["backtest"]["trades"][0]["bar"].clone(), r["backtest"]["trades"][0]["price"].clone(), r["backtest"]["stats"]["fill"].clone());
+        let r: Value = atest::call_and_read_body_json(&app, post("/api/backtest", req.clone()).to_request()).await;
+        assert_eq!(first(&r), (json!(3), json!(14.0), json!("next_open")), "{r}");
+        assert_eq!((&r["golden"]["fill"], &r["golden"]["bars"][2]["open"]), (&json!("next_open"), &json!(9.5)), "{}", r["golden"]);
+        let golden = serde_json::to_string(&json!({"tests": [r["golden"].clone()]})).unwrap();
+        let t: Value = atest::call_and_read_body_json(&app, post("/api/test", json!({"source": src, "tests": golden})).to_request()).await;
+        assert_eq!((&t["passed"], &t["results"][0]["fill"]), (&json!(1), &json!("next_open")), "{t}");
+        req["fill"] = Value::Null;
+        let r: Value = atest::call_and_read_body_json(&app, post("/api/backtest", req.clone()).to_request()).await;
+        assert_eq!(first(&r), (json!(2), json!(9.0), json!("same_close")), "{r}");
+        st.live.set_simulated_costs(crate::live::SimulatedCosts { fill: ezt_broker::FillRule::NextOpen, ..Default::default() });
+        let r: Value = atest::call_and_read_body_json(&app, post("/api/backtest", req.clone()).to_request()).await;
+        assert_eq!(first(&r).2, "next_open", "{r}");
+        req["fill"] = json!("tomorrow");
+        assert_eq!(atest::call_service(&app, post("/api/backtest", req).to_request()).await.status(), StatusCode::BAD_REQUEST);
+        st.live.set_simulated_costs(Default::default());
+
         let csv = "date,close\n2024-01-01,12\n2024-01-02,9\n2024-01-03,9\n2024-01-04,16\n2024-01-05,16\n";
         let req = json!({"source": src, "data": {"kind": "csv", "symbol": "XYZ", "csv": csv}});
         let r: Value = atest::call_and_read_body_json(&app, post("/api/backtest", req).to_request()).await;
@@ -2996,7 +3024,7 @@ mod tests {
         let off: Value = atest::call_and_read_body_json(&app, post("/api/backtest", json!({"source": src, "data": gen})).to_request()).await;
         assert_eq!(off["backtest"]["stats"]["costs"]["slippage_bps"], 0.0);
         // The costs of Settings, unless the request names its own.
-        st.live.set_simulated_costs(crate::live::SimulatedCosts { fee_bps: 1.0, slippage_bps: 6.0 });
+        st.live.set_simulated_costs(crate::live::SimulatedCosts { fee_bps: 1.0, slippage_bps: 6.0, ..Default::default() });
         let own: Value = atest::call_and_read_body_json(&app, post("/api/backtest", json!({"source": src, "data": gen, "slippage_bps": 0})).to_request()).await;
         let costs = &own["backtest"]["stats"]["costs"];
         assert_eq!((&costs["fee_bps"], &costs["slippage_bps"]), (&json!(1.0), &json!(0.0)), "{costs}");

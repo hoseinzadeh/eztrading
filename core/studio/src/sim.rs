@@ -10,8 +10,8 @@
 //! * guards are plain booleans, evaluated on every wake-up.
 //!
 //! What it deliberately is **not**: the C++ engine. `SandBox` in the runtime
-//! only counts shares; here orders fill at the bar's close against a simulated
-//! cash balance so that a backtest has a P&L. Constructs the simulator cannot
+//! only counts shares; here orders fill at the bar's close (or, if the run asks for
+//! it, at the next bar's open) against a simulated cash balance so that a backtest has a P&L. Constructs the simulator cannot
 //! model (inline C++, `history()`, `record`, ...) stop the run with an error
 //! naming the line, rather than being silently skipped.
 
@@ -174,6 +174,8 @@ pub struct Config {
     pub fee_bps: f64,
     /// How much worse than the quoted price market and stop orders fill, in basis points.
     pub slippage_bps: f64,
+    /// When market orders fill on the simulated account.
+    pub fill: bk::FillRule,
     /// Finer prices inside each bar, used only to match resting orders in the order
     /// the moves happened.
     #[serde(skip)]
@@ -209,7 +211,7 @@ pub struct Risk {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { machine: None, params: BTreeMap::new(), initial_cash: 100_000.0, fee_bps: 0.0, slippage_bps: 0.0, detail: Default::default(), news: None, financials: None, risk: Risk::default(), options: options::SimulatedOptions::default(), session: Sessions::Unset, client_prefix: None }
+        Self { machine: None, params: BTreeMap::new(), initial_cash: 100_000.0, fee_bps: 0.0, slippage_bps: 0.0, fill: bk::FillRule::default(), detail: Default::default(), news: None, financials: None, risk: Risk::default(), options: options::SimulatedOptions::default(), session: Sessions::Unset, client_prefix: None }
     }
 }
 
@@ -254,6 +256,33 @@ pub struct Stats {
     pub exposure_pct: f64,
     /// What trading cost. `total_return_pct` is after these costs.
     pub costs: Costs,
+    /// When market orders filled; none when a brokerage filled them.
+    pub fill: Option<bk::FillRule>,
+    /// The same in words, for whoever reads the results.
+    pub fill_note: String,
+}
+
+fn fill_note(rule: Option<bk::FillRule>) -> String {
+    match rule {
+        Some(bk::FillRule::SameClose) => "Market orders filled at the close of the bar they were placed on, the same price the strategy had just read. Real orders go out after that, so expect somewhat worse, above all on short bars.",
+        Some(bk::FillRule::NextOpen) => "Market orders filled at the open of the bar after the one they were placed on.",
+        None => "The brokerage filled the orders.",
+    }
+    .to_owned()
+}
+
+/// An order placed on the last bar, which had no next bar to fill on.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Unfilled {
+    pub bar: usize,
+    pub label: String,
+    pub symbol: String,
+    pub side: &'static str,
+    pub shares: f64,
+    /// `market`, `limit 95` and so on.
+    pub order: String,
+    pub process: String,
+    pub state: String,
 }
 
 /// What trading cost in a run, and the rates it was charged at.
@@ -314,6 +343,9 @@ pub struct Backtest {
     /// Shares held of the primary symbol after each bar.
     pub position: Vec<f64>,
     pub trades: Vec<Trade>,
+    /// With orders that fill at the next open: those of the last bar, which did not fill.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unfilled: Vec<Unfilled>,
     pub timelines: Vec<Timeline>,
     pub stats: Stats,
     pub warnings: Vec<String>,
@@ -358,6 +390,14 @@ pub enum Clock {
     Wall,
 }
 
+/// The bar, process and state an order that did not fill at once came from.
+#[derive(Debug, Clone, Default)]
+struct Origin {
+    bar: usize,
+    process: String,
+    state: String,
+}
+
 /// Mutable simulation data that lives between steps (so a run can be paused,
 /// resumed and inspected). `Interp` only borrows the immutable parts.
 #[derive(Default)]
@@ -375,6 +415,12 @@ struct State {
     tracker: bk::FillTracker,
     /// Orders that are still working at the broker.
     working: Vec<String>,
+    /// Where each of them was placed.
+    placed_by: HashMap<String, Origin>,
+    /// When market orders fill; none at a brokerage.
+    fill: Option<bk::FillRule>,
+    /// Orders that waited for the next open and then filled in part or not at all: how many, and what the first said.
+    cut_short: (usize, String),
     /// Latest snapshot of every order the strategy can hold a handle to.
     orders: HashMap<String, bk::Order>,
     seq: u64,
@@ -1204,21 +1250,38 @@ impl<'a> Interp<'a> {
             }
             None => o,
         };
+        let origin = self.st.placed_by.get(&o.id).cloned();
         if let Some(f) = self.st.tracker.update(o) {
+            // The trade belongs to the process that placed the order, whichever ran last.
+            let now = origin.as_ref().map(|by| {
+                let set = |slot: &mut String, v: &str| std::mem::replace(slot, v.to_owned());
+                (set(&mut self.st.cur_process, &by.process), set(&mut self.st.cur_state, &by.state))
+            });
             if o.legs.is_empty() {
                 self.apply_fill(f);
             } else {
                 self.apply_leg_fills(&o.legs.clone(), f);
             }
+            if let Some(now) = now {
+                (self.st.cur_process, self.st.cur_state) = now;
+            }
         }
         if o.state.is_done() {
             self.st.tracker.forget_finished(o);
             self.st.working.retain(|w| w != &o.id);
+            self.st.placed_by.remove(&o.id);
             if !o.message.is_empty() {
+                if let (Some(by), Some(bk::FillRule::NextOpen)) = (&origin, self.st.fill) {
+                    self.st.cut_short.0 += 1;
+                    if self.st.cut_short.0 == 1 {
+                        self.st.cut_short.1 = format!("the {} of {} {} placed on bar {}: {}", o.side.as_str(), o.qty, o.symbol, by.bar, o.message);
+                    }
+                }
                 self.st.notes.push(format!("order {} ({} {} {}): {}", o.id, o.side.as_str(), o.qty, o.symbol, o.message));
             }
         } else if !self.st.working.contains(&o.id) {
             self.st.working.push(o.id.clone());
+            self.st.placed_by.insert(o.id.clone(), Origin { bar: self.st.bar, process: self.st.cur_process.clone(), state: self.st.cur_state.clone() });
         }
         self.remember(o);
     }
@@ -1379,9 +1442,47 @@ impl<'a> Interp<'a> {
         }
     }
 
+    /// Where the orders that wait for the next bar's open would leave the account if they filled at the
+    /// latest price: the shares of each symbol they change, and what they add to the buying power.
+    /// Nothing waits when market orders fill at once, and a brokerage does this sum itself.
+    fn after_waiting(&mut self) -> R<(HashMap<String, f64>, f64)> {
+        let (mut shares, mut power) = (HashMap::new(), 0.0);
+        if self.st.fill != Some(bk::FillRule::NextOpen) {
+            return Ok((shares, power));
+        }
+        let waiting: Vec<(String, bk::Side, f64)> =
+            self.st.working.iter().filter_map(|id| self.st.orders.get(id)).filter(|o| o.kind == bk::Kind::Market && o.legs.is_empty()).map(|o| (o.symbol.clone(), o.side, o.qty - o.filled_qty)).collect();
+        for (sym, side, qty) in waiting {
+            let unit = self.price_of(&sym)? * self.st.opts.multiplier(&sym);
+            let held = *shares.entry(sym.clone()).or_insert_with(|| self.st.holdings.get(&sym).map_or(0.0, |h| h.shares));
+            let fee = self.st.fee;
+            power += match side {
+                // Buying back a short frees twice what it costs; other buys use up cash.
+                bk::Side::Buy => {
+                    let back = qty.min((-held).max(0.0));
+                    back * unit - (qty - back) * unit * (1.0 + fee)
+                }
+                bk::Side::Sell => {
+                    let closing = qty.min(held.max(0.0));
+                    closing * unit * (1.0 - fee) - (qty - closing) * unit
+                }
+            };
+            shares.insert(sym, held + if side == bk::Side::Buy { qty } else { -qty });
+        }
+        Ok((shares, power))
+    }
+
+    /// The position in `sym` once the orders placed so far have filled: what is held now when they
+    /// fill at once, and with orders that wait for the next open, what those will make of it.
+    fn position_to_be(&mut self, sym: &str) -> R<f64> {
+        let held = self.st.holdings.get(sym).map_or(0.0, |h| h.shares);
+        Ok(self.after_waiting()?.0.get(sym).copied().unwrap_or(held))
+    }
+
     /// Sizes a buy or sell the way the strategy intends (cash, risk cap, holdings).
     fn size(&mut self, buy: bool, sym: &str, shares: f64, price: f64) -> R<f64> {
-        let held = self.st.holdings.get(sym).map_or(0.0, |h| h.shares);
+        let (waiting, power) = self.after_waiting()?;
+        let held = waiting.get(sym).copied().unwrap_or_else(|| self.st.holdings.get(sym).map_or(0.0, |h| h.shares));
         let mult = self.st.opts.multiplier(sym);
         let option = mult > 1.0;
         if !buy {
@@ -1395,7 +1496,7 @@ impl<'a> Interp<'a> {
         let shares = if option { shares.floor() } else { shares };
         // Buying back shares sold short needs no buying power and no room under the cap.
         let cover = if option { 0.0 } else { shares.min((-held).max(0.0)) };
-        let cash = self.account_now()?.buying_power;
+        let cash = (self.account_now()?.buying_power + power).max(0.0);
         let unit = price * mult * (1.0 + self.st.fee);
         let mut q = cover + (shares - cover).min(cash / unit);
         if q < shares - 1e-9 && !self.st.warned_cash {
@@ -1432,13 +1533,16 @@ impl<'a> Interp<'a> {
     }
 
     /// Market order: buys are reduced to what cash and the risk cap allow, sells to what is held.
+    /// The answer is the position after the order. With [`bk::FillRule::NextOpen`] the order still
+    /// waits then, and the answer counts it as filled, so that `held = p.shares` right after a buy
+    /// means the same under both rules; `account.position` gives what is held at that moment.
     fn fill(&mut self, buy: bool, sym: &str, shares: f64) -> R<Value> {
         let price = self.check_order_args(sym, shares)?;
         let q = self.size(buy, sym, shares, price)?;
         if q > 1e-12 {
             self.place(sym, if buy { bk::Side::Buy } else { bk::Side::Sell }, q, bk::Kind::Market)?;
         }
-        let total = self.st.holdings.get(sym).map_or(0.0, |h| h.shares);
+        let total = self.position_to_be(sym)?;
         Ok(Value::Pos { sym: sym.to_owned(), shares: total })
     }
 
@@ -1449,7 +1553,7 @@ impl<'a> Interp<'a> {
             return self.err("`account.short` is for shares; for options use puts or spreads");
         }
         let price = self.check_order_args(sym, shares)?;
-        let held = self.st.holdings.get(sym).map_or(0.0, |h| h.shares);
+        let held = self.position_to_be(sym)?;
         let mut q = shares;
         if let Some(cap) = self.st.risk.max_position_value {
             let room = ((cap + held.min(0.0) * price) / price).max(0.0);
@@ -1461,14 +1565,14 @@ impl<'a> Interp<'a> {
         if q > 1e-12 {
             self.send(sym, bk::Side::Sell, q, bk::Kind::Market, true)?;
         }
-        let total = self.st.holdings.get(sym).map_or(0.0, |h| h.shares);
+        let total = self.position_to_be(sym)?;
         Ok(Value::Pos { sym: sym.to_owned(), shares: total })
     }
 
     /// `account.cover`: buys back up to `shares` of a short position (never more).
     fn cover(&mut self, sym: &str, shares: f64) -> R<Value> {
         self.check_order_args(sym, shares)?;
-        let held = self.st.holdings.get(sym).map_or(0.0, |h| h.shares);
+        let held = self.position_to_be(sym)?;
         self.fill(true, sym, shares.min((-held).max(0.0)))
     }
 
@@ -2026,7 +2130,7 @@ impl Engine {
             let sessions = if reads_session { cfg.session.clone() } else { Sessions::Unset };
             let simulated = broker.environment() == bk::Environment::Simulated;
             let prefix = cfg.client_prefix.clone().unwrap_or_else(|| "sim".into());
-            let st = State { rates: simulated.then_some((cfg.fee_bps, cfg.slippage_bps)), fee: if simulated { (cfg.fee_bps + cfg.slippage_bps) / 10_000.0 } else { 0.0 }, news: cfg.news.clone(), financials: cfg.financials.clone(), risk: cfg.risk.clone(), opts: cfg.options.clone(), broker: Some(broker), prefix, ai, sessions, ..Default::default() };
+            let st = State { rates: simulated.then_some((cfg.fee_bps, cfg.slippage_bps)), fill: simulated.then_some(cfg.fill), fee: if simulated { (cfg.fee_bps + cfg.slippage_bps) / 10_000.0 } else { 0.0 }, news: cfg.news.clone(), financials: cfg.financials.clone(), risk: cfg.risk.clone(), opts: cfg.options.clone(), broker: Some(broker), prefix, ai, sessions, ..Default::default() };
             let mut it = Interp { machine, market: &market, events, st };
             it.init_machine(&cfg.params).map_err(|f| fail_to_err(f, 0))?;
             let instances = it.launch_all().map_err(|f| fail_to_err(f, 0))?;
@@ -2367,6 +2471,8 @@ impl Engine {
             realized_pnl: self.st.realized,
             exposure_pct: self.rec.invested_bars as f64 / n as f64 * 100.0,
             costs: Costs::new(self.st.rates, self.st.fees_paid, self.st.slippage_paid, self.initial_cash, equity),
+            fill: self.st.fill,
+            fill_note: fill_note(self.st.fill),
         }
     }
 
@@ -2510,8 +2616,40 @@ impl Engine {
             .collect()
     }
 
-    pub fn into_backtest(self) -> Backtest {
+    /// With orders that fill at the next open, those placed on the last bar: there was no next one.
+    fn unfilled(&self) -> Vec<Unfilled> {
+        let last = self.market.len().saturating_sub(1);
+        if self.st.fill != Some(bk::FillRule::NextOpen) {
+            return vec![];
+        }
+        self.st
+            .working
+            .iter()
+            .filter_map(|id| Some((self.st.orders.get(id)?, self.st.placed_by.get(id).filter(|by| by.bar == last)?)))
+            .map(|(o, by)| Unfilled {
+                bar: last,
+                label: self.market.series[&self.primary].get(last).map(|b| b.label.clone()).unwrap_or_default(),
+                symbol: o.symbol.clone(),
+                side: o.side.as_str(),
+                shares: o.qty - o.filled_qty,
+                order: o.kind.describe(),
+                process: by.process.clone(),
+                state: by.state.clone(),
+            })
+            .collect()
+    }
+
+    pub fn into_backtest(mut self) -> Backtest {
         let stats = self.stats();
+        let unfilled = self.unfilled();
+        if !unfilled.is_empty() {
+            let list: Vec<String> = unfilled.iter().map(|u| format!("{} {} {} ({}) by {}", u.side, u.shares, u.symbol, u.order, u.process)).collect();
+            self.st.warnings.push(format!("{} order(s) on the last bar did not fill, because there was no next bar to fill on: {}", unfilled.len(), list.join("; ")));
+        }
+        let (cut, first) = std::mem::take(&mut self.st.cut_short);
+        if cut > 0 {
+            self.st.warnings.push(format!("{cut} order(s) that waited for the next bar's open filled only in part or not at all, because the price or the account had changed by then. The first: {first}"));
+        }
         let primary_bars = self.market.series[&self.primary].clone();
         let buy_hold = self.buy_hold();
         Backtest {
@@ -2527,6 +2665,7 @@ impl Engine {
             timelines: self.timelines(),
             final_states: self.final_states(),
             trades: self.st.trades,
+            unfilled,
             stats,
             warnings: self.st.warnings,
             logs: self.st.logs,
@@ -2560,12 +2699,17 @@ pub fn backtest(strat: &Strategy, market: &Market, cfg: &Config) -> Result<Backt
 /// The simulated account of `cfg`, the same for backtests, tests and practice bots, so that the
 /// same prices and costs give the same fills.
 fn paper_account(cfg: &Config) -> bk::PaperBroker {
-    bk::PaperBroker::new(cfg.initial_cash, cfg.fee_bps).with_slippage(cfg.slippage_bps).with_options(cfg.options.clone())
+    bk::PaperBroker::new(cfg.initial_cash, cfg.fee_bps).with_slippage(cfg.slippage_bps).with_fill(cfg.fill).with_options(cfg.options.clone())
 }
 
 /// A backtest whose AI calls are answered by `ai` (see `AiMode`).
 pub fn backtest_with_ai(strat: &Strategy, market: &Market, cfg: &Config, ai: Option<Box<dyn ezt_inference::Inference>>) -> Result<Backtest, SimError> {
     market.validate().map_err(plain)?;
+    if cfg.fill == bk::FillRule::NextOpen {
+        if let Some((sym, i)) = market.series.iter().find_map(|(s, v)| Some((s, v.iter().position(|b| !(b.open.is_finite() && b.open > 0.0))?))) {
+            return Err(plain(format!("orders cannot fill at the next open: {sym} has no opening price on bar {i}. Use prices with opens, or let orders fill at the same close")));
+        }
+    }
     let broker = paper_account(cfg);
     let mut engine = Engine::with_broker_and_ai(Arc::new(strat.clone()), &market.symbols(), market.bar_secs, cfg, Box::new(broker), ai)?;
     engine.note_intervals();

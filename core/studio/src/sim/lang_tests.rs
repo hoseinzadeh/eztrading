@@ -298,6 +298,87 @@ fn slippage_makes_market_orders_fill_worse() {
     assert_eq!(prices, [101.0, 99.0]);
 }
 
+fn day(open: f64, close: f64) -> Bar {
+    Bar { label: String::new(), open, high: open.max(close), low: open.min(close), close, volume: 0.0 }
+}
+
+fn run_bars(body: &str, bars: Vec<Bar>, cfg: Config) -> Result<Backtest, SimError> {
+    let src = every_bar(body).replace("param sym: Symbol;", "param sym: Symbol; param account: Account = SandBox;");
+    let market = Market { bar_secs: 86_400.0, series: BTreeMap::from([("TEST".to_owned(), bars)]) };
+    backtest(&parse(&src).unwrap(), &market, &cfg)
+}
+
+fn fills(b: &Backtest) -> Vec<(usize, &str, f64, f64)> {
+    b.trades.iter().map(|t| (t.bar, &*t.side, t.shares, t.price)).collect()
+}
+
+fn next_open() -> Config {
+    Config { fill: bk::FillRule::NextOpen, ..Config::default() }
+}
+
+#[test]
+fn orders_can_fill_at_the_next_open() {
+    let body = "let i = bar_index(); if i == 0 { let p = account.buy(sym, 10); printf(\"%.0f %.0f\", p.shares, account.position(sym).shares); } \
+                if i == 1 { printf(\"%.0f\", account.position(sym).shares); let p = account.sell(sym, 4); printf(\"%.0f %.0f\", p.shares, account.position(sym).shares); }";
+    let bars = || vec![day(100.0, 101.0), day(110.0, 120.0), day(200.0, 210.0)];
+    let b = run_bars(body, bars(), Config { slippage_bps: 100.0, ..next_open() }).unwrap();
+    assert_eq!(fills(&b), [(1, "buy", 10.0, 110.0 * 1.01), (2, "sell", 4.0, 198.0)]);
+    // The order's answer counts what still waits; `account.position` is what is held now.
+    let said: Vec<&str> = b.logs.iter().map(|l| l.split_once(": ").unwrap().1).collect();
+    assert_eq!(said, ["10 0", "10", "6 10"]);
+    assert_eq!(b.stats.fill, Some(bk::FillRule::NextOpen));
+    assert!(b.stats.fill_note.contains("bar after") && b.unfilled.is_empty(), "{}", b.stats.fill_note);
+    assert!((b.equity[0] - 100_000.0).abs() < 1e-9 && (b.equity[1] - (100_000.0 - 1111.0 + 1200.0)).abs() < 1e-9, "{:?}", b.equity);
+
+    let b = run_bars(body, bars(), Config::default()).unwrap();
+    assert_eq!(fills(&b), [(0, "buy", 10.0, 101.0), (1, "sell", 4.0, 120.0)]);
+    assert_eq!(b.stats.fill, Some(bk::FillRule::SameClose));
+    assert!(b.stats.fill_note.contains("close"), "{}", b.stats.fill_note);
+}
+
+#[test]
+fn an_order_on_the_last_bar_is_reported_as_unfilled() {
+    let body = "if bar_index() == 1 { account.buy(sym, 10); }";
+    let bars = || vec![day(100.0, 101.0), day(110.0, 120.0)];
+    let b = run_bars(body, bars(), next_open()).unwrap();
+    assert!(b.trades.is_empty());
+    let u = &b.unfilled[0];
+    assert_eq!((b.unfilled.len(), u.bar, u.symbol.as_str(), &*u.side, u.shares), (1, 1, "TEST", "buy", 10.0));
+    assert!(b.warnings.iter().any(|w| w.contains("last bar")), "{:?}", b.warnings);
+    let b = run_bars(body, bars(), Config::default()).unwrap();
+    assert_eq!((b.trades.len(), b.unfilled.len()), (1, 0));
+}
+
+#[test]
+fn an_order_counts_the_ones_that_wait_before_it() {
+    // All the cash is in 1000 shares; selling them pays for the ones bought on the same bar.
+    let body = "let i = bar_index(); if i == 0 { account.buy(sym, 1000); } if i == 1 { account.sell(sym, 1000); account.buy(sym, 900); }";
+    let bars = vec![day(100.0, 100.0), day(100.0, 100.0), day(100.0, 100.0)];
+    let b = run_bars(body, bars, next_open()).unwrap();
+    assert_eq!(fills(&b), [(1, "buy", 1000.0, 100.0), (2, "sell", 1000.0, 100.0), (2, "buy", 900.0, 100.0)], "{:?}", b.warnings);
+
+    // The price jumps overnight: what the cash no longer pays for is not bought, and that is said.
+    let b = run_bars("if bar_index() == 0 { account.buy(sym, 1000); }", vec![day(100.0, 100.0), day(125.0, 125.0)], next_open()).unwrap();
+    assert_eq!(fills(&b), [(1, "buy", 800.0, 125.0)]);
+    assert!(!b.warnings.is_empty());
+}
+
+#[test]
+fn filling_at_the_next_open_needs_opens() {
+    let e = run_bars("account.buy(sym, 1);", vec![day(100.0, 100.0), day(0.0, 100.0)], next_open()).unwrap_err();
+    assert!(e.to_string().contains("open"), "{e}");
+}
+
+#[test]
+fn a_later_fill_belongs_to_the_state_that_placed_the_order() {
+    let src = "machine M { param sym: Symbol; param account: Account = SandBox; init { launch (p, BUY); } \
+               process p { listen Tickers[sym]; state BUY: goto HOLD { account.buy(sym, 5); } state HOLD; } }";
+    let bars = vec![day(100.0, 100.0), day(101.0, 102.0), day(103.0, 104.0)];
+    let market = Market { bar_secs: 86_400.0, series: BTreeMap::from([("TEST".to_owned(), bars)]) };
+    let b = backtest(&parse(src).unwrap(), &market, &next_open()).unwrap();
+    assert_eq!((b.trades.len(), b.trades[0].state.as_str(), b.trades[0].price), (1, "BUY", 101.0));
+}
+
 fn headline(day: &str, hour: i64, text: &str) -> ezt_data::NewsItem {
     let midnight = news::bar_close(day, 86_400.0).unwrap() - 20 * 3600;
     ezt_data::NewsItem { time: midnight + hour * 3600, headline: text.into(), summary: String::new(), source: "wire".into(), url: String::new() }

@@ -78,12 +78,14 @@ impl Default for LiveLimits {
     }
 }
 
-/// The fee and slippage of simulated accounts (basis points) where a request names none. They come
-/// from Settings.
+/// The fee and slippage of simulated accounts (basis points), and when a backtest's orders fill,
+/// where a request names none. They come from Settings.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize)]
 pub struct SimulatedCosts {
     pub fee_bps: f64,
     pub slippage_bps: f64,
+    /// When market orders fill in a backtest. Bots always fill at the latest price.
+    pub fill: bk::FillRule,
 }
 
 type SharedLimits = Arc<std::sync::RwLock<LiveLimits>>;
@@ -257,7 +259,8 @@ fn sessions(calendar: Option<&Calendar>, feed: &FeedSpec) -> Sessions {
 }
 
 fn engine_config(stored: &Stored) -> Config {
-    Config { detail: Default::default(), news: None, financials: None,
+    // A bot acts on the latest price, which is also the one its orders fill at.
+    Config { fill: bk::FillRule::SameClose, detail: Default::default(), news: None, financials: None,
         machine: stored.machine.clone(),
         params: stored.params.clone(),
         initial_cash: stored.initial_cash,
@@ -898,7 +901,7 @@ impl Manager {
             let sink = call_sink(&dir).map_err(LiveError::Internal)?;
             trading = Some(self.brokers.trading(broker, effective, sink, vec![], bk::ReplayGate::opened()).map_err(LiveError::Invalid)?);
         }
-        let cfg = Config { detail: Default::default(), news: None, financials: None, machine: req.machine.clone(), params: req.params.clone(), initial_cash, fee_bps, slippage_bps, risk: risk.clone(), options: req.options.clone(), session: sessions(calendar.as_ref(), &req.feed), client_prefix: Some(id.clone()) };
+        let cfg = Config { fill: bk::FillRule::SameClose, detail: Default::default(), news: None, financials: None, machine: req.machine.clone(), params: req.params.clone(), initial_cash, fee_bps, slippage_bps, risk: risk.clone(), options: req.options.clone(), session: sessions(calendar.as_ref(), &req.feed), client_prefix: Some(id.clone()) };
         let strategy = Arc::new(strategy);
         let engine = match trading {
             Some(b) => Engine::with_broker(strategy, &req.feed.symbols(), bar_seconds, &cfg, b),
@@ -1884,7 +1887,7 @@ mod tests {
     fn slippage_is_saved_with_the_bot_and_survives_a_restart() {
         let dir = tempfile::tempdir().unwrap();
         let m = Manager::open(dir.path()).unwrap();
-        m.set_simulated_costs(SimulatedCosts { fee_bps: 1.0, slippage_bps: 20.0 });
+        m.set_simulated_costs(SimulatedCosts { fee_bps: 1.0, slippage_bps: 20.0, fill: bk::FillRule::NextOpen });
         let (own, before) = paused(&m, DeployRequest { slippage_bps: Some(4.0), ..request(THRESHOLD, csv_feed(&SWINGS, 20)) });
         assert_eq!((before.stats.costs.fee_bps, before.stats.costs.slippage_bps), (Some(1.0), Some(4.0)), "what the request leaves out comes from Settings");
         let (default, _) = paused(&m, request(THRESHOLD, csv_feed(&SWINGS, 20)));
@@ -1917,7 +1920,7 @@ mod tests {
         assert_eq!(report[0]["equity"], serde_json::json!(before.summary.equity));
         let m = Manager::open(dir.path()).unwrap();
         // The new default is for new bots only.
-        m.set_simulated_costs(SimulatedCosts { fee_bps: 9.0, slippage_bps: 9.0 });
+        m.set_simulated_costs(SimulatedCosts { fee_bps: 9.0, slippage_bps: 9.0, ..Default::default() });
         let after = m.get(&id).unwrap().detail(&Cursor::default());
         assert_eq!((after.trades, after.stats.costs.slippage_bps), (before.trades, Some(0.0)));
         m.shutdown();
@@ -2368,7 +2371,7 @@ mod tests {
         #[test]
         fn a_strategy_trades_through_the_brokerage_and_the_account_is_the_source_of_truth() {
             let (fake, _dir, m) = setup();
-            m.set_simulated_costs(SimulatedCosts { fee_bps: 10.0, slippage_bps: 50.0 });
+            m.set_simulated_costs(SimulatedCosts { fee_bps: 10.0, slippage_bps: 50.0, ..Default::default() });
             let s = m.deploy(DeployRequest { slippage_bps: Some(50.0), ..broker_request(THRESHOLD, bk::Limits::default()) }).unwrap();
             assert_eq!((s.execution.as_str(), s.environment), ("alpaca-paper", Some(bk::Environment::Paper)));
             assert_eq!(s.initial_cash, 50_000.0, "returns are measured against the real account");

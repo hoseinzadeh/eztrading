@@ -91,7 +91,8 @@ Rules worth knowing:
   linked as OCO orders: if both trigger on the same bar the second one is
   refused because nothing is left to sell.
 * Backtests and simulated deployments use the same calls against a simulated
-  broker: market orders fill at the bar's close; limit and stop orders rest and
+  broker: market orders fill at the bar's close (a backtest can choose the
+  [next bar's open](studio.md#when-orders-fill)); limit and stop orders rest and
   fill when a later bar's range reaches them (at the limit/stop price, or at the
   open if the bar gapped past it). "Day" orders are treated as good-till-cancelled.
 

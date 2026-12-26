@@ -1,11 +1,13 @@
 use crate::options::{self, model_price, OptionSymbol, Right, SimulatedOptions};
 use crate::*;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 /// A deterministic simulated account.
 ///
 /// * market orders fill at the last close (so an order placed while a bar is
-///   being processed fills at that bar's close);
+///   being processed fills at that bar's close), or with [`FillRule::NextOpen`]
+///   wait and fill at the next bar's open. With that rule no order of any kind
+///   fills on the bar it was placed on;
 /// * limit and stop orders rest until a later bar trades through them, and fill
 ///   at the limit/stop price or at the open when the bar gapped past it;
 /// * fees are a rate of the traded value;
@@ -28,6 +30,9 @@ pub struct PaperBroker {
     fee: f64,
     /// Market and stop orders fill this much worse than the price (a rate).
     slippage: f64,
+    fill: FillRule,
+    /// Short sales among `orders` that wait for the next bar's open.
+    waiting_shorts: HashSet<usize>,
     last: BTreeMap<String, f64>,
     positions: BTreeMap<String, (f64, f64)>, // qty (negative when short), average cost
     orders: Vec<Order>,
@@ -51,6 +56,8 @@ impl PaperBroker {
             cash: initial_cash,
             fee: fee_bps / 10_000.0,
             slippage: 0.0,
+            fill: FillRule::default(),
+            waiting_shorts: HashSet::new(),
             last: BTreeMap::new(),
             positions: BTreeMap::new(),
             orders: Vec::new(),
@@ -74,6 +81,12 @@ impl PaperBroker {
     /// basis points worse than the price. Limit orders keep their price.
     pub fn with_slippage(mut self, bps: f64) -> Self {
         self.slippage = (bps / 10_000.0).clamp(0.0, 0.5);
+        self
+    }
+
+    /// When market orders fill (see [`FillRule`]).
+    pub fn with_fill(mut self, rule: FillRule) -> Self {
+        self.fill = rule;
         self
     }
 
@@ -219,6 +232,38 @@ impl PaperBroker {
         } else {
             o.state = OrderState::Canceled;
             o.message = format!("reduced to {} {}: {note}", o.filled_qty, if mult > 1.0 { "contracts" } else { "shares" });
+        }
+    }
+
+    /// Sells the shares of order `idx` short at `price`, as far as the account's equity allows.
+    fn execute_short(&mut self, idx: usize, price: f64) {
+        let (symbol, want) = (self.orders[idx].symbol.clone(), self.orders[idx].qty);
+        let refused = |o: &mut Order, why: String| {
+            o.state = OrderState::Rejected;
+            o.message = why;
+        };
+        if self.positions.get(&symbol).is_some_and(|p| p.0 > EPS) {
+            return refused(&mut self.orders[idx], format!("sell the {symbol} you hold before selling it short"));
+        }
+        let held: f64 = self.positions.iter().map(|(s, p)| p.0 * self.price_of(s).unwrap_or(p.1) * self.mult(s)).sum();
+        let room = ((self.cash + held - self.short_value()) / (price * (1.0 + 2.0 * self.fee))).max(0.0);
+        let qty = want.min(room);
+        if qty <= EPS {
+            return refused(&mut self.orders[idx], "the short positions already equal the account's equity".into());
+        }
+        let unslipped = price;
+        let price = self.slipped(Kind::Market, Side::Sell, unslipped);
+        let fee = self.book(&symbol, -qty, price);
+        let o = &mut self.orders[idx];
+        o.avg_price = price;
+        o.filled_qty = qty;
+        o.fees = fee;
+        o.slippage = (unslipped - price) * qty;
+        if qty >= want - EPS {
+            o.state = OrderState::Filled;
+        } else {
+            o.state = OrderState::Canceled;
+            o.message = format!("reduced to {qty} shares: short positions may not exceed the account's equity");
         }
     }
 
@@ -419,7 +464,7 @@ impl Broker for PaperBroker {
             return Err(self.no_price(&req.symbol));
         };
         let idx = self.new_order(&req.client_id, &req.symbol, req.side, req.qty, req.kind, req.tif, Vec::new());
-        if Self::marketable(req.kind, req.side, last) {
+        if self.fill == FillRule::SameClose && Self::marketable(req.kind, req.side, last) {
             self.execute(idx, last);
         }
         Ok(self.orders[idx].clone())
@@ -435,37 +480,22 @@ impl Broker for PaperBroker {
         if req.side != Side::Sell || req.kind != Kind::Market || options::is_option(&req.symbol) {
             return Err(BrokerError::rejected("a short sale is a market sell of shares"));
         }
-        if self.positions.get(&req.symbol).is_some_and(|p| p.0 > EPS) {
+        // An order that waits is checked when it fills: a sale placed before it may have closed the position by then.
+        let long = self.positions.get(&req.symbol).is_some_and(|p| p.0 > EPS);
+        if long && self.fill == FillRule::SameClose {
             return Err(BrokerError::rejected(format!("sell the {} you hold before selling it short", req.symbol)));
         }
         let Some(price) = self.price_of(&req.symbol) else {
             return Err(self.no_price(&req.symbol));
         };
-        let equity = self.account()?.equity;
-        let room = ((equity - self.short_value()) / (price * (1.0 + 2.0 * self.fee))).max(0.0);
-        let qty = req.qty.min(room);
         let idx = self.new_order(&req.client_id, &req.symbol, req.side, req.qty, req.kind, req.tif, Vec::new());
-        if qty <= EPS {
-            let o = &mut self.orders[idx];
-            o.state = OrderState::Rejected;
-            o.message = "the short positions already equal the account's equity".into();
-            return Ok(o.clone());
+        match self.fill {
+            FillRule::SameClose => self.execute_short(idx, price),
+            FillRule::NextOpen => {
+                self.waiting_shorts.insert(idx);
+            }
         }
-        let unslipped = price;
-        let price = self.slipped(Kind::Market, Side::Sell, unslipped);
-        let fee = self.book(&req.symbol, -qty, price);
-        let o = &mut self.orders[idx];
-        o.avg_price = price;
-        o.filled_qty = qty;
-        o.fees = fee;
-        o.slippage = (unslipped - price) * qty;
-        if qty >= req.qty - EPS {
-            o.state = OrderState::Filled;
-        } else {
-            o.state = OrderState::Canceled;
-            o.message = format!("reduced to {qty} shares: short positions may not exceed the account's equity");
-        }
-        Ok(o.clone())
+        Ok(self.orders[idx].clone())
     }
 
     fn place_multileg(&mut self, req: &MultiLegRequest) -> Result<Order> {
@@ -512,7 +542,7 @@ impl Broker for PaperBroker {
         };
         let idx = self.new_order(&req.client_id, &req.underlying, side, qty, kind, req.tif, legs);
         let per_spread = net / qty;
-        if Self::spread_marketable(req.price, per_spread) {
+        if self.fill == FillRule::SameClose && Self::spread_marketable(req.price, per_spread) {
             self.execute_spread(idx, None);
         }
         Ok(self.orders[idx].clone())
@@ -586,26 +616,36 @@ impl Broker for PaperBroker {
     }
 
     fn on_bar(&mut self, candles: &BTreeMap<String, Candle>) {
+        if self.fill == FillRule::NextOpen {
+            // Waiting orders fill at the open, so what the account is worth is measured there too.
+            for (s, c) in candles {
+                self.last.insert(s.clone(), c.open);
+            }
+        }
         for idx in 0..self.orders.len() {
             if self.orders[idx].state.is_done() {
                 continue;
             }
             let o = &self.orders[idx];
             if !o.legs.is_empty() {
-                // Spreads are checked at the bar's close.
-                let spot = candles.get(&o.symbol).map(|c| c.close);
+                // Spreads are checked at the bar's close, and at its open when orders wait for that.
+                let bar = candles.get(&o.symbol).copied();
                 let (price, legs) = (o.kind, o.legs.clone());
-                let net = match self.spread_prices(&legs, spot) {
-                    Some((n, _)) => n,
-                    None => continue,
-                };
                 let limit = match (price, o.side) {
                     (Kind::Limit { limit }, Side::Buy) => NetPrice::Debit { price: limit.max(EPS) },
                     (Kind::Limit { limit }, Side::Sell) => NetPrice::Credit { price: limit.max(EPS) },
                     _ => NetPrice::Market,
                 };
-                if Self::spread_marketable(limit, net) {
-                    self.execute_spread(idx, spot);
+                let spots = match bar {
+                    None => vec![None],
+                    Some(c) if self.fill == FillRule::NextOpen => vec![Some(c.open), Some(c.close)],
+                    Some(c) => vec![Some(c.close)],
+                };
+                for spot in spots {
+                    if self.spread_prices(&legs, spot).is_some_and(|(net, _)| Self::spread_marketable(limit, net)) {
+                        self.execute_spread(idx, spot);
+                        break;
+                    }
                 }
                 continue;
             }
@@ -624,14 +664,18 @@ impl Broker for PaperBroker {
             };
             let o = &self.orders[idx];
             let price = match (o.kind, o.side) {
+                // Only an order placed under `FillRule::NextOpen` is still waiting here.
+                (Kind::Market, _) => Some(c.open),
                 (Kind::Limit { limit }, Side::Buy) if c.low <= limit => Some(limit.min(c.open)),
                 (Kind::Limit { limit }, Side::Sell) if c.high >= limit => Some(limit.max(c.open)),
                 (Kind::Stop { stop }, Side::Buy) if c.high >= stop => Some(stop.max(c.open)),
                 (Kind::Stop { stop }, Side::Sell) if c.low <= stop => Some(stop.min(c.open)),
                 _ => None,
             };
-            if let Some(p) = price {
-                self.execute(idx, p);
+            match price {
+                Some(p) if self.waiting_shorts.remove(&idx) => self.execute_short(idx, p),
+                Some(p) => self.execute(idx, p),
+                None => {}
             }
         }
         let now = self.now.unwrap_or(f64::NAN);
@@ -814,6 +858,81 @@ mod tests {
 
     fn acme(o: f64, h: f64, l: f64, c: f64) -> BTreeMap<String, Candle> {
         BTreeMap::from([("ACME".to_owned(), Candle { open: o, high: h, low: l, close: c })])
+    }
+
+    fn next_open(cash: f64) -> PaperBroker {
+        let mut b = PaperBroker::new(cash, 0.0).with_fill(FillRule::NextOpen);
+        b.set_price("X", 10.0);
+        b
+    }
+
+    #[test]
+    fn with_next_open_a_market_order_waits_and_fills_at_the_next_open_plus_slippage() {
+        let mut b = next_open(100_000.0).with_slippage(100.0);
+        let o = b.place_order(&req(Side::Buy, 10.0, Kind::Market, "b")).unwrap();
+        assert_eq!((o.state, o.filled_qty), (OrderState::Open, 0.0));
+        assert_eq!((b.account().unwrap().cash, b.positions().unwrap().len(), b.open_orders().unwrap().len()), (100_000.0, 0, 1));
+        b.on_bar(&candle(12.0, 13.0, 9.0, 11.0));
+        let o = b.order(&o.id).unwrap();
+        assert_eq!((o.state, o.filled_qty), (OrderState::Filled, 10.0));
+        assert!((o.avg_price - 12.12).abs() < 1e-9 && (o.slippage - 1.2).abs() < 1e-9, "{o:?}");
+        // Sells pay slippage the other way, and only the open counts.
+        let s = b.place_order(&req(Side::Sell, 10.0, Kind::Market, "s")).unwrap();
+        b.on_bar(&candle(20.0, 30.0, 10.0, 15.0));
+        assert!((b.order(&s.id).unwrap().avg_price - 19.8).abs() < 1e-9);
+        assert!(b.open_orders().unwrap().is_empty());
+    }
+
+    #[test]
+    fn with_next_open_no_order_fills_on_the_bar_it_was_placed_on() {
+        let mut b = next_open(100_000.0);
+        // Both could fill at the last price of 10.
+        let l = b.place_order(&req(Side::Buy, 1.0, Kind::Limit { limit: 11.0 }, "l")).unwrap();
+        let s = b.place_order(&req(Side::Buy, 1.0, Kind::Stop { stop: 9.0 }, "s")).unwrap();
+        assert_eq!((l.state, s.state), (OrderState::Open, OrderState::Open));
+        b.on_bar(&candle(10.5, 12.0, 10.0, 11.5));
+        assert_eq!((b.order(&l.id).unwrap().avg_price, b.order(&s.id).unwrap().avg_price), (10.5, 10.5));
+    }
+
+    #[test]
+    fn with_next_open_cash_and_holdings_are_checked_at_the_open() {
+        let mut b = next_open(1000.0);
+        // All the cash at 10, but it opens at 12.5: fewer shares, and the order says so.
+        let o = b.place_order(&req(Side::Buy, 100.0, Kind::Market, "b")).unwrap();
+        b.on_bar(&candle(12.5, 13.0, 12.0, 12.0));
+        let o = b.order(&o.id).unwrap();
+        assert!((o.filled_qty - 80.0).abs() < 1e-9 && o.message.contains("not enough cash"), "{o:?}");
+        // The orders fill in the order they were placed, so the sale is what makes the short possible.
+        let sell = b.place_order(&req(Side::Sell, 80.0, Kind::Market, "s")).unwrap();
+        let short = b.place_short(&req(Side::Sell, 10.0, Kind::Market, "h")).unwrap();
+        let early = b.place_order(&req(Side::Sell, 1.0, Kind::Market, "n")).unwrap();
+        b.on_bar(&candle(10.0, 10.0, 10.0, 10.0));
+        assert_eq!((b.order(&sell.id).unwrap().state, b.order(&short.id).unwrap().state), (OrderState::Filled, OrderState::Filled));
+        assert_eq!(b.positions().unwrap()[0].qty, -10.0);
+        assert_eq!(b.order(&early.id).unwrap().state, OrderState::Rejected, "there is nothing left to sell");
+        // Without the sale before it, a short of shares that are held is refused at the open.
+        let mut b = next_open(1000.0);
+        b.place_order(&req(Side::Buy, 5.0, Kind::Market, "b")).unwrap();
+        let short = b.place_short(&req(Side::Sell, 5.0, Kind::Market, "h")).unwrap();
+        b.on_bar(&candle(10.0, 10.0, 10.0, 10.0));
+        let short = b.order(&short.id).unwrap();
+        assert!(short.state == OrderState::Rejected && short.message.contains("you hold before selling it short"), "{short:?}");
+    }
+
+    #[test]
+    fn with_next_open_options_and_spreads_fill_at_the_underlyings_open() {
+        let mut b = optioned().with_fill(FillRule::NextOpen);
+        let o = b.place_order(&opt(Side::Buy, CALL, 1.0, Kind::Market, "c")).unwrap();
+        let legs = vec![Leg::new(CALL, Side::Buy, 1.0), Leg::new(CALL110, Side::Sell, 1.0)];
+        let s = b.place_multileg(&MultiLegRequest { underlying: "ACME".into(), legs, price: NetPrice::Market, tif: Tif::Day, client_id: "m".into() }).unwrap();
+        assert_eq!((o.state, s.state), (OrderState::Open, OrderState::Open));
+        b.on_clock(days_from_civil(2024, 1, 3) as f64);
+        b.set_price("ACME", 110.0);
+        let (at_open, short_leg) = (b.quote(CALL).unwrap().last, b.quote(CALL110).unwrap().last);
+        b.on_bar(&acme(110.0, 111.0, 90.0, 95.0));
+        let (o, s) = (b.order(&o.id).unwrap(), b.order(&s.id).unwrap());
+        assert_eq!((o.state, s.state), (OrderState::Filled, OrderState::Filled));
+        assert!((o.avg_price - at_open).abs() < 1e-9 && (s.avg_price - (at_open - short_leg)).abs() < 1e-9, "{o:?} {s:?}");
     }
 
     #[test]

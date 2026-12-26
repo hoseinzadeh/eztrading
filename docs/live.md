@@ -117,6 +117,9 @@ of each process at a glance). The detail view shows:
 
 ### Trading costs
 
+A bot's market orders fill at the latest price, plus slippage. The choice between the same close and
+the next open is for [backtests](studio.md#when-orders-fill) only.
+
 A bot on a practice account pays the fee and slippage it was started with, on every fill, exactly
 like a backtest with the same prices and costs. They are saved with the bot, so a restart gives the
 same fills, and changing the default in Settings changes only bots started later. The page of a bot
