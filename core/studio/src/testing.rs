@@ -255,6 +255,25 @@ mod tests {
         run_tests(&parse(THRESHOLD).unwrap(), &parse_tests(json).unwrap())
     }
 
+    /// The strategy in `docs/sml-guide.md`, which people and agents copy, has no
+    /// problems and passes the tests printed under it.
+    #[test]
+    fn the_guides_strategy_passes_the_guides_tests() {
+        let guide = include_str!("../../../docs/sml-guide.md");
+        let block = |start: &str| {
+            let from = guide.find(start).unwrap() + start.find('\n').unwrap() + 1;
+            &guide[from..from + guide[from..].find("```").unwrap()]
+        };
+        let strategy = parse(block("```sml\nuse std::*;")).unwrap();
+        let problems: Vec<String> = crate::analyze::analyze(&strategy).into_iter().map(|d| d.message).collect();
+        assert_eq!(problems, Vec::<String>::new());
+        let results = run_tests(&strategy, &parse_tests(block("```json\n{")).unwrap());
+        assert_eq!(results.len(), 3);
+        for r in results {
+            assert!(r.passed, "{}: {:?} {:?}", r.name, r.error, r.failures);
+        }
+    }
+
     const GOOD: &str = r#"{ "tests": [ {
         "name": "round trip",
         "prices": [12, 11, 9, 9.5, 16, 17],
