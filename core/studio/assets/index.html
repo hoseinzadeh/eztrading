@@ -165,9 +165,14 @@
         <div class="chart-box tiny"><canvas id="chart-dd"></canvas></div>
         </div>
         <div class="row"><button id="btn-golden" class="btn">Save as test</button><span class="muted">pins these trades and the final state as a regression test</span></div>
+        <div id="bt-reasons-wrap" hidden><h3>Sales by reason</h3>
+        <div class="table-wrap small"><table id="bt-reasons"><thead><tr><th>Reason</th><th>Sales</th><th>With a profit</th><th>P&amp;L</th></tr></thead><tbody></tbody></table></div></div>
+        <details class="more" id="bt-days-wrap"><summary>Profit and loss per day</summary>
+        <p id="bt-days-note" class="hint"></p>
+        <div class="table-wrap"><table id="bt-days"><thead><tr><th>Day</th><th>P&amp;L</th><th>%</th><th>From sales</th><th>Trades</th><th>Held at the end</th></tr></thead><tbody></tbody></table></div></details>
         <h3>Trades</h3>
-        <div class="table-wrap"><table id="trades"><thead><tr><th>Bar</th><th>Date</th><th>Side</th><th>Shares</th><th>Price</th><th>Process</th><th>State</th><th>P&amp;L</th></tr></thead><tbody></tbody></table></div>
-        <div id="logs-wrap" hidden><h3>printf output</h3><pre id="logs"></pre></div>
+        <div class="table-wrap"><table id="trades"><thead><tr><th>Bar</th><th>Date</th><th>Side</th><th>Shares</th><th>Price</th><th>Process</th><th>State</th><th>P&amp;L</th><th>Reason</th></tr></thead><tbody></tbody></table></div>
+        <div id="logs-wrap" hidden><h3>printf output</h3><pre id="logs"></pre><button type="button" class="btn" id="logs-all" hidden></button></div>
       </div>
       <p class="disclaimer">A preview simulation: there is no liquidity model, and the real C++ runtime may differ. Not financial advice.</p>
     </div>
@@ -275,7 +280,7 @@
         <div class="table-wrap small"><table id="dep-orders"><thead><tr><th>Id</th><th>Side</th><th>Symbol</th><th>Type</th><th>Qty</th><th>Filled</th><th>Avg price</th><th>Status</th><th>Note</th></tr></thead><tbody></tbody></table></div>
       </div>
       <h3>Trades</h3>
-      <div class="table-wrap"><table id="dep-trades"><thead><tr><th>Bar</th><th>Date</th><th>Side</th><th>Shares</th><th>Price</th><th>Process</th><th>State</th><th>P&amp;L</th></tr></thead><tbody></tbody></table></div>
+      <div class="table-wrap"><table id="dep-trades"><thead><tr><th>Bar</th><th>Date</th><th>Side</th><th>Shares</th><th>Price</th><th>Process</th><th>State</th><th>P&amp;L</th><th>Reason</th></tr></thead><tbody></tbody></table></div>
     </div>
   </section>
 </main>

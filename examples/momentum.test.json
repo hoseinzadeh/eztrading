@@ -6,7 +6,7 @@
       "expect": {
         "trades": [
           { "bar": 3, "side": "buy", "price": 12 },
-          { "bar": 6, "side": "sell", "price": 13 }
+          { "bar": 6, "side": "sell", "price": 13, "reason": "profit target" }
         ],
         "final_state": { "trade(TEST)": "FLAT" }
       }
@@ -19,7 +19,7 @@
     {
       "name": "stops out when the price falls 5% below entry",
       "prices": [10, 11, 12, 12, 11, 10, 10],
-      "expect": { "trades": [ { "side": "buy" }, { "side": "sell" } ], "final_state": { "trade(TEST)": "FLAT" } }
+      "expect": { "trades": [ { "side": "buy" }, { "side": "sell", "reason": "stop loss" } ], "final_state": { "trade(TEST)": "FLAT" } }
     }
   ]
 }

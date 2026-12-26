@@ -223,6 +223,9 @@ pub struct ExpectTrade {
     pub shares: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub price: Option<f64>,
+    /// The reason given with the order.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -319,6 +322,11 @@ fn check(e: &Expect, b: &Backtest) -> Vec<String> {
                     f.push(format!("trade {n}: expected price {price} but got {}", got.price));
                 }
             }
+            if let Some(reason) = &want.reason {
+                if Some(reason) != got.reason.as_ref() {
+                    f.push(format!("trade {n}: expected the reason `{reason}` but got {}", got.reason.as_ref().map_or("none".into(), |r| format!("`{r}`"))));
+                }
+            }
         }
     }
     if let Some(min) = e.min_trades {
@@ -373,7 +381,7 @@ pub fn golden(name: &str, symbol: &str, prices: Vec<f64>, params: BTreeMap<Strin
     let trades = b
         .trades
         .iter()
-        .map(|t| ExpectTrade { bar: Some(t.bar), side: Some(t.side.to_owned()), shares: None, price: None })
+        .map(|t| ExpectTrade { bar: Some(t.bar), side: Some(t.side.to_owned()), shares: None, price: None, reason: None })
         .collect();
     TestCase {
         name: name.to_owned(),

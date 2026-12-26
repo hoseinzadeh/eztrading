@@ -20,6 +20,7 @@ use crate::market::{self, Generator, Market};
 use crate::model::{self, Diagnostic, Severity};
 use crate::sim::{self, Config};
 use crate::config;
+use crate::results::Results;
 use crate::session;
 use crate::settings::{Settings, SettingsError};
 use crate::testing;
@@ -70,6 +71,11 @@ pub struct AppState {
 impl AppState {
     fn max_file_bytes(&self) -> usize {
         config::max_file_bytes(&self.settings)
+    }
+
+    /// The backtests kept in this workspace, for apps to read.
+    pub fn runs(&self) -> crate::runs::Runs {
+        crate::runs::Runs::in_workspace(&self.dir, config::run_limits(&self.settings))
     }
 }
 
@@ -929,7 +935,10 @@ fn backtest_value(st: &AppState, req: BacktestReq) -> Value {
                     Some(t)
                 }
             }).flatten();
-            let mut out = json!({ "ok": true, "backtest": b, "golden": golden });
+            // A day is the exchange's trading date where its calendar is known.
+            let hours = calendar.clone().or_else(|| session::Calendars::read(&st.settings).choose(None, &symbol).ok().flatten());
+            let results = Results::of(&b, bar_seconds, hours.and_then(|c| c.schedule().ok()).as_ref());
+            let mut out = json!({ "ok": true, "backtest": b, "golden": golden, "results": results });
             if let Some(c) = &calendar {
                 out["calendar"] = json!(c.name);
             }
@@ -1182,6 +1191,12 @@ impl ezt_agent::chat::Host for StudioHost<'_> {
         }
         if trades.len() > 15 {
             out.push_str(&format!("\n… and {} more fills", trades.len() - 15));
+        }
+        if !r["results"]["longest_holding"].is_null() {
+            out.push_str(&format!("\nlongest holding: {}", r["results"]["longest_holding"]));
+        }
+        for reason in r["results"]["by_reason"].as_array().into_iter().flatten() {
+            out.push_str(&format!("\nsales by reason: {reason}"));
         }
         for w in b["warnings"].as_array().into_iter().flatten().take(5) {
             out.push_str(&format!("\nwarning: {}", w.as_str().unwrap_or("")));
@@ -2337,7 +2352,7 @@ async fn live_delete(state: web::Data<AppState>, id: web::Path<String>) -> ApiRe
 pub fn prepare_workspace(dir: &std::path::Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let has_strategies = std::fs::read_dir(dir)?.flatten().any(|e| e.file_name().to_string_lossy().ends_with(".sm"));
-    if !has_strategies && std::fs::read_dir(dir)?.flatten().all(|e| [".studio", ".live", ".secrets"].iter().any(|n| e.file_name() == *n)) {
+    if !has_strategies && std::fs::read_dir(dir)?.flatten().all(|e| [".studio", ".live", ".secrets", ".runs"].iter().any(|n| e.file_name() == *n)) {
         for (name, content) in [
             ("threshold.sm", include_str!("../../../examples/threshold.sm")),
             ("threshold.test.json", include_str!("../../../examples/threshold.test.json")),

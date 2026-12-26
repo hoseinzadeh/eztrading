@@ -55,6 +55,10 @@ pub fn register(s: &Settings) {
                 .help("Older events stay on disk."),
             Field::integer("max_feed_failures", "Feed failures in a row before pausing").default(d.max_feed_failures as i64).range(1.0, 100_000.0),
             Field::integer("max_strategy_kib", "Largest deployed strategy (KiB)").default((d.max_source_bytes / 1024) as i64).range(1.0, 10240.0),
+            Field::integer("runs_kept", "Backtests kept for apps").default(30).range(0.0, 1_000.0)
+                .help("A connected app such as an AI chat can read all trades and log lines of a backtest it ran, page by page, while the run is kept. The oldest are removed first. 0 keeps none."),
+            Field::integer("runs_mib", "Space for kept backtests (MiB)").default(50).range(1.0, 1_024.0),
+            Field::integer("runs_hours", "How long a backtest is kept (hours)").default(48).range(1.0, 8_760.0),
         ])
         .description("Sizes and counts. Changes apply at once.")
         .order(20),
@@ -193,6 +197,15 @@ fn cluster_options_from(r: &Resolved) -> ClusterOptions {
 /// Largest strategy or test file accepted by the API, in bytes.
 pub fn max_file_bytes(s: &Settings) -> usize {
     s.usize(LIMITS, "max_file_kib").max(1) * 1024
+}
+
+/// How many of an app's backtests are kept, how much they may take and how long.
+pub fn run_limits(s: &Settings) -> crate::runs::Limits {
+    crate::runs::Limits {
+        runs: s.usize(LIMITS, "runs_kept"),
+        bytes: s.usize(LIMITS, "runs_mib") as u64 * 1024 * 1024,
+        age: Duration::from_secs(s.usize(LIMITS, "runs_hours") as u64 * 3600),
+    }
 }
 
 /// Keeps the live manager and the cluster client in step with Settings.

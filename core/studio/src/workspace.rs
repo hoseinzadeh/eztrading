@@ -57,7 +57,7 @@ pub fn open(account: &str, dir: &Path, shared: &Shared) -> Result<AppState, Stri
     live.notifier().restrict();
     // The account's own cluster settings are not used: they are wired to a cluster that goes nowhere.
     config::wire(&settings, live.clone(), crate::cluster::Cluster::new(None));
-    Ok(AppState {
+    let state = AppState {
         dir: dir.to_owned(),
         checker: shared.checker.clone(),
         stdlib: shared.stdlib.clone(),
@@ -66,5 +66,7 @@ pub fn open(account: &str, dir: &Path, shared: &Shared) -> Result<AppState, Stri
         cluster: shared.cluster.clone(),
         settings,
         ai_db: None,
-    })
+    };
+    state.runs().tidy(None);
+    Ok(state)
 }

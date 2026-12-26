@@ -23,6 +23,8 @@ pub mod model;
 pub mod passkeys;
 pub mod options_view;
 pub mod paper;
+pub mod results;
+pub mod runs;
 pub mod server;
 pub mod session;
 pub mod settings;

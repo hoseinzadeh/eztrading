@@ -34,13 +34,14 @@ machine OnEnter {
                 static trips = 0;
                 trips = trips + 1;
                 entry = Tickers[sym].close;
-                held = account.buy(sym, 10).shares;
+                held = account.buy(sym, 10, "dip").shares;
                 waited = 0;
                 printf("trip %d: bought at %.2f, held %.0f", trips, entry, held);
             }
             waited = waited + 1;
             if Tickers[sym] >= entry * 1.05 {
-                held = account.sell(sym, held).shares;
+                let why = "profit target";
+                held = account.sell(sym, held, why).shares;
                 printf("sold after %d wakes, held %.0f", waited, held);
             }
         }

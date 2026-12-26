@@ -87,11 +87,14 @@ pub struct Fill {
     pub fee: f64,
     #[serde(default)]
     pub slippage: f64,
+    /// The reason the strategy gave with the order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 impl From<&Trade> for Fill {
     fn from(t: &Trade) -> Self {
-        Fill { label: t.label.clone(), symbol: t.symbol.clone(), side: t.side.to_owned(), shares: t.shares, price: t.price, state: t.state.clone(), pnl: t.pnl, fee: t.fee, slippage: t.slippage }
+        Fill { label: t.label.clone(), symbol: t.symbol.clone(), side: t.side.to_owned(), shares: t.shares, price: t.price, state: t.state.clone(), pnl: t.pnl, fee: t.fee, slippage: t.slippage, reason: t.reason.clone() }
     }
 }
 
@@ -406,7 +409,7 @@ mod tests {
     }
 
     fn fill(pnl: Option<f64>) -> Fill {
-        Fill { label: "x".into(), symbol: "AAA".into(), side: if pnl.is_some() { "sell" } else { "buy" }.into(), shares: 1.0, price: 10.0, state: String::new(), pnl, fee: 0.0, slippage: 0.0 }
+        Fill { label: "x".into(), symbol: "AAA".into(), side: if pnl.is_some() { "sell" } else { "buy" }.into(), shares: 1.0, price: 10.0, state: String::new(), pnl, fee: 0.0, slippage: 0.0, reason: None }
     }
 
     #[test]

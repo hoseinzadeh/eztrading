@@ -231,7 +231,13 @@ pub struct Trade {
     pub fee: f64,
     /// What slippage cost on this fill, in money (it is in `price` already).
     pub slippage: f64,
+    /// Why, as the strategy gave it with the order: `account.sell(sym, n, "stop loss")`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
+
+/// The longest reason kept with an order, in characters.
+const MAX_REASON: usize = 100;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Timeline {
@@ -398,6 +404,7 @@ struct Origin {
     bar: usize,
     process: String,
     state: String,
+    reason: Option<String>,
 }
 
 /// Mutable simulation data that lives between steps (so a run can be paused,
@@ -421,6 +428,8 @@ struct State {
     working: Vec<String>,
     /// Where each of them was placed.
     placed_by: HashMap<String, Origin>,
+    /// The reason given with the order that is being placed or filled now.
+    reason: Option<String>,
     /// When market orders fill; none at a brokerage.
     fill: Option<bk::FillRule>,
     /// Orders that waited for the next open and then filled in part or not at all: how many, and what the first said.
@@ -861,21 +870,37 @@ impl<'a> Interp<'a> {
         stdlib::format_values(fmt, &args[1..]).replace("\\n", "").trim_end().to_owned()
     }
 
-    fn call_method(&mut self, target: Value, method: &str, args: Vec<Value>) -> R<Value> {
+    fn call_method(&mut self, target: Value, method: &str, mut args: Vec<Value>) -> R<Value> {
         if let Some(problem) = target.members().and_then(|k| k.problem(method, true)) {
             return self.err(problem);
         }
+        let n = args.len();
+        // Every call that places an order takes a reason as one more argument, a text.
+        let takes = match (&target, method) {
+            (Value::Account, "buy" | "sell" | "short" | "cover") => 2,
+            (Value::Account, "buy_limit" | "sell_limit" | "buy_stop" | "sell_stop") => 3,
+            (Value::Account, "buy_spread" | "sell_spread") => 4,
+            _ => return self.method(target, method, args),
+        };
+        let why = args.pop_if(|a| matches!(a, Value::Str(_)) && n == takes + 1);
+        self.st.reason = why.map(|w| w.show().trim().chars().take(MAX_REASON).collect::<String>()).filter(|w| !w.is_empty());
+        let r = self.method(target, method, args);
+        self.st.reason = None;
+        r
+    }
+
+    fn method(&mut self, target: Value, method: &str, args: Vec<Value>) -> R<Value> {
         match (&target, method) {
             (Value::Account, "buy" | "sell") => {
                 let [Value::Str(sym), qty] = &args[..] else {
-                    return self.err(format!("`account.{method}` takes (symbol, shares)"));
+                    return self.err(format!("`account.{method}` takes (symbol, shares), and a reason in quotes if you like"));
                 };
                 let qty = self.num(qty)?;
                 self.fill(method == "buy", sym, qty)
             }
             (Value::Account, "short" | "cover") => {
                 let [Value::Str(sym), qty] = &args[..] else {
-                    return self.err(format!("`account.{method}` takes (symbol, shares)"));
+                    return self.err(format!("`account.{method}` takes (symbol, shares), and a reason in quotes if you like"));
                 };
                 let qty = self.num(qty)?;
                 if method == "short" {
@@ -886,7 +911,7 @@ impl<'a> Interp<'a> {
             }
             (Value::Account, "buy_limit" | "sell_limit" | "buy_stop" | "sell_stop") => {
                 let [Value::Str(sym), qty, level] = &args[..] else {
-                    return self.err(format!("`account.{method}` takes (symbol, shares, price)"));
+                    return self.err(format!("`account.{method}` takes (symbol, shares, price), and a reason in quotes if you like"));
                 };
                 let (qty, level) = (self.num(qty)?, self.num(level)?);
                 self.resting(method.starts_with("buy"), sym, qty, level, method.ends_with("stop"))
@@ -904,7 +929,7 @@ impl<'a> Interp<'a> {
             }
             (Value::Account, "buy_spread" | "sell_spread") => {
                 let [Value::Str(a), Value::Str(b), qty, price] = &args[..] else {
-                    return self.err(format!("`account.{method}` takes (first contract, second contract, contracts, net price)"));
+                    return self.err(format!("`account.{method}` takes (first contract, second contract, contracts, net price), and a reason in quotes if you like"));
                 };
                 let (qty, price) = (self.num(qty)?, self.num(price)?);
                 self.spread(method == "buy_spread", a, b, qty, price)
@@ -1260,7 +1285,7 @@ impl<'a> Interp<'a> {
             // The trade belongs to the process that placed the order, whichever ran last.
             let now = origin.as_ref().map(|by| {
                 let set = |slot: &mut String, v: &str| std::mem::replace(slot, v.to_owned());
-                (set(&mut self.st.cur_process, &by.process), set(&mut self.st.cur_state, &by.state))
+                (set(&mut self.st.cur_process, &by.process), set(&mut self.st.cur_state, &by.state), std::mem::replace(&mut self.st.reason, by.reason.clone()))
             });
             if o.legs.is_empty() {
                 self.apply_fill(f);
@@ -1268,7 +1293,7 @@ impl<'a> Interp<'a> {
                 self.apply_leg_fills(&o.legs.clone(), f);
             }
             if let Some(now) = now {
-                (self.st.cur_process, self.st.cur_state) = now;
+                (self.st.cur_process, self.st.cur_state, self.st.reason) = now;
             }
         }
         if o.state.is_done() {
@@ -1286,7 +1311,7 @@ impl<'a> Interp<'a> {
             }
         } else if !self.st.working.contains(&o.id) {
             self.st.working.push(o.id.clone());
-            self.st.placed_by.insert(o.id.clone(), Origin { bar: self.st.bar, process: self.st.cur_process.clone(), state: self.st.cur_state.clone() });
+            self.st.placed_by.insert(o.id.clone(), Origin { bar: self.st.bar, process: self.st.cur_process.clone(), state: self.st.cur_state.clone(), reason: self.st.reason.clone() });
         }
         self.remember(o);
     }
@@ -1376,6 +1401,7 @@ impl<'a> Interp<'a> {
             pnl,
             fee: f.fee,
             slippage: f.slippage,
+            reason: self.st.reason.clone(),
         });
         self.st.fees_paid += f.fee;
         self.st.slippage_paid += f.slippage;
