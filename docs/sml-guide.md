@@ -160,7 +160,7 @@ page, the `check_strategy` tool and `--check` below) also finds misspelt fields 
 methods of a price, the account, a position or an order: `clsoe`: did you mean
 `close`? Neither finds a strategy that never trades, so **always run a test too**.
 
-A test is a list of daily prices and what should happen. This one belongs to the
+A test is a list of prices and what should happen. This one belongs to the
 strategy above. In a workspace it is saved beside it, as `NAME.test.json`:
 
 ```json
@@ -201,6 +201,44 @@ strategy above. In a workspace it is saved beside it, as `NAME.test.json`:
 
 Bars count from 0 and the test symbol is `TEST`. The buy is on bar 6 because the
 averages cross on bar 5 (rule 3).
+
+### Prices or whole bars
+
+`prices` are closing prices, one per bar. Each becomes a bar that **opens at the
+close before it** (the first opens at its own close), with the higher of the two
+as its high, the lower as its low and no volume. A bar lasts a day, from
+2024-01-01 on, unless the test has a `bar_size`. So nothing in between is
+tested: no high above both closes, no gap at the open, no time of day.
+
+Where that matters (limit and stop orders, indicators that read the high or low,
+short bars), give `bars` in place of `prices`:
+
+```json
+{
+  "tests": [
+    {
+      "name": "the last two minutes of the day",
+      "bar_size": "1min",
+      "bars": [
+        { "time": "2026-12-14T20:58:00Z", "open": 100, "high": 101, "low": 100, "close": 101 },
+        { "time": "2026-12-14T20:59:00Z", "open": 101, "high": 101, "low": 98.5, "close": 99, "volume": 1200 }
+      ],
+      "fee_bps": 1,
+      "slippage_bps": 5,
+      "expect": { "max_trades": 0 }
+    }
+  ]
+}
+```
+
+* `time` is when the bar starts, with its zone: `Z` for UTC or an offset such as
+  `2026-12-14T15:58:00-05:00`. Daily bars can use a date, `2026-12-14`.
+* `bar_size` is `30s`, `1min`, `5min`, `1h`, `1day` and so on, a day if left out.
+  Gaps between bars are fine (nights, weekends, a missing bar).
+* A test has either `prices` or `bars`. Bars that cannot be (a high below the
+  close, a time that is not later than the one before) are an error.
+* `fee_bps` and `slippage_bps` charge trading costs, in hundredths of a percent
+  of each order's value. Both are 0 if left out. Slippage moves the fill price.
 
 * **In [Strategy Studio](studio.md):** errors show as you type. **Run tests**
   runs the tests, and **Backtest** tries the strategy on real or made-up prices.

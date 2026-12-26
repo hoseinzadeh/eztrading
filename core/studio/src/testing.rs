@@ -13,9 +13,13 @@
 //!     }
 //! } ] }
 //! ```
+//!
+//! `prices` are closes. A test that needs highs, lows or real times gives `bars` instead.
 
+use crate::market::{self, Bar, Market};
 use crate::model::Strategy;
 use crate::sim::{self, Backtest, Config};
+use ezt_data::BarSize;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -31,7 +35,20 @@ pub struct TestCase {
     pub name: String,
     #[serde(default = "default_symbol", skip_serializing_if = "is_default_symbol")]
     pub symbol: String,
-    pub prices: Vec<f64>,
+    /// Close prices, one per bar. Each bar opens at the close before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prices: Option<Vec<f64>>,
+    /// Whole bars, in place of `prices`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bars: Option<Vec<TestBar>>,
+    /// Length of a bar; a day when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bar_size: Option<BarSize>,
+    /// Trading costs in basis points of an order's value, as in a backtest.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub fee_bps: f64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub slippage_bps: f64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub params: BTreeMap<String, serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -47,6 +64,19 @@ pub struct TestCase {
     pub expect: Expect,
 }
 
+/// One bar of a test. The time is when the bar starts.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct TestBar {
+    pub time: String,
+    pub open: f64,
+    pub high: f64,
+    pub low: f64,
+    pub close: f64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub volume: f64,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 pub struct AiAnswer {
     #[serde(rename = "match")]
@@ -60,6 +90,69 @@ fn default_symbol() -> String {
 
 fn is_default_symbol(s: &String) -> bool {
     s == "TEST"
+}
+
+fn is_zero(n: &f64) -> bool {
+    *n == 0.0
+}
+
+impl TestCase {
+    /// The prices the test runs on.
+    fn market(&self) -> Result<Market, String> {
+        let bar_secs = self.bar_size.map_or(86_400.0, |b| b.secs() as f64);
+        match (&self.prices, &self.bars) {
+            (Some(_), Some(_)) => Err("give either `prices` or `bars`, not both".into()),
+            (None, None) => Err("it has no prices; give `prices` (closes) or `bars` (time, open, high, low, close)".into()),
+            (Some(p), None) => Ok(sim::market_from_closes(&self.symbol, p, bar_secs)),
+            (None, Some(b)) => Ok(Market::single(&self.symbol, test_bars(b, bar_secs)?, bar_secs)),
+        }
+    }
+}
+
+/// Checks the bars of a test: possible prices, in time order, no closer than the bar size.
+fn test_bars(bars: &[TestBar], bar_secs: f64) -> Result<Vec<Bar>, String> {
+    if bars.is_empty() {
+        return Err("`bars` is empty".into());
+    }
+    let mut out: Vec<Bar> = Vec::with_capacity(bars.len());
+    let mut before = None;
+    for (i, b) in bars.iter().enumerate() {
+        let (secs, label) = market::parse_time(&b.time).map_err(|e| format!("bar {i}: {e}"))?;
+        if label.len() == 10 && bar_secs < 86_400.0 {
+            return Err(format!("bar {i}: `{}` has no time of day, which bars shorter than a day need", b.time));
+        }
+        for (what, v) in [("open", b.open), ("high", b.high), ("low", b.low), ("close", b.close)] {
+            if !(v.is_finite() && v > 0.0) {
+                return Err(format!("bar {i}: {what} {v} is not a price above 0"));
+            }
+        }
+        if !(b.volume.is_finite() && b.volume >= 0.0) {
+            return Err(format!("bar {i}: volume {} is below 0", b.volume));
+        }
+        if b.high < b.low {
+            return Err(format!("bar {i}: high {} is below low {}", b.high, b.low));
+        }
+        for (what, v) in [("open", b.open), ("close", b.close)] {
+            if v > b.high {
+                return Err(format!("bar {i}: high {} is below {what} {v}", b.high));
+            }
+            if v < b.low {
+                return Err(format!("bar {i}: low {} is above {what} {v}", b.low));
+            }
+        }
+        if let Some(earlier) = before {
+            if secs <= earlier {
+                return Err(format!("bar {i}: its time {} is not after bar {} ({})", b.time, i - 1, bars[i - 1].time));
+            }
+            // Days of 23 hours and months of 28 days are shorter than their size says.
+            if ((secs - earlier) as f64) < bar_secs * 0.9 {
+                return Err(format!("bar {i}: it starts {} seconds after bar {}, but `bar_size` says a bar lasts {bar_secs} seconds", secs - earlier, i - 1));
+            }
+        }
+        before = Some(secs);
+        out.push(Bar { label, open: b.open, high: b.high, low: b.low, close: b.close, volume: b.volume });
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
@@ -124,6 +217,9 @@ pub fn parse_tests_limited(text: &str, max_tests: usize) -> Result<TestFile, Str
     if file.tests.len() > max_tests {
         return Err(format!("at most {max_tests} tests are supported"));
     }
+    for t in &file.tests {
+        t.market().map_err(|e| format!("test `{}`: {e}", t.name))?;
+    }
     Ok(file)
 }
 
@@ -132,15 +228,19 @@ pub fn run_tests(strategy: &Strategy, file: &TestFile) -> Vec<TestResult> {
 }
 
 fn run_one(strategy: &Strategy, t: &TestCase) -> TestResult {
-    let market = sim::market_from_closes(&t.symbol, &t.prices, 86_400.0);
-    let cfg = Config { machine: t.machine.clone(), params: t.params.clone(), options: t.options.clone().unwrap_or_default(), ..Default::default() };
+    let failed = |error: String| TestResult { name: t.name.clone(), passed: false, failures: vec![], error: Some(error), trades: 0 };
+    let market = match t.market() {
+        Ok(m) => m,
+        Err(e) => return failed(e),
+    };
+    let cfg = Config { machine: t.machine.clone(), params: t.params.clone(), fee_bps: t.fee_bps, slippage_bps: t.slippage_bps, options: t.options.clone().unwrap_or_default(), ..Default::default() };
     let ai: Option<Box<dyn ezt_inference::Inference>> = if t.ai_answers.is_empty() {
         None
     } else {
         Some(Box::new(ezt_inference::runtime::Scripted { rules: t.ai_answers.iter().map(|a| (a.matches.clone(), a.answer.clone())).collect(), asked: vec![] }))
     };
     match sim::backtest_with_ai(strategy, &market, &cfg, ai) {
-        Err(e) => TestResult { name: t.name.clone(), passed: false, failures: vec![], error: Some(e.to_string()), trades: 0 },
+        Err(e) => failed(e.to_string()),
         Ok(b) => {
             let failures = check(&t.expect, &b);
             TestResult { name: t.name.clone(), passed: failures.is_empty(), failures, error: None, trades: b.trades.len() }
@@ -230,7 +330,11 @@ pub fn golden(name: &str, symbol: &str, prices: Vec<f64>, params: BTreeMap<Strin
     TestCase {
         name: name.to_owned(),
         symbol: symbol.to_owned(),
-        prices,
+        prices: Some(prices),
+        bars: None,
+        bar_size: None,
+        fee_bps: 0.0,
+        slippage_bps: 0.0,
         params,
         machine,
         options: None,
@@ -269,7 +373,11 @@ mod tests {
         assert_eq!(problems, Vec::<String>::new());
         let results = run_tests(&strategy, &parse_tests(block("```json\n{")).unwrap());
         assert_eq!(results.len(), 3);
-        for r in results {
+        // The second example gives whole bars.
+        let after = &guide[guide.find("### Prices or whole bars").unwrap()..];
+        let from = after.find("```json\n").unwrap() + 8;
+        let bars = parse_tests(&after[from..from + after[from..].find("```").unwrap()]).unwrap();
+        for r in results.into_iter().chain(run_tests(&strategy, &bars)) {
             assert!(r.passed, "{}: {:?} {:?}", r.name, r.error, r.failures);
         }
     }
@@ -324,7 +432,81 @@ mod tests {
     fn rejects_malformed_files() {
         assert!(parse_tests("not json").unwrap_err().starts_with("invalid test file"));
         assert!(parse_tests(r#"{"tests": []}"#).unwrap_err().contains("no tests"));
-        assert!(parse_tests(r#"{"tests": [{"name": "x"}]}"#).is_err()); // prices required
+        let e = parse_tests(r#"{"tests": [{"name": "x"}]}"#).unwrap_err();
+        assert!(e.contains("test `x`") && e.contains("no prices"), "{e}");
+        let e = parse_tests(r#"{"tests": [{"name": "x", "prices": [1], "bars": []}]}"#).unwrap_err();
+        assert!(e.contains("not both"), "{e}");
+    }
+
+    /// A test file with one test on these minute bars: (time of day, open, high, low, close).
+    fn on_bars(bars: &[(&str, f64, f64, f64, f64)], rest: &str) -> String {
+        let bars: Vec<_> = bars.iter().map(|(t, o, h, l, c)| serde_json::json!({ "time": format!("2026-12-14T{t}Z"), "open": o, "high": h, "low": l, "close": c })).collect();
+        format!(r#"{{ "tests": [ {{ "name": "minutes", "bar_size": "1min", "bars": {}{rest} }} ] }}"#, serde_json::to_string(&bars).unwrap())
+    }
+
+    #[test]
+    fn a_test_can_give_whole_bars() {
+        // The high and the low reach the limit orders, the closes never do.
+        let src = "machine M { param sym: Symbol; param account: Account = SandBox; init { launch (p, IN); }
+            process p { listen Tickers[sym];
+              state IN: goto OUT { account.buy_limit(sym, 10, 99); }
+              state OUT: goto DONE { account.sell_limit(sym, 10, 104); printf(\"%s %s %s\", Tickers[sym].open, Tickers[sym].high, Tickers[sym].low); }
+              state DONE: goto DONE { } } }";
+        let json = on_bars(
+            &[("20:57:00", 100.0, 101.0, 100.0, 101.0), ("20:58:00", 101.0, 101.0, 98.5, 100.0), ("20:59:00", 100.0, 105.0, 100.0, 101.0)],
+            r#", "expect": { "trades": [ { "bar": 1, "side": "buy", "price": 99 }, { "bar": 2, "side": "sell", "price": 104 } ], "final_shares": 0 }"#,
+        );
+        let file = parse_tests(&json).unwrap();
+        let r = run_tests(&parse(src).unwrap(), &file);
+        assert!(r[0].passed, "{:?}", r[0]);
+        assert_eq!(parse_tests(&serde_json::to_string(&file).unwrap()).unwrap(), file);
+        let m = file.tests[0].market().unwrap();
+        assert_eq!((m.bar_secs, m.series["TEST"][2].label.as_str()), (60.0, "2026-12-14T20:59:00Z"));
+    }
+
+    #[test]
+    fn impossible_bars_are_rejected() {
+        let good = ("20:59:00", 100.0, 101.0, 99.0, 100.0);
+        assert!(parse_tests(&on_bars(&[good], "")).is_ok());
+        for (bars, why) in [
+            (vec![("20:59:00", 100.0, 99.0, 98.0, 98.0)], "high 99 is below open 100"),
+            (vec![("20:59:00", 100.0, 100.0, 99.0, 101.0)], "high 100 is below close 101"),
+            (vec![("20:59:00", 100.0, 101.0, 100.5, 101.0)], "low 100.5 is above open 100"),
+            (vec![("20:59:00", 100.0, 99.0, 101.0, 100.0)], "high 99 is below low 101"),
+            (vec![("20:59:00", 0.0, 101.0, 0.0, 100.0)], "open 0 is not a price"),
+            (vec![good, good], "is not after bar 0"),
+            (vec![good, ("20:58:00", 100.0, 101.0, 99.0, 100.0)], "is not after bar 0"),
+            (vec![good, ("20:59:30", 100.0, 101.0, 99.0, 100.0)], "30 seconds after bar 0"),
+            (vec![("later", 100.0, 101.0, 99.0, 100.0)], "is not a time"),
+            (vec![], "`bars` is empty"),
+        ] {
+            let e = parse_tests(&on_bars(&bars, "")).unwrap_err();
+            assert!(e.contains("test `minutes`") && e.contains(why), "{e}");
+        }
+        // Minute bars need a time of day, and a misspelt field is not skipped over.
+        let e = parse_tests(r#"{"tests":[{"name":"d","bar_size":"1min","bars":[{"time":"2026-12-14","open":1,"high":1,"low":1,"close":1}]}]}"#).unwrap_err();
+        assert!(e.contains("no time of day"), "{e}");
+        assert!(parse_tests(r#"{"tests":[{"name":"d","bars":[{"time":"2026-12-14","open":1,"hihg":1,"low":1,"close":1}]}]}"#).is_err());
+        // Without a bar size they are days, and a gap (a weekend, a holiday) is fine.
+        let days = r#"{"tests":[{"name":"d","bars":[{"time":"2026-12-11","open":1,"high":1,"low":1,"close":1},{"time":"2026-12-14","open":1,"high":1,"low":1,"close":1}]}]}"#;
+        assert_eq!(parse_tests(days).unwrap().tests[0].market().unwrap().bar_secs, 86_400.0);
+    }
+
+    #[test]
+    fn a_test_can_charge_fees_and_slippage() {
+        let with = |costs: &str| run(&GOOD.replace("\"params\"", &format!("{costs} \"params\"")));
+        assert!(with("")[0].passed);
+        // Slippage moves the buy from 9.5 to 9.595; a fee leaves the price and lowers the equity.
+        let r = with(r#""slippage_bps": 100,"#);
+        assert!(r[0].failures.iter().any(|f| f.contains("expected price 9.5 but got 9.595")), "{:?}", r[0]);
+        let costs = |fee: f64| {
+            let mut file = parse_tests(GOOD).unwrap();
+            file.tests[0].fee_bps = fee;
+            file.tests[0].expect = Expect { final_equity_at_least: Some(1e9), ..Default::default() };
+            run_tests(&parse(THRESHOLD).unwrap(), &file)[0].failures[0].clone()
+        };
+        assert_ne!(costs(0.0), costs(50.0));
+        assert!(with(r#""fee_bps": -1,"#)[0].error.as_deref().unwrap().contains("fee_bps"));
     }
 
     #[test]

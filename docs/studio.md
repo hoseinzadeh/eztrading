@@ -215,7 +215,10 @@ The **Tests** tab edits `name.test.json`, the tests of `name.sm`:
 
 | Field | Meaning |
 | --- | --- |
-| `prices` | Close prices, one per daily bar, for the symbol `TEST` (or `symbol`) |
+| `prices` | Close prices, one per bar, for the symbol `TEST` (or `symbol`). Each bar opens at the close before it |
+| `bars` | Whole bars in place of `prices`: `{ "time", "open", "high", "low", "close" }` and optionally `volume` ([more](sml-guide.md#prices-or-whole-bars)) |
+| `bar_size` | Length of a bar, such as `1min` (a day when left out) |
+| `fee_bps`, `slippage_bps` | Trading costs in basis points of an order's value (0 when left out) |
 | `params`, `machine` | Parameter overrides; which machine when the file has several |
 | `expect.trades` | The exact sequence of fills; only the fields you give (`bar`, `side`, `shares`, `price`) are compared |
 | `expect.min_trades`, `max_trades` | Bounds on the number of fills |
