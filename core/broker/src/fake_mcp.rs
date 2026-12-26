@@ -181,7 +181,7 @@ impl State {
         format!("{what}-{:04}-stand-in", self.counter)
     }
     fn tokens(&mut self) -> (String, String) {
-        let (a, r) = (self.new_id("access"), self.new_id("refresh"));
+        let (a, r) = (self.new_id("tok-access"), self.new_id("tok-refresh"));
         self.access.insert(a.clone());
         self.refresh.insert(r.clone());
         (a, r)

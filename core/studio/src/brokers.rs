@@ -480,12 +480,6 @@ impl Brokers {
         self.reader.sign_ins.finish(a, &|name| self.spec(name).map(|s| s.base_url()))
     }
 
-    /// Forgets the sign-in of a connection.
-    pub fn sign_out(&self, name: &str) -> Result<(), String> {
-        self.load(name)?;
-        self.reader.sign_ins.forget(name)
-    }
-
     pub fn kill_switch(&self) -> KillSwitch {
         self.kill.clone()
     }
@@ -874,6 +868,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::config_store::MemoryConfig;
     use ezt_broker::fake::{FakeServer, Flavor};
+    use ezt_broker::fake_mcp::FakeMcp;
 
     /// An import file from `examples/brokers/` (`alpaca.json`, `tradier.json`, ...).
     pub(crate) fn example(file: &str) -> Value {
@@ -926,6 +921,140 @@ pub(crate) mod tests {
         let r = b.import(&[example_record("alpaca.json", "alpaca"), example_record("tradier.json", "tradier"), c]);
         assert!(r.errors.is_empty(), "{r:?}");
         (dir, b)
+    }
+
+    /// The Robinhood example at a stand-in: a connection `robinhood`, not signed in.
+    pub(crate) fn robinhood_at(dir: &Path, server: &FakeMcp) -> Brokers {
+        let b = reopen(dir, false, Arc::new(|_| None));
+        let mut m = example_mapping("robinhood");
+        m["environments"]["paper"] = json!({ "base_url": server.url() });
+        b.save_mapping(&m).unwrap();
+        b.save_connection(&json!({ "name": "robinhood", "type": "robinhood", "values": { "environment": "paper", "credentials.account": "ACC1" } })).unwrap();
+        b
+    }
+
+    const BACK: &str = "http://localhost:8787/broker-sign-in";
+
+    /// Does what the browser does: opens the address and reads where it is sent back to.
+    pub(crate) fn browse(open: &str) -> Answer {
+        let http = reqwest::blocking::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+        let r = http.get(open).send().unwrap();
+        let to = r.headers()["location"].to_str().unwrap().to_owned();
+        assert!(to.starts_with(BACK), "{to}");
+        let q: Map<String, Value> = reqwest::Url::parse(&to).unwrap().query_pairs().map(|(k, v)| (k.into_owned(), Value::String(v.into_owned()))).collect();
+        serde_json::from_value(q.into()).unwrap()
+    }
+
+    #[test]
+    fn a_browser_sign_in_opens_a_brokerage_and_lasts() {
+        let server = FakeMcp::start("ACC1", 5_000.0);
+        let dir = tempfile::tempdir().unwrap();
+        let b = robinhood_at(dir.path(), &server);
+        let info = |b: &Brokers| b.list().remove(0);
+        assert_eq!((info(&b).ready, info(&b).signed_in), (false, Some(false)));
+        assert!(info(&b).missing[0].contains("not signed in"), "{:?}", info(&b));
+        let steps = b.test("robinhood", None);
+        assert!(!steps.last().unwrap().ok && steps.last().unwrap().detail.contains("sign in to `robinhood` in Settings"), "{steps:?}");
+
+        let open = b.sign_in("robinhood", BACK).unwrap();
+        for part in ["response_type=code", "code_challenge_method=S256", "resource=http", "scope=trade", "state="] {
+            assert!(open.contains(part), "{open}");
+        }
+        let a = browse(&open);
+        assert_eq!(b.finish_sign_in(&a).unwrap(), "robinhood");
+        // The same answer a second time is worth nothing.
+        assert!(b.finish_sign_in(&a).unwrap_err().contains("under way"));
+        assert_eq!((info(&b).ready, info(&b).signed_in), (true, Some(true)));
+        let steps = b.test("robinhood", None);
+        assert!(steps.iter().all(|s| s.ok) && steps[1].detail.contains("all 6 that are used fit"), "{steps:?}");
+
+        // Nothing it gave is shown or exported.
+        for text in [b.settings.view().to_string(), b.settings.export().to_string(), b.settings("robinhood").unwrap().to_string(), format!("{:?}", b.list())] {
+            assert!(!text.contains("tok-access") && !text.contains("tok-refresh"), "{text}");
+        }
+        // It is renewed when it runs out, for every connection in use and after a restart.
+        let (mut one, mut two) = (b.connect("robinhood").unwrap(), b.connect("robinhood").unwrap());
+        for _ in 0..3 {
+            server.expire();
+            assert_eq!(one.account().unwrap().cash, 5_000.0);
+            assert_eq!(two.account().unwrap().cash, 5_000.0);
+        }
+        server.expire();
+        let again = reopen(dir.path(), false, Arc::new(|_| None));
+        assert!(again.connect("robinhood").unwrap().account().is_ok());
+        // Taken back at the brokerage: it says what to do.
+        server.revoke();
+        let e = again.connect("robinhood").unwrap().account().unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Auth);
+        assert!(e.message.contains("sign in to `robinhood` in Settings"), "{e}");
+    }
+
+    #[test]
+    fn many_at_once_renew_a_sign_in_once() {
+        let server = FakeMcp::start("ACC1", 5_000.0);
+        let dir = tempfile::tempdir().unwrap();
+        let b = robinhood_at(dir.path(), &server);
+        b.finish_sign_in(&browse(&b.sign_in("robinhood", BACK).unwrap())).unwrap();
+        server.expire();
+        let all: Vec<_> = (0..8).map(|_| b.connect("robinhood").unwrap()).map(|mut c| std::thread::spawn(move || c.account().map(|a| a.cash))).collect();
+        for t in all {
+            assert_eq!(t.join().unwrap().unwrap(), 5_000.0);
+        }
+    }
+
+    #[test]
+    fn a_sign_in_belongs_to_its_connection_and_server() {
+        let (server, other) = (FakeMcp::start("ACC1", 1.0), FakeMcp::start("ACC1", 2.0));
+        let dir = tempfile::tempdir().unwrap();
+        let b = robinhood_at(dir.path(), &server);
+        // It cannot be written by hand or imported.
+        let e = b.save_connection(&json!({ "name": "robinhood", "type": "robinhood", "values": { "sign_in": "{}" } })).unwrap_err();
+        assert!(e.contains("press its Sign in button"), "{e}");
+        assert!(b.sign_in("nope", BACK).is_err());
+        // One begun elsewhere, or with a made-up state, is not finished here.
+        let dir2 = tempfile::tempdir().unwrap();
+        let theirs = robinhood_at(dir2.path(), &server);
+        let a = browse(&theirs.sign_in("robinhood", BACK).unwrap());
+        assert!(b.finish_sign_in(&a).unwrap_err().contains("another account"));
+        // An answer from another sign-in server is not used.
+        let mut a = browse(&b.sign_in("robinhood", BACK).unwrap());
+        a.iss = Some("https://evil.example".into());
+        assert!(b.finish_sign_in(&a).unwrap_err().contains("another sign-in server"));
+        // Only the newest one of a connection counts.
+        let first = browse(&b.sign_in("robinhood", BACK).unwrap());
+        let second = browse(&b.sign_in("robinhood", BACK).unwrap());
+        assert!(b.finish_sign_in(&first).is_err());
+        b.finish_sign_in(&second).unwrap();
+        // The mapping now points somewhere else: what the first server gave never goes there.
+        let mut m = example_mapping("robinhood");
+        m["environments"]["paper"] = json!({ "base_url": other.url() });
+        b.save_mapping(&m).unwrap();
+        assert_eq!(b.list()[0].signed_in, Some(false));
+        assert!(b.connect("robinhood").unwrap().account().unwrap_err().message.contains("not signed in"));
+        // Cleared like any other credential.
+        b.settings.update_connection(SECTION, "robinhood", None, None, &Map::from_iter([(SIGN_IN.to_owned(), Value::Null)])).unwrap();
+        assert!(b.settings.connection(SECTION, "robinhood").unwrap().values.get(SIGN_IN).map_or(true, Value::is_null));
+    }
+
+    #[test]
+    fn a_sign_in_that_fails_says_why() {
+        let server = FakeMcp::start("ACC1", 1.0);
+        let dir = tempfile::tempdir().unwrap();
+        let b = robinhood_at(dir.path(), &server);
+        server.refuse_sign_in(true);
+        let a = browse(&b.sign_in("robinhood", BACK).unwrap());
+        assert!(b.finish_sign_in(&a).unwrap_err().contains("access was not given"));
+        server.refuse_sign_in(false);
+        // A brokerage that only sends people back to their own computer.
+        server.only_local();
+        assert!(b.sign_in("robinhood", BACK).is_ok());
+        let e = b.sign_in("robinhood", "https://studio.example/broker-sign-in").unwrap_err();
+        assert!(e.contains("only addresses on this computer"), "{e}");
+        server.without_pkce();
+        assert!(b.sign_in("robinhood", BACK).unwrap_err().contains("PKCE"));
+        // A brokerage opened with a key has no such button.
+        b.import(&[example("tradier.json")]);
+        assert!(b.sign_in("tradier-sandbox", BACK).unwrap_err().contains("not opened with a sign-in"));
     }
 
     #[test]

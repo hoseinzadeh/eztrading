@@ -398,13 +398,6 @@ impl SignIns {
         Ok(p.connection)
     }
 
-    /// Forgets a connection's sign-in.
-    pub fn forget(&self, connection: &str) -> Result<(), String> {
-        let turn = self.turn(connection);
-        let _turn = lock(&turn);
-        self.save(connection, Value::Null)
-    }
-
     fn turn(&self, connection: &str) -> Arc<Mutex<()>> {
         lock(&self.renewing).entry(connection.to_owned()).or_default().clone()
     }
@@ -438,6 +431,10 @@ impl TokenSource for Source {
             Ok(()) => {}
             Err(Failed::Refused(_)) => return Err(ended("the brokerage no longer accepts the sign-in")),
             Err(Failed::Lost(t)) => return Err(BrokerError::unavailable(t)),
+        }
+        // It may have been cleared, or made anew, while the server was answering.
+        if self.all.kept(&self.connection, &self.server).and_then(|x| x.refresh).as_deref() != Some(refresh.as_str()) {
+            return Err(BrokerError::unavailable("the sign-in was changed in Settings just now"));
         }
         let text = serde_json::to_string(&k).map_err(|e| BrokerError::unavailable(e.to_string()))?;
         self.all.save(&self.connection, text.into()).map_err(|e| BrokerError::unavailable(format!("the renewed sign-in could not be saved: {e}")))?;

@@ -32,6 +32,7 @@ const ENTRIES: &[Entry] = &[
     entry!("ollama", "connections/ollama.json"),
     entry!("tradier", "brokers/tradier.json"),
     entry!("alpaca", "brokers/alpaca.json"),
+    entry!("robinhood", "brokers/robinhood.json"),
     entry!("postgresql", "connections/postgresql.json"),
     entry!("mysql", "connections/mysql.json"),
     entry!("mariadb", "connections/mariadb.json"),
@@ -135,13 +136,20 @@ mod tests {
     }
 
     #[test]
-    fn every_broker_setup_starts_on_paper_money() {
+    fn every_broker_setup_starts_on_paper_money_or_says_it_cannot() {
         for e in entries().iter().filter(|e| e["group"] == "broker") {
             let (mapping, account) = (records(e, "broker_mapping"), records(e, "brokers"));
             assert_eq!((mapping.len(), account.len()), (1, 1), "{}", e["id"]);
             let m = ezt_broker::mapping::Mapping::parse(&mapping[0]["body"]).unwrap();
             assert_eq!(account[0]["body"]["type"], m.api.as_str());
-            assert_eq!(account[0]["body"]["values"]["environment"], "paper");
+            let values = &account[0]["body"]["values"];
+            if m.env(ezt_broker::Environment::Paper).is_some() {
+                assert_eq!(values["environment"], "paper");
+            } else {
+                // Real money: the button says so, and the limits a live account needs are there.
+                assert!(e["about"].as_str().unwrap().contains("real money"), "{}", e["id"]);
+                assert!(values["limits.max_order_value"].is_number() && values["limits.max_position_value"].is_number(), "{}", e["id"]);
+            }
             let schema = ezt_broker::mapping::settings_schema(std::slice::from_ref(&m)).to_string();
             for f in e["fields"].as_array().unwrap() {
                 assert!(schema.contains(&format!("\"{}\"", f.as_str().unwrap())), "{}: no field {f}", e["id"]);

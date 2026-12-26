@@ -44,7 +44,7 @@ function el(tag, props, ...children) {
 async function api(method, path, body) {
   const headers = body === undefined ? {} : { 'Content-Type': 'application/json' };
   // A Studio that listens beyond loopback can require a token to change settings.
-  const guarded = (path.startsWith('/api/settings') && (method !== 'GET' || path === '/api/settings/export')) || (path.startsWith('/api/inference/') && method !== 'GET');
+  const guarded = (path.startsWith('/api/settings') && (method !== 'GET' || path === '/api/settings/export')) || (/^\/api\/(inference|brokers)\//.test(path) && method !== 'GET');
   const token = guarded ? sessionStorage.getItem('ezt-settings-token') : null;
   if (token) headers['X-Settings-Token'] = token;
   const res = await fetch(path, {
@@ -1391,7 +1391,11 @@ function settingsInput(f, view, opts = {}) {
   const current = view && 'value' in view ? view.value : f.default;
   let input;
   let cleared = false;
-  if (f.kind === 'bool') {
+  if (isSignIn(f)) {
+    // Nothing to type: the brokerage gives it, after a sign-in in the browser.
+    input = el('input', { type: 'hidden', id });
+    if (!(view && view.set)) wrap.append(el('span', { className: 'muted', textContent: 'Save first, then press Sign in next to the connection.' }));
+  } else if (f.kind === 'bool') {
     input = el('input', { type: 'checkbox', id, checked: !!current });
   } else if (f.kind === 'select') {
     input = el('select', { id });
@@ -1419,7 +1423,7 @@ function settingsInput(f, view, opts = {}) {
   input.disabled = !editable;
   wrap.append(input);
   if (f.kind === 'secret' && view) {
-    if (view.set) wrap.append(el('span', { className: 'badge set', textContent: view.env ? 'from ${' + view.env + '}' : 'set' }));
+    if (view.set) wrap.append(el('span', { className: 'badge set', textContent: view.env ? 'from ${' + view.env + '}' : isSignIn(f) ? 'signed in' : 'set' }));
     if (view.set && editable && view.source !== 'default' && !String(view.source).startsWith('environment')) {
       const clear = el('button', { type: 'button', className: 'linkish', textContent: 'Clear' });
       clear.addEventListener('click', () => { cleared = !cleared; clear.textContent = cleared ? 'Will be cleared (undo)' : 'Clear'; input.disabled = cleared; });
@@ -1463,7 +1467,7 @@ function settingsInput(f, view, opts = {}) {
   const label = el('label', { className: 'fl', htmlFor: id, textContent: f.label });
   if (f.required) label.append(el('span', { className: 'req', textContent: ' *' }));
   row.append(label, wrap);
-  const told = (f.help || '').includes('${');
+  const told = isSignIn(f) || (f.help || '').includes('${');
   const help = [f.help, f.env ? `Environment variable: ${f.env}` : '', f.kind === 'secret' && !told ? 'You can also type ${NAME} to read it from an environment variable.' : '']
     .filter(Boolean).map((t, i, all) => (i < all.length - 1 && !/[.!?]$/.test(t) ? t + '.' : t)).join(' ');
   if (help) row.append(el('div', { className: 'fh', textContent: help }));
@@ -1731,6 +1735,13 @@ function renderConnectionSection(s, body) {
         });
         head.append(test);
       }
+      const way = t && t.fields.find(isSignIn);
+      if (way) {
+        const done = (c.values[way.key] || {}).set;
+        const go = el('button', { type: 'button', className: done ? 'btn' : 'btn primary', textContent: done ? 'Sign in again' : 'Sign in', title: `Opens ${t.label}'s own sign-in page in a new tab` });
+        go.addEventListener('click', () => brokerSignIn(c.name, steps, go));
+        head.append(go);
+      }
       const edit = el('button', { type: 'button', className: 'btn', textContent: 'Edit' });
       edit.addEventListener('click', () => openConnection(s, c));
       const remove = el('button', { type: 'button', className: 'btn danger', textContent: 'Remove' });
@@ -1741,7 +1752,8 @@ function renderConnectionSection(s, body) {
     for (const f of (t ? t.fields : [])) {
       const v = c.values[f.key];
       if (!v) continue;
-      if (f.kind === 'secret') summary.push(`${f.label}: ${v.set ? (v.env ? 'from ${' + v.env + '}' : 'set') : 'not set'}`);
+      if (isSignIn(f)) summary.push(v.set ? 'Signed in' : 'Not signed in yet');
+      else if (f.kind === 'secret') summary.push(`${f.label}: ${v.set ? (v.env ? 'from ${' + v.env + '}' : 'set') : 'not set'}`);
       else if (['url', 'address', 'text', 'select', 'path'].includes(f.kind) && v.value != null && v.value !== '') summary.push(`${f.label}: ${v.value}`);
     }
     li.append(head);
@@ -1754,6 +1766,40 @@ function renderConnectionSection(s, body) {
   if (settingsUi.data.editable && !full) serviceButtons(s, body);
 }
 
+// A credential that a sign-in at the brokerage gives, and nobody types.
+function isSignIn(f) {
+  return f.key === 'sign_in' && f.kind === 'secret';
+}
+
+// Opens the brokerage's own sign-in page in a new tab. The page it comes back to
+// (/broker-sign-in) finishes the sign-in and tells this one.
+async function brokerSignIn(name, steps, button) {
+  const tell = (cls, ...what) => { steps.textContent = ''; steps.append(el('li', { className: cls }, ...what)); };
+  // Opened now, while the click counts, or the browser blocks it.
+  const tab = window.open('', '_blank');
+  if (tab) tab.opener = null;
+  button.disabled = true;
+  tell('muted', 'Asking the brokerage where to sign in…');
+  try {
+    const { open } = await api('POST', `/api/brokers/connections/${encodeURIComponent(name)}/sign-in`, {});
+    if (!/^https?:\/\//.test(open)) throw new Error('the brokerage gave no page to open');
+    if (tab) tab.location.replace(open);
+    tell('muted', tab ? 'Finish the sign-in in the new tab. ' : 'Your browser blocked the new tab. ', el('a', { href: open, target: '_blank', rel: 'noopener noreferrer', textContent: 'Open the sign-in page' }));
+  } catch (e) {
+    if (tab) tab.close();
+    tell('no', e.message);
+  } finally { button.disabled = false; }
+}
+
+// Back from a sign-in in another tab: show the connection as it is now.
+async function brokerSignedIn(told) {
+  if (told.connection) say(`Signed in to ${told.connection}. Press Test to check it.`, 'ok');
+  else say('The brokerage sign-in did not work: ' + told.error, 'err');
+  refreshBrokers().catch(() => {});
+  if (told.connection && !$('settings-view').hidden && $('conn-modal').hidden && settingsUi.section === 'brokers') await openSettings('brokers');
+}
+if (typeof BroadcastChannel === 'function') new BroadcastChannel('eztrading-broker-sign-in').addEventListener('message', (ev) => brokerSignedIn(ev.data || {}));
+
 // The one-click services of a section, and the two other ways to add a connection.
 function serviceButtons(s, body) {
   const group = { brokers: 'broker', database: 'database' }[s.id];
@@ -1761,7 +1807,7 @@ function serviceButtons(s, body) {
   const known = !!group && gallery.entries.length > 0;
   if (known) {
     body.append(el('h3', { textContent: list.length ? 'Add another' : group === 'broker' ? 'Pick your broker' : 'Pick your database' }), galleryButtons(group));
-    if (group === 'broker') body.append(el('p', { className: 'hint', textContent: 'These two connect with an API key. Robinhood, Interactive Brokers and others need a sign-in in the browser, which Studio does not support yet.' }));
+    if (group === 'broker') body.append(el('p', { className: 'hint', textContent: 'Tradier and Alpaca connect with an API key and offer practice money. Robinhood has no practice mode: it opens with a sign-in in your browser and trades real money only.' }));
   }
   const row = el('div', { className: 'row other-ways' });
   if (known) row.append(el('span', { className: 'muted', textContent: 'Something else?' }));

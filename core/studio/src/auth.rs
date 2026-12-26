@@ -144,11 +144,7 @@ impl Auth {
         if !set.trim().is_empty() {
             return set.trim().trim_end_matches('/').to_owned();
         }
-        // The Host header, which the gate checked, and not X-Forwarded-Host, which a client can
-        // set to send someone a link to another site.
-        let host = req.headers().get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("localhost");
-        let scheme = if req.connection_info().scheme() == "https" { "https" } else { "http" };
-        format!("{scheme}://{host}")
+        address_of(req)
     }
 
     /// Sends an account email in the background, so that the reply takes as long whoever it is
@@ -166,6 +162,15 @@ impl Auth {
             }
         });
     }
+}
+
+/// The address of this Studio as the browser used it for `req`.
+pub(crate) fn address_of(req: &HttpRequest) -> String {
+    // The Host header, which was checked before any handler runs, and not X-Forwarded-Host, which a
+    // client can set to send someone a link to another site.
+    let host = req.headers().get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("localhost");
+    let scheme = if req.connection_info().scheme() == "https" { "https" } else { "http" };
+    format!("{scheme}://{host}")
 }
 
 /// Whether a request was made to this computer by its own name (`localhost`, 127.0.0.1 or ::1).
@@ -196,6 +201,10 @@ fn public(path: &str) -> bool {
             | "/login.js"
             | "/favicon.ico"
             | "/reset"
+            // A brokerage's sign-in page sends the browser here, without the session cookie: the
+            // page holds nothing, and what it asks for next does need the session.
+            | "/broker-sign-in"
+            | "/broker-sign-in.js"
             | "/api/auth/status"
             | "/api/auth/login"
             | "/api/auth/setup"
@@ -714,6 +723,14 @@ mod tests {
         assert_eq!(r["skipped"], json!(["database"]), "{r}");
         assert_eq!(call!(get, "/api/auth/users", Some(&bob), None).0, StatusCode::FORBIDDEN);
         assert_eq!(call!(delete, "/api/auth/users/ann", Some(&bob), None).0, StatusCode::FORBIDDEN);
+
+        // The page a brokerage sends the browser back to opens without a session (the cookie does
+        // not come along from another site); finishing the sign-in needs one.
+        assert!(call!(get, "/broker-sign-in?state=x&code=y", None, None).1.as_str().unwrap().contains("bs-title"));
+        assert_eq!(call!(get, "/broker-sign-in.js", None, None).0, StatusCode::OK);
+        assert_eq!(call!(post, "/api/brokers/sign-in", None, Some(json!({ "state": "x", "code": "y" }))).0, StatusCode::UNAUTHORIZED);
+        assert_eq!(call!(post, "/api/brokers/connections/x/sign-in", None, Some(json!({}))).0, StatusCode::UNAUTHORIZED);
+        assert_eq!(call!(post, "/api/brokers/sign-in", Some(&bob), Some(json!({ "state": "x", "code": "y" }))).0, StatusCode::BAD_REQUEST);
 
         // Signing out ends the session even if the cookie is kept.
         assert_eq!(call!(post, "/api/auth/logout", Some(&ann), None).0, StatusCode::OK);
