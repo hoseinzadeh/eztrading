@@ -29,4 +29,5 @@ pub mod sign_in;
 pub mod sim;
 pub mod syntax;
 pub mod testing;
+mod whole;
 pub mod workspace;

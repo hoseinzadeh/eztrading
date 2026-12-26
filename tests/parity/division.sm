@@ -1,0 +1,32 @@
+// Parity example: `/`, `%`, `floor` and `div`. Counts bars and splits the count into a day and
+// a bar of that day. Studio and the compiled engine must print the same lines.
+use std::*;
+
+fn per(a: float, b: float) -> float {
+    return a / b;
+}
+
+machine Division {
+    param sym: Symbol = "TEST" as "Symbol";
+    param bars_per_day: int = 3 as "Bars in one trading day";
+
+    init { launch (p, A); }
+
+    process p {
+        listen Tickers[sym];
+        let bar = -4;
+        state A: goto B on bar == 5 {
+            let day = div(bar, bars_per_day);
+            let into_day = bar - day * bars_per_day;
+            printf("bar %s: day %s, bar %s of it, floor %s, rest %s, quotient %.4f", bar, day, into_day,
+                floor(bar / bars_per_day), bar % bars_per_day, per(bar, bars_per_day));
+            bar += 1;
+        }
+        state B: goto C {
+            printf("%s %s %s %s %s", div(7, 2), div(-7, 2), div(7, -2), div(-7, -2), div(0, -5));
+            printf("%s %s %s %s", div(389, 390), div(6, 3), div(0.7, 0.1), div(7.5, 2));
+            printf("%s %s", div(Tickers[sym].close, 10), div(-1, 3));
+        }
+        state C: goto C { printf("%s", div(bar, 0)); }
+    }
+}

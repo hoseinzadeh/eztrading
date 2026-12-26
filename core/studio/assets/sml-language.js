@@ -105,6 +105,7 @@ function registerSml(monaco) {
                 item('rsi', 'relative strength index, 0 to 100', 'Tickers[${1:sym}].rsi(${2:14})'),
                 item('atr', 'average true range', 'Tickers[${1:sym}].atr(${2:14})'),
                 item('crosses_above', 'true on the bar where a rises above b', 'crosses_above(${1:Tickers[sym].sma(10)}, ${2:Tickers[sym].sma(30)})'),
+                item('div', 'whole-number division, rounded toward zero (/ keeps the fraction)', 'div(${1:a}, ${2:b})'),
                 item('Map', 'an empty map of text keys to values', 'let ${1:m} = Map();'),
                 item('AI.ask', 'ask AI a question; the fallback is used when AI cannot answer', 'AI.ask("${1:question}", "${2:fallback}")'),
                 item('AI.choose', 'ask AI to pick one of a list', 'AI.choose("${1:question}", {${2:"buy", "hold", "sell"}}, "${3:hold}")'),

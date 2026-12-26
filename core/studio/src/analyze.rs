@@ -12,6 +12,7 @@ pub fn analyze(s: &Strategy) -> Vec<Diagnostic> {
     if s.machines.is_empty() {
         out.push(Diagnostic::new(1, 1, Severity::Error, "no `machine` is defined"));
     }
+    crate::whole::divisions(s, &mut out);
     for m in &s.machines {
         machine(m, &mut out);
         calls(s, m, &mut out);
@@ -362,6 +363,84 @@ mod tests {
     #[test]
     fn shipped_example_is_clean() {
         assert_eq!(messages(include_str!("../../../examples/threshold.sm")), Vec::<String>::new());
+    }
+
+    /// The body of a process that runs every bar, with whole-number and other parameters.
+    fn in_process(body: &str) -> Vec<String> {
+        messages(&format!(
+            "machine M {{ param sym: Symbol; param per_day: int = 390; param slots: int = 5; param invest: float = 1000.0;
+             init {{ launch (p, A); }}
+             process p {{ listen Tickers[sym]; let bar = 0; let used = per_day + slots + invest;
+             state A: goto A {{ bar += 1; {body} }} }} }}"
+        ))
+        .into_iter()
+        .filter(|m| m.contains("fraction"))
+        .collect()
+    }
+
+    #[test]
+    fn a_stored_quotient_of_whole_numbers_is_pointed_out() {
+        // The case of the guide: the day never becomes a whole number.
+        let m = in_process("let bar_day = bar / per_day; let into_day = bar - bar_day * per_day;");
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert!(m[0].contains("`bar_day`") && m[0].contains("div(bar, per_day)"), "{m:?}");
+        for body in [
+            "let x = bar_index() / 7;",
+            "let x: int = bar / per_day;",
+            "let x = 0; x = (bar + 1) / per_day;",
+            "bar /= 2;",
+            "let n = 10; n = n / 3;",
+            "let xs = {1, 2}; let mid = xs.len() / 2;",
+            "let x = bar - bar / per_day * per_day;",
+            "let x = bar > 5 ? bar / 2 : 0;",
+            "for i in 0..10 { let x = i / 3; }",
+            "let m = Map(); m[\"day\"] = bar / per_day;",
+        ] {
+            assert_eq!(in_process(body).len(), 1, "{body}: {:?}", in_process(body));
+        }
+    }
+
+    #[test]
+    fn ordinary_divisions_are_left_alone() {
+        for body in [
+            "let shares = invest / Tickers[sym].close;",
+            "let slot = invest / slots;",
+            "let slot = account.equity() / slots;",
+            "let half = bar / 2.0;",
+            "let share: float = bar / per_day;",
+            "let day = div(bar, per_day); let into_day = bar - day * per_day;",
+            "let day = floor(bar / per_day); let up = ceil(bar / per_day); let near = round(bar / per_day);",
+            "let pct = round(100 * bar / per_day, 1);",
+            "let x = invest * (bar / per_day);",
+            "let x = bar % per_day;",
+            "let x = 10 / 5;",
+            "if bar / per_day > 0.5 { printf(\"half\"); }",
+            "printf(\"%s\", bar / per_day);",
+            // `avg` holds a fraction on some path, so it is not a whole number.
+            "let avg = bar; avg = Tickers[sym].close; let x = avg / 2;",
+        ] {
+            assert_eq!(in_process(body), Vec::<String>::new(), "{body}");
+        }
+        // A function's own names hide the machine's.
+        let src = "fn mean(bar: float, n: float) -> float { let x = bar / n; return x; }
+            machine M { init { launch (p, A); } process p { let bar = 1; let n = 2; state A: goto A { printf(\"%s\", mean(bar, n)); } } }";
+        assert!(!messages(src).iter().any(|m| m.contains("fraction")), "{:?}", messages(src));
+    }
+
+    #[test]
+    fn the_shipped_strategies_store_no_fraction_by_mistake() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut read = 0;
+        for dir in ["examples", "tests", "tests/parity"] {
+            for f in std::fs::read_dir(root.join(dir)).unwrap().flatten() {
+                if f.path().extension().is_some_and(|e| e == "sm") {
+                    let found = messages(&std::fs::read_to_string(f.path()).unwrap());
+                    assert!(!found.iter().any(|m| m.contains("can get a fraction")), "{}: {found:?}", f.path().display());
+                    read += 1;
+                }
+            }
+        }
+        assert!(read > 15, "{read}");
     }
 
     #[test]

@@ -202,13 +202,16 @@ inline Value &operator-=(Value &a, const Value &b) { a = sub(a, b); return a; }
 inline Value &operator*=(Value &a, const Value &b) { a = mul(a, b); return a; }
 
 /// `a / b` and `a % b` as in Studio: real division, and an error when dividing by zero.
-double div(double a, double b);
+double quotient(double a, double b);
 double rem(double a, double b);
 template <class T> double to_num(const T &x) {
     if constexpr (std::is_arithmetic_v<T>) return (double)x;
     else if constexpr (std::is_same_v<T, Value>) return x.num();
     else return Value(x).num();
 }
+template <class A, class B> double quotient(const A &a, const B &b) { return quotient(to_num(a), to_num(b)); }
+/// The function `div(a, b)`: whole-number division, rounded toward zero to match `%`.
+double div(double a, double b);
 template <class A, class B> double div(const A &a, const B &b) { return div(to_num(a), to_num(b)); }
 template <class A, class B> double rem(const A &a, const B &b) { return rem(to_num(a), to_num(b)); }
 

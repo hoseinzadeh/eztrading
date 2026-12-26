@@ -36,7 +36,7 @@ fn cxx() -> String {
 }
 
 /// The strategies in tests/parity. They are all built together, before the first test runs.
-const STRATEGIES: [&str; 9] = ["bars_back", "language", "indicators", "ai", "errors", "trend_rider", "per_run", "snapshot", "snapshot_static"];
+const STRATEGIES: [&str; 10] = ["division", "bars_back", "language", "indicators", "ai", "errors", "trend_rider", "per_run", "snapshot", "snapshot_static"];
 
 /// Where a strategy's source lives: tests/parity, or examples/ for a shipped example.
 fn source(name: &str) -> PathBuf {
@@ -352,6 +352,25 @@ fn language_matches() {
     assert!(engine.errors.is_empty(), "{:?}", engine.errors);
     assert!(!studio.logs.is_empty());
     assert_same("language.sm", &studio.logs, &engine.logs);
+}
+
+#[test]
+fn divisions_match() {
+    let Some(so) = plugin("division") else { return };
+    let closes: Vec<f64> = (0..10).map(|i| 100.0 + i as f64 * 1.5).collect();
+    let studio = studio_run("division", &closes, None).unwrap();
+    let engine = run_engine(&so, "division::Division", &closes, Ai::None, false);
+    assert!(engine.errors.is_empty(), "{:?}", engine.errors);
+    assert_eq!(studio.logs.len(), 12, "{:?}", studio.logs);
+    assert!(studio.logs.iter().any(|l| l.ends_with("3 -3 -3 3 0")), "{:?}", studio.logs);
+    assert_same("division.sm", &studio.logs, &engine.logs);
+
+    // One bar more divides by zero, which stops both with the same words.
+    let longer: Vec<f64> = closes.iter().copied().chain([100.0]).collect();
+    let err = studio_run("division", &longer, None).expect_err("Studio stops the run");
+    let engine = run_engine(&so, "division::Division", &longer, Ai::None, false);
+    assert!(err.message.contains("division by zero"), "{}", err.message);
+    assert_eq!(engine.failure.as_deref(), Some(err.message.as_str()));
 }
 
 #[test]

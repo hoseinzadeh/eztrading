@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 /// Functions every strategy can call (besides its own `fn`s and events).
 pub(crate) const FUNCTIONS: &[&str] = &[
-    "printf", "sleep", "abs", "min", "max", "sqrt", "pow", "ln", "log", "log10", "exp", "floor", "ceil", "round", "clamp", "sign", "len", "str",
+    "printf", "sleep", "abs", "min", "max", "sqrt", "pow", "ln", "log", "log10", "exp", "floor", "ceil", "round", "div", "clamp", "sign", "len", "str",
     "num", "format", "sum", "mean", "Map", "bar_index", "crosses_above", "crosses_below", "is_nan",
 ];
 
@@ -244,6 +244,15 @@ impl<'a> Interp<'a> {
                 let d = if args.len() == 2 { self.num(&args[1])?.clamp(0.0, 12.0) as i32 } else { 0 };
                 let f = 10f64.powi(d);
                 n((x * f).round() / f)
+            }
+            "div" => {
+                // Rounds toward zero, so that `a == div(a, b) * b + a % b` also for negative numbers.
+                self.arity(name, &args, 2..=2)?;
+                let (a, b) = (self.num(&args[0])?, self.num(&args[1])?);
+                if b == 0.0 {
+                    return self.err("division by zero");
+                }
+                n(((a - a % b) / b).round() + 0.0)
             }
             "pow" => {
                 self.arity(name, &args, 2..=2)?;
