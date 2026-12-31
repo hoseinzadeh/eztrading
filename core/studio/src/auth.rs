@@ -231,6 +231,7 @@ pub async fn gate<B: MessageBody + 'static>(auth: web::Data<Arc<Auth>>, mut req:
     use actix_web::http::StatusCode;
     let header_of = |name| req.headers().get(name).and_then(|v: &header::HeaderValue| v.to_str().ok());
     if !server::host_allowed(header_of(header::HOST), &auth.allowed_hosts) || !server::origin_allowed(header_of(header::ORIGIN), &auth.allowed_hosts) {
+        connect::log_foreign(req.path(), header_of(header::ORIGIN));
         // MCP asks for this status; elsewhere nothing says that a Studio is here.
         let status = if req.path() == connect::MCP { StatusCode::FORBIDDEN } else { StatusCode::NOT_FOUND };
         return Ok(req.into_response(refuse(status, "not found")).map_into_right_body());
